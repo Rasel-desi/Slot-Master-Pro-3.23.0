@@ -1,0 +1,354 @@
+import {
+  Clock,
+  ChevronDown,
+  ChevronUp,
+  AlertCircle,
+  CalendarClock,
+} from 'lucide-react';
+import {useEffect, useMemo, useState} from 'react';
+import type {Language, ScheduleConfig} from '../types';
+import {
+  formatCountdown,
+  getNextScheduledDate,
+  parseCronExpression,
+} from '../utils/cronScheduler';
+
+interface ScheduleTimerBarProps {
+  lang: Language;
+  schedule: ScheduleConfig;
+  selectedCount: number;
+  totalProfiles: number;
+  onScheduleChange: (next: ScheduleConfig) => void;
+}
+
+const DAY_LABELS_EN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const DAY_LABELS_BN = ['রবি', 'সোম', 'মঙ্গল', 'বুধ', 'বৃহঃ', 'শুক্র', 'শনি'];
+
+const CRON_PRESETS = [
+  {expr: '0 9 * * 0-4', labelEn: 'Sun–Thu 09:00', labelBn: 'রবি–বৃহঃ ০৯:০০'},
+  {expr: '55 8 * * *', labelEn: 'Daily 08:55', labelBn: 'প্রতিদিন ০৮:৫৫'},
+  {expr: '0 10 * * *', labelEn: 'Daily 10:00', labelBn: 'প্রতিদিন ১০:০০'},
+  {expr: '*/15 * * * *', labelEn: 'Every 15m', labelBn: 'প্রতি ১৫ মি.'},
+];
+
+export function ScheduleTimerBar({
+  lang,
+  schedule,
+  selectedCount,
+  totalProfiles,
+  onScheduleChange,
+}: ScheduleTimerBarProps) {
+  const [expanded, setExpanded] = useState(false);
+  const [nowTick, setNowTick] = useState(() => new Date());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowTick(new Date()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const cronValid =
+    schedule.mode === 'daily' || parseCronExpression(schedule.cronExpression) !== null;
+
+  const nextRunDate = useMemo(
+    () => (cronValid ? getNextScheduledDate(schedule, nowTick) : null),
+    [schedule, cronValid, nowTick]
+  );
+
+  const countdown = useMemo(
+    () => formatCountdown(nextRunDate, nowTick),
+    [nextRunDate, nowTick]
+  );
+
+  const toggleDay = (dayIdx: number) => {
+    const exists = schedule.daysOfWeek.includes(dayIdx);
+    const nextDays = exists
+      ? schedule.daysOfWeek.filter((d) => d !== dayIdx)
+      : [...schedule.daysOfWeek, dayIdx].sort();
+    onScheduleChange({
+      ...schedule,
+      daysOfWeek: nextDays.length > 0 ? nextDays : [dayIdx],
+    });
+  };
+
+  const targetCount = schedule.target === 'all' ? totalProfiles : selectedCount;
+  const nextRunLabel = nextRunDate
+    ? nextRunDate.toLocaleString(lang === 'bn' ? 'bn-BD' : 'en-US', {
+        weekday: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: schedule.mode === 'daily' ? '2-digit' : undefined,
+      })
+    : '—';
+
+  return (
+    <div
+      className={`rounded-lg border transition-colors ${
+        schedule.enabled && cronValid
+          ? 'border-emerald-500/45 bg-emerald-500/[0.06] dark:bg-emerald-500/[0.08]'
+          : 'border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#070E17]'
+      }`}
+    >
+      {/* Compact Single-Row Summary Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+        <button
+          type="button"
+          onClick={() => setExpanded((prev) => !prev)}
+          className="flex items-center gap-2 min-w-0 cursor-pointer text-left"
+        >
+          <Clock
+            className={`h-3.5 w-3.5 shrink-0 ${
+              schedule.enabled && cronValid
+                ? 'text-emerald-500'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          />
+          <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 whitespace-nowrap">
+            {lang === 'en' ? 'Auto-Schedule Timer' : 'অটো শিডিউল টাইমার'}
+          </span>
+          <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+            · {schedule.mode === 'daily' ? schedule.timeOfDay : schedule.cronExpression}
+          </span>
+          {schedule.enabled && cronValid && (
+            <span className="hidden sm:inline text-[11px] font-mono font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+              ({countdown})
+            </span>
+          )}
+          {!cronValid && (
+            <span className="inline-flex items-center gap-1 text-[10px] text-rose-500 font-semibold">
+              <AlertCircle className="h-3 w-3" />
+              {lang === 'en' ? 'Invalid cron' : 'ভুল ক্রন'}
+            </span>
+          )}
+        </button>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {schedule.enabled && cronValid && (
+            <span className="sm:hidden text-[11px] font-mono font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+              {countdown}
+            </span>
+          )}
+          <span className="hidden md:inline text-[11px] text-slate-500 dark:text-slate-400">
+            {lang === 'en' ? `Next: ${nextRunLabel}` : `পরবর্তী: ${nextRunLabel}`} ·{' '}
+            {targetCount}{' '}
+            {lang === 'en' ? (targetCount === 1 ? 'profile' : 'profiles') : 'টি প্রোফাইল'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setExpanded((prev) => !prev)}
+            className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            <span>{expanded ? (lang === 'en' ? 'Hide' : 'লুকান') : lang === 'en' ? 'Configure' : 'সেটআপ'}</span>
+            {expanded ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+          </button>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={schedule.enabled}
+            aria-label={lang === 'en' ? 'Toggle scheduled auto-start' : 'অটো শিডিউল চালু/বন্ধ'}
+            onClick={() => onScheduleChange({...schedule, enabled: !schedule.enabled})}
+            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+              schedule.enabled ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-700'
+            }`}
+          >
+            <span
+              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                schedule.enabled ? 'translate-x-5' : 'translate-x-0.5'
+              }`}
+            />
+          </button>
+        </div>
+      </div>
+
+      {/* Expandable Schedule Controls */}
+      {expanded && (
+        <div className="px-3 pb-3 pt-2.5 border-t border-slate-200/80 dark:border-slate-800 space-y-3">
+          {/* Row 1: Mode Switch + Target + Repeat */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="inline-flex rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] p-0.5">
+              <button
+                type="button"
+                onClick={() => onScheduleChange({...schedule, mode: 'daily'})}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+                  schedule.mode === 'daily'
+                    ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                {lang === 'en' ? 'Time of Day' : 'নির্দিষ্ট সময়'}
+              </button>
+              <button
+                type="button"
+                onClick={() => onScheduleChange({...schedule, mode: 'cron'})}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+                  schedule.mode === 'cron'
+                    ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                {lang === 'en' ? 'Cron Expression' : 'ক্রন এক্সপ্রেশন'}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-1 text-[11px]">
+                <span className="text-slate-500 dark:text-slate-400">
+                  {lang === 'en' ? 'Target:' : 'টার্গেট:'}
+                </span>
+                <select
+                  value={schedule.target}
+                  onChange={(e) =>
+                    onScheduleChange({
+                      ...schedule,
+                      target: e.target.value === 'all' ? 'all' : 'selected',
+                    })
+                  }
+                  className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2 py-1 text-[11px] font-medium text-slate-800 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+                >
+                  <option value="selected">
+                    {lang === 'en'
+                      ? `Selected (${selectedCount})`
+                      : `নির্বাচিত (${selectedCount})`}
+                  </option>
+                  <option value="all">
+                    {lang === 'en'
+                      ? `All Profiles (${totalProfiles})`
+                      : `সব প্রোফাইল (${totalProfiles})`}
+                  </option>
+                </select>
+              </div>
+
+              <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={schedule.repeat}
+                  onChange={(e) =>
+                    onScheduleChange({...schedule, repeat: e.target.checked})
+                  }
+                  className="accent-emerald-500 rounded"
+                />
+                <span>{lang === 'en' ? 'Repeat' : 'পুনরায় চালু'}</span>
+              </label>
+            </div>
+          </div>
+
+          {/* Row 2: Daily Time Picker OR Cron Expression Input */}
+          {schedule.mode === 'daily' ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-2">
+                <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                  {lang === 'en' ? 'Start at' : 'শুরুর সময়'}
+                </label>
+                <input
+                  type="time"
+                  step={1}
+                  value={schedule.timeOfDay}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (!val) return;
+                    const normalized = val.length === 5 ? `${val}:00` : val;
+                    onScheduleChange({...schedule, timeOfDay: normalized});
+                  }}
+                  className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1 text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1">
+                {(lang === 'en' ? DAY_LABELS_EN : DAY_LABELS_BN).map((label, idx) => {
+                  const active = schedule.daysOfWeek.includes(idx);
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => toggleDay(idx)}
+                      className={`px-2 py-1 rounded text-[10px] font-semibold border transition-colors cursor-pointer ${
+                        active
+                          ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : 'border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-slate-400'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={schedule.cronExpression}
+                  onChange={(e) =>
+                    onScheduleChange({...schedule, cronExpression: e.target.value})
+                  }
+                  placeholder="0 9 * * 0-4"
+                  className={`flex-1 min-w-[180px] rounded-lg border bg-white dark:bg-[#0D1624] px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none ${
+                    cronValid
+                      ? 'border-slate-300 dark:border-slate-700 focus:border-emerald-500'
+                      : 'border-rose-500 focus:border-rose-500'
+                  }`}
+                />
+                <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                  {lang === 'en'
+                    ? 'min hour dom month dow'
+                    : 'মিনিট ঘণ্টা তারিখ মাস বার'}
+                </span>
+              </div>
+              {!cronValid && (
+                <p className="text-[10px] text-rose-500 flex items-center gap-1">
+                  <AlertCircle className="h-3 w-3 shrink-0" />
+                  <span>
+                    {lang === 'en'
+                      ? 'Invalid 5-field cron expression. Example: 0 9 * * 0-4'
+                      : 'সঠিক ৫-ফিল্ড ক্রন এক্সপ্রেশন দিন। উদাহরণ: 0 9 * * 0-4'}
+                  </span>
+                </p>
+              )}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {CRON_PRESETS.map((preset) => (
+                  <button
+                    key={preset.expr}
+                    type="button"
+                    onClick={() =>
+                      onScheduleChange({...schedule, cronExpression: preset.expr})
+                    }
+                    className={`rounded border px-2 py-0.5 text-[10px] font-mono transition-colors cursor-pointer ${
+                      schedule.cronExpression.trim() === preset.expr
+                        ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-semibold'
+                        : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:border-slate-400'
+                    }`}
+                  >
+                    {lang === 'en' ? preset.labelEn : preset.labelBn}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Row 3: Live Status Readout */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-800/70 text-[11px] text-slate-500 dark:text-slate-400">
+            <div className="flex items-center gap-1.5">
+              <CalendarClock className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+              <span>
+                {lang === 'en' ? 'Next trigger:' : 'পরবর্তী রান:'}{' '}
+                <strong className="font-mono text-slate-800 dark:text-slate-200">
+                  {nextRunLabel}
+                </strong>
+                {cronValid && nextRunDate && (
+                  <span className="ml-1.5 font-mono text-emerald-600 dark:text-emerald-400">
+                    ({countdown})
+                  </span>
+                )}
+              </span>
+            </div>
+            {schedule.lastTriggeredAt && (
+              <span className="font-mono text-[10px]">
+                {lang === 'en' ? 'Last fired:' : 'সর্বশেষ চালু:'} {schedule.lastTriggeredAt}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

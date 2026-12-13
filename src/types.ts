@@ -1,0 +1,246 @@
+export type Language = 'en' | 'bn';
+export type ThemeMode = 'dark' | 'light';
+export type ActiveTab = 'run' | 'profiles' | 'vault' | 'android' | 'extension';
+
+export type AutomationStatus = 'idle' | 'running' | 'paused' | 'stopped' | 'completed';
+
+export type AutomationStage =
+  | 'idle'
+  | 'login'
+  | 'mission'
+  | 'upload'
+  | 'otp'
+  | 'slot'
+  | 'payment'
+  | 'confirmed';
+
+export type PaymentProvider = 'bkash' | 'nagad' | 'rocket' | 'upay' | 'card';
+
+export interface WebfileSlot {
+  slotIndex: number; // 0..3
+  fileId: string | null;
+  fileName: string | null;
+  fileSize: number;
+  uploadedAt: string | null;
+  status: 'empty' | 'queued' | 'uploading' | 'failed' | 'retrying' | 'uploaded';
+  attempts: number;
+  maxRetries: number;
+  lastError: string | null;
+  simulateFailOnce?: boolean;
+}
+
+export interface ApplicantPdfDetails {
+  sourceSlotIndex: number;
+  sourceFileName: string;
+  fullName: string;
+  bgdrNo: string;
+  mobileNo: string;
+  email: string;
+  passportNo: string;
+  dateOfBirth: string;
+  missionName?: string;
+  centerName?: string;
+  visaCategory?: string;
+  photoDataUrl: string | null;
+  extractedAt: string;
+}
+
+export interface PaymentSlipRecord {
+  refId: string;
+  date: string;
+  timeSlot: string;
+  paymentProvider: PaymentProvider;
+  missionName: string;
+  centerName: string;
+  visaCategory: string;
+  applicantName: string;
+  bgdrNo?: string;
+  passportNo?: string;
+  mobileNo?: string;
+  email?: string;
+  confirmedAt: string; // ISO string
+}
+
+export interface ProfileSettings {
+  id: string;
+  label: string;
+  applicantName: string;
+  email: string;
+  phone: string;
+  portalUserNote: string;
+  missionId: string;
+  centerId: string;
+  visaCategory: string;
+  preferredDates: string[];
+  retryIntervalSec: number;
+  maxAttemptsPerDate: number;
+  autoPdfRetry: boolean;
+  maxPdfRetries: number;
+  autoSelectMission: boolean;
+  autoFillOtp: boolean;
+  autoJumpToPayment: boolean;
+  paymentProvider: PaymentProvider;
+  vaultCredentialId: string | null;
+  androidPairingCode: string;
+  cookieString: string;
+  cookieFormat: 'json' | 'header' | 'netscape';
+  cookieUpdatedAt: string | null;
+  webfiles: WebfileSlot[];
+  extractedApplicant?: ApplicantPdfDetails | null;
+  lastConfirmed?: PaymentSlipRecord | null;
+  createdAt: string;
+}
+
+export interface LogEntry {
+  id: string;
+  timestamp: string;
+  profileId: string;
+  profileLabel: string;
+  level: 'info' | 'success' | 'warn' | 'error' | 'otp' | 'slot' | 'payment' | 'upload' | 'sync';
+  messageEn: string;
+  messageBn: string;
+}
+
+export type AlertWaveform = 'sine' | 'triangle' | 'square' | 'sawtooth';
+
+export type AlertPattern =
+  | 'single'
+  | 'double'
+  | 'triple'
+  | 'ascending'
+  | 'pulse'
+  | 'chime';
+
+export interface AlertToneSettings {
+  frequency: number; // Hz (220..2000)
+  waveform: AlertWaveform;
+  pattern: AlertPattern;
+  durationMs: number; // 80..500
+  repeatGapMs: number; // 60..400
+}
+
+export interface AudioConfig {
+  enabled: boolean;
+  volume: number; // 0..1
+  browserNotifications: boolean;
+  otpAlert: AlertToneSettings;
+  slotAlert: AlertToneSettings;
+  paymentAlert: AlertToneSettings;
+}
+
+export interface TelegramWebhookConfig {
+  enabled: boolean;
+  botToken: string;
+  chatId: string;
+}
+
+export interface DiscordWebhookConfig {
+  enabled: boolean;
+  webhookUrl: string;
+}
+
+export interface WebhookConfig {
+  enabled: boolean;
+  notifyOnSlotFound: boolean;
+  notifyOnConfirmed: boolean;
+  includeApplicantDetails: boolean;
+  telegram: TelegramWebhookConfig;
+  discord: DiscordWebhookConfig;
+}
+
+export interface BookingNotificationPayload {
+  eventType: 'slot_found' | 'booking_confirmed' | 'test';
+  profileLabel: string;
+  applicantName?: string;
+  missionName?: string;
+  centerName?: string;
+  visaCategory?: string;
+  date?: string;
+  timeSlot?: string;
+  paymentProvider?: string;
+  bgdrNo?: string;
+  passportNo?: string;
+  triggeredAt: string;
+}
+
+export type ScheduleMode = 'daily' | 'cron';
+export type ScheduleTarget = 'selected' | 'all';
+
+export interface ScheduleConfig {
+  enabled: boolean;
+  mode: ScheduleMode;
+  timeOfDay: string; // HH:MM:SS (24-hour)
+  daysOfWeek: number[]; // 0=Sun..6=Sat
+  cronExpression: string; // 5-field: min hour dom month dow
+  repeat: boolean;
+  target: ScheduleTarget;
+  lastTriggeredAt: string | null;
+  lastTriggeredKey: string | null;
+}
+
+export interface VaultCredential {
+  id: string;
+  label: string;
+  provider: PaymentProvider;
+  accountNumber: string;
+  secretPin: string;
+  updatedAt: string;
+}
+
+export interface EncryptedVaultBlob {
+  salt: string;
+  iv: string;
+  ciphertext: string;
+  updatedAt: string;
+}
+
+export interface AndroidOtpEvent {
+  id: string;
+  sender: string;
+  rawSms: string;
+  otpCode: string;
+  kind: 'login' | 'payment';
+  receivedAt: string;
+}
+
+export interface DateServerSnapshot {
+  schemaVersion: number;
+  endpointRevision: string;
+  availableDates: string[];
+  recommendedRetrySec: number;
+  lastChangeType: 'initial' | 'dates_updated' | 'endpoint_shifted' | 'session_refresh' | 'slot_opened';
+  noteEn: string;
+  noteBn: string;
+  updatedAt: number;
+}
+
+export interface DateServerSyncStatus {
+  state: 'synced' | 'update_detected' | 'adapting' | 'resolved';
+  schemaVersion: number;
+  endpointRevision: string;
+  recommendedRetrySec: number;
+  totalAutoHeals: number;
+  lastCheckedAt: string | null;
+  lastNoteEn: string;
+  lastNoteBn: string;
+}
+
+export interface RoundRobinState {
+  stage: AutomationStage;
+  status: AutomationStatus;
+  attempts: number;
+  cycle: number;
+  nextInSec: number;
+  currentDate: string | null;
+  currentDateAttempt: number;
+  foundDate: string | null;
+  foundTimeSlot: string | null;
+  loginOtp: string;
+  paymentOtp: string;
+  turnstileStatus: 'waiting' | 'ready' | 'manual_required';
+  sessionTokenPreview: string;
+  paymentStep: 'idle' | 'awaiting_method' | 'pin_filled' | 'awaiting_otp' | 'confirming' | 'paid';
+  lastError: string | null;
+  serverVersion: number;
+  autoHealedCount: number;
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Slot Master Pro 3.26.0",
+  "description": "Indian Visa appointment slot booking extension builder, Android OTP companion PWA, multi-profile webfile uploader with auto-retry, encrypted mobile banking vault, and bilingual dark/light control dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
