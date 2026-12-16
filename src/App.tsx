@@ -1,4 +1,5 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {Power} from 'lucide-react';
 import {ExtensionHeader} from './components/ExtensionHeader';
 import {RunConsole} from './components/RunConsole';
 import {ProfilesManager} from './components/ProfilesManager';
@@ -8,6 +9,8 @@ import {ExtensionShowcase} from './components/ExtensionShowcase';
 import {MobileOtpSender} from './components/MobileOtpSender';
 import {AudioSettingsPanel} from './components/AudioSettingsPanel';
 import {WebhookSettingsPanel} from './components/WebhookSettingsPanel';
+import {EncryptedBackupModal} from './components/EncryptedBackupModal';
+import {SettingsPanel} from './components/SettingsPanel';
 import {COPY} from './data/i18n';
 import {createDefaultProfile, IVAC_MISSIONS, TIME_SLOTS} from './data/ivacCatalog';
 import {useOnlineStatus} from './hooks/usePWAInstall';
@@ -35,12 +38,15 @@ import {
   playSlotFoundSound,
   requestNotificationPermission,
   triggerNotification,
+  unlockAudioContext,
 } from './utils/audio';
 import {
+  clearEncryptedVault,
   hasEncryptedVault,
   saveEncryptedVault,
   unlockEncryptedVault,
 } from './utils/cryptoVault';
+import {deletePdfFile} from './utils/pdfStore';
 import {exportAndroidKotlinZip, exportChromeExtensionZip} from './utils/bundleExporter';
 import {
   DEFAULT_WEBHOOK_CONFIG,
@@ -55,7 +61,9 @@ import {
 } from './utils/cronScheduler';
 import {downloadPaymentSlipPng, sharePaymentSlip} from './utils/paymentSlip';
 
-const BANNER_URL = '/src/assets/images/ivac_promo_banner_1797159605260.jpg';
+import promoBannerUrl from './assets/images/ivac_promo_banner_1797159605260.jpg';
+
+const BANNER_URL = promoBannerUrl;
 const STORAGE_PROFILES_KEY = 'ivac_pro_profiles_v1';
 const STORAGE_PREFS_KEY = 'ivac_pro_prefs_v1';
 
@@ -78,6 +86,7 @@ function loadInitialPrefs(): {
   audio: AudioConfig;
   webhook: WebhookConfig;
   schedule: ScheduleConfig;
+  appEnabled: boolean;
 } {
   try {
     const raw = localStorage.getItem(STORAGE_PREFS_KEY);
@@ -89,6 +98,7 @@ function loadInitialPrefs(): {
         audio: mergeAudioConfig(parsed.audio),
         webhook: mergeWebhookConfig(parsed.webhook),
         schedule: mergeScheduleConfig(parsed.schedule),
+        appEnabled: parsed.appEnabled !== false,
       };
     }
   } catch {
@@ -100,6 +110,7 @@ function loadInitialPrefs(): {
     audio: {...DEFAULT_AUDIO_CONFIG},
     webhook: mergeWebhookConfig(DEFAULT_WEBHOOK_CONFIG),
     schedule: mergeScheduleConfig(DEFAULT_SCHEDULE_CONFIG),
+    appEnabled: true,
   };
 }
 
@@ -145,7 +156,9 @@ export default function App() {
   const [audioPanelOpen, setAudioPanelOpen] = useState(false);
   const [webhook, setWebhook] = useState<WebhookConfig>(initialPrefs.webhook);
   const [webhookPanelOpen, setWebhookPanelOpen] = useState(false);
+  const [backupPanelOpen, setBackupPanelOpen] = useState(false);
   const [schedule, setSchedule] = useState<ScheduleConfig>(initialPrefs.schedule);
+  const [appEnabled, setAppEnabled] = useState<boolean>(initialPrefs.appEnabled);
   const [notificationPermission, setNotificationPermission] = useState<
     NotificationPermission | 'unsupported'
   >(() =>
@@ -219,6 +232,7 @@ export default function App() {
   const webhookRef = useRef<WebhookConfig>(webhook);
   const scheduleRef = useRef<ScheduleConfig>(schedule);
   const langRef = useRef<Language>(lang);
+  const appEnabledRef = useRef<boolean>(appEnabled);
   const activeProfileRef = useRef<ProfileSettings>(activeProfile);
   const dateIdxMapRef = useRef<Record<string, number>>({});
   const seenOtpIdsRef = useRef<Set<string>>(new Set());
@@ -250,6 +264,9 @@ export default function App() {
   useEffect(() => {
     langRef.current = lang;
   }, [lang]);
+  useEffect(() => {
+    appEnabledRef.current = appEnabled;
+  }, [appEnabled]);
   useEffect(() => {
     activeProfileRef.current = activeProfile;
   }, [activeProfile]);
@@ -296,19 +313,31 @@ export default function App() {
     try {
       localStorage.setItem(
         STORAGE_PREFS_KEY,
-        JSON.stringify({lang, theme, audio, webhook, schedule})
+        JSON.stringify({lang, theme, audio, webhook, schedule, appEnabled})
       );
     } catch {
       // ignore storage quota errors
     }
-  }, [lang, theme, audio, webhook, schedule]);
+  }, [lang, theme, audio, webhook, schedule, appEnabled]);
 
-  // Persist profiles
+  // Persist profiles (with graceful QuotaExceeded fallback so profile edits never silently fail)
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_PROFILES_KEY, JSON.stringify(profiles));
     } catch {
-      // ignore storage quota errors
+      try {
+        const compacted = profiles.map((p) => ({
+          ...p,
+          webfiles: p.webfiles.map((w) =>
+            w.slotIndex > 0 && w.extractedApplicant?.photoDataUrl
+              ? {...w, extractedApplicant: {...w.extractedApplicant, photoDataUrl: null}}
+              : w
+          ),
+        }));
+        localStorage.setItem(STORAGE_PROFILES_KEY, JSON.stringify(compacted));
+      } catch {
+        // Ignore if storage is completely full or disabled
+      }
     }
   }, [profiles]);
 
@@ -332,6 +361,51 @@ export default function App() {
       setLogs((prev) => [entry, ...prev].slice(0, 250));
     },
     []
+  );
+
+  // Global Application Master ON / OFF toggle
+  const handleSetAppEnabled = useCallback(
+    (next: boolean) => {
+      appEnabledRef.current = next;
+      setAppEnabled(next);
+
+      if (!next) {
+        clearBatchStartTimers();
+        clearPdfTimers();
+        const current = profileStatesRef.current;
+        let pausedCount = 0;
+        const updated = {...current};
+        for (const id of Object.keys(updated)) {
+          if (updated[id]?.status === 'running') {
+            updated[id] = {...updated[id], status: 'paused'};
+            pausedCount += 1;
+          }
+        }
+        if (pausedCount > 0) {
+          profileStatesRef.current = updated;
+          setProfileStates(updated);
+        }
+        addLog(
+          'warn',
+          pausedCount > 0
+            ? `Application switched OFF — paused ${pausedCount} running profile(s), scheduler, and live polling.`
+            : 'Application switched OFF — automation, scheduler, and live polling paused.',
+          pausedCount > 0
+            ? `এ্যাপ্লিকেশন বন্ধ করা হয়েছে — চলমান ${pausedCount}টি প্রোফাইল, শিডিউল টাইমার ও লাইভ সিঙ্ক স্থগিত করা হয়েছে।`
+            : 'এ্যাপ্লিকেশন বন্ধ করা হয়েছে — অটোমেশন, শিডিউল টাইমার ও লাইভ সিঙ্ক স্থগিত আছে।',
+          {id: 'system', label: 'System'}
+        );
+      } else {
+        unlockAudioContext();
+        addLog(
+          'success',
+          'Application switched ON — automation, scheduler, and live sync are ready.',
+          'এ্যাপ্লিকেশন চালু করা হয়েছে — অটোমেশন, শিডিউল টাইমার ও লাইভ সিঙ্ক প্রস্তুত।',
+          {id: 'system', label: 'System'}
+        );
+      }
+    },
+    [addLog, clearBatchStartTimers, clearPdfTimers]
   );
 
   const updateProfileState = useCallback(
@@ -398,6 +472,16 @@ export default function App() {
   const handleDeleteProfile = (id: string) => {
     if (profilesRef.current.length <= 1) return;
     clearPdfTimers(id);
+    const victim = profilesRef.current.find((p) => p.id === id);
+    let clearedPdfs = 0;
+    if (victim) {
+      for (const slot of victim.webfiles) {
+        if (slot.fileId) {
+          clearedPdfs += 1;
+          deletePdfFile(slot.fileId).catch(() => {});
+        }
+      }
+    }
     const remaining = profilesRef.current.filter((p) => p.id !== id);
     setProfiles(remaining);
     setSelectedProfileIds((prev) => {
@@ -412,11 +496,41 @@ export default function App() {
     if (activeProfileId === id) {
       setActiveProfileId(remaining[0].id);
     }
-    addLog('warn', 'Profile deleted.', 'প্রোফাইল ডিলিট করা হয়েছে।', {
-      id: 'system',
-      label: 'System',
-    });
+    addLog(
+      'warn',
+      `Profile deleted${clearedPdfs > 0 ? ` (${clearedPdfs} attached PDF(s) cleared from storage)` : ''}.`,
+      `প্রোফাইল ডিলিট করা হয়েছে${clearedPdfs > 0 ? ` (সংযুক্ত ${clearedPdfs}টি PDF মুছে ফেলা হয়েছে)` : ''}।`,
+      {id: 'system', label: 'System'}
+    );
   };
+
+  const handleImportProfiles = useCallback(
+    (imported: ProfileSettings[]) => {
+      if (imported.length === 0) return;
+      setProfiles((prev) => [...prev, ...imported]);
+      setProfileStates((prev) => {
+        const next = {...prev};
+        for (const p of imported) {
+          next[p.id] = createInitialRoundRobin(
+            lastSeenVersionRef.current,
+            Math.max(1, Math.min(60, Number(p.retryIntervalSec) || 2))
+          );
+        }
+        profileStatesRef.current = next;
+        return next;
+      });
+      setSelectedProfileIds((prev) =>
+        Array.from(new Set([...prev, ...imported.map((p) => p.id)]))
+      );
+      setActiveProfileId(imported[0].id);
+    },
+    []
+  );
+
+  const handleEditProfile = useCallback((profileId: string) => {
+    setActiveProfileId(profileId);
+    setActiveTab('profiles');
+  }, []);
 
   // Multi-profile selection controls
   const handleToggleSelectProfile = useCallback((id: string) => {
@@ -859,18 +973,29 @@ export default function App() {
   // Start a specific profile independently
   const startProfile = useCallback(
     (target: ProfileSettings) => {
+      if (!appEnabledRef.current) {
+        addLog(
+          'warn',
+          'Application is currently OFF. Turn ON the master switch to start automation.',
+          'এ্যাপ্লিকেশন এখন বন্ধ আছে। অটোমেশন শুরু করতে উপরের অন/অফ সুইচটি চালু করুন।',
+          target
+        );
+        return false;
+      }
+      unlockAudioContext();
       const currentStatus = profileStatesRef.current[target.id]?.status;
       if (currentStatus === 'running') return false;
 
+      const safeRetry = Math.max(1, Math.min(60, Number(target.retryIntervalSec) || 2));
       const mission =
         IVAC_MISSIONS.find((m) => m.id === target.missionId) || IVAC_MISSIONS[0];
       dateIdxMapRef.current[target.id] = 0;
 
       const nextState: RoundRobinState = {
-        ...createInitialRoundRobin(lastSeenVersionRef.current, target.retryIntervalSec),
+        ...createInitialRoundRobin(lastSeenVersionRef.current, safeRetry),
         status: 'running',
         stage: 'login',
-        nextInSec: target.retryIntervalSec,
+        nextInSec: safeRetry,
         currentDate: target.preferredDates[0] || null,
         sessionTokenPreview: `session_${Math.random().toString(36).slice(2, 10)}`,
         autoHealedCount: profileStatesRef.current[target.id]?.autoHealedCount || 0,
@@ -880,8 +1005,8 @@ export default function App() {
 
       addLog(
         'info',
-        `Started workflow for ${target.label} (${mission.nameEn}).`,
-        `${target.label} (${mission.nameBn}) এর জন্য অটোমেশন শুরু হয়েছে।`,
+        `Started workflow for ${target.label} (${mission.nameEn}, interval ${safeRetry}s).`,
+        `${target.label} (${mission.nameBn}, রিট্রাই ${safeRetry}সে.) এর জন্য অটোমেশন শুরু হয়েছে।`,
         target
       );
       runPdfUploadQueue(target.id, false);
@@ -895,6 +1020,16 @@ export default function App() {
     (profileId: string) => {
       const target = profilesRef.current.find((p) => p.id === profileId);
       if (!target) return;
+      if (!appEnabledRef.current) {
+        addLog(
+          'warn',
+          'Application is currently OFF. Turn ON the master switch to start.',
+          'এ্যাপ্লিকেশন এখন বন্ধ আছে। চালু করতে উপরের অন/অফ সুইচটি অন করুন।',
+          target
+        );
+        return;
+      }
+      unlockAudioContext();
       const status = profileStatesRef.current[target.id]?.status;
       if (status === 'paused') {
         updateProfileState(target.id, (prev) => ({...prev, status: 'running'}));
@@ -915,6 +1050,16 @@ export default function App() {
         updateProfileState(target.id, (prev) => ({...prev, status: 'paused'}));
         addLog('warn', `Paused ${target.label}.`, `${target.label} পজ করা হয়েছে।`, target);
       } else if (status === 'paused') {
+        if (!appEnabledRef.current) {
+          addLog(
+            'warn',
+            'Application is currently OFF. Turn ON the master switch to resume.',
+            'এ্যাপ্লিকেশন এখন বন্ধ আছে। রিজিউম করতে উপরের অন/অফ সুইচটি অন করুন।',
+            target
+          );
+          return;
+        }
+        unlockAudioContext();
         updateProfileState(target.id, (prev) => ({...prev, status: 'running'}));
         addLog('info', `Resumed ${target.label}.`, `${target.label} পুনরায় চালু হয়েছে।`, target);
       }
@@ -930,7 +1075,7 @@ export default function App() {
       updateProfileState(target.id, (prev) => ({
         ...prev,
         status: 'stopped',
-        nextInSec: target.retryIntervalSec,
+        nextInSec: Math.max(1, Math.min(60, Number(target.retryIntervalSec) || 2)),
       }));
       addLog('error', `Stopped ${target.label}.`, `${target.label} বন্ধ করা হয়েছে।`, target);
     },
@@ -939,8 +1084,18 @@ export default function App() {
 
   // Individual profile controls (operate only on viewed activeProfile)
   const handleStart = useCallback(() => {
+    if (!appEnabledRef.current) {
+      addLog(
+        'warn',
+        'Application is currently OFF. Turn ON the master switch to start.',
+        'এ্যাপ্লিকেশন এখন বন্ধ আছে। চালু করতে উপরের অন/অফ সুইচটি অন করুন।',
+        activeProfileRef.current
+      );
+      return;
+    }
+    unlockAudioContext();
     startProfile(activeProfileRef.current);
-  }, [startProfile]);
+  }, [addLog, startProfile]);
 
   const handlePauseResume = useCallback(() => {
     const target = activeProfileRef.current;
@@ -949,6 +1104,16 @@ export default function App() {
       updateProfileState(target.id, (prev) => ({...prev, status: 'paused'}));
       addLog('warn', 'Workflow paused by user.', 'ব্যবহারকারী ওয়ার্কফ্লো পজ করেছেন।', target);
     } else if (status === 'paused') {
+      if (!appEnabledRef.current) {
+        addLog(
+          'warn',
+          'Application is currently OFF. Turn ON the master switch to resume.',
+          'এ্যাপ্লিকেশন এখন বন্ধ আছে। রিজিউম করতে উপরের অন/অফ সুইচটি অন করুন।',
+          target
+        );
+        return;
+      }
+      unlockAudioContext();
       updateProfileState(target.id, (prev) => ({...prev, status: 'running'}));
       addLog('info', 'Workflow resumed.', 'ওয়ার্কফ্লো পুনরায় চালু হয়েছে।', target);
     }
@@ -960,13 +1125,23 @@ export default function App() {
     updateProfileState(target.id, (prev) => ({
       ...prev,
       status: 'stopped',
-      nextInSec: target.retryIntervalSec,
+      nextInSec: Math.max(1, Math.min(60, Number(target.retryIntervalSec) || 2)),
     }));
     addLog('error', 'Workflow stopped.', 'ওয়ার্কফ্লো বন্ধ করা হয়েছে।', target);
   }, [addLog, clearPdfTimers, updateProfileState]);
 
   // Parallel Multi-Profile Batch Controls
   const handleStartSelected = useCallback((overrideIds?: string[]) => {
+    if (!appEnabledRef.current) {
+      addLog(
+        'warn',
+        'Application is currently OFF. Turn ON the master switch to launch selected profiles.',
+        'এ্যাপ্লিকেশন এখন বন্ধ আছে। একসঙ্গে প্রোফাইল চালু করতে উপরের অন/অফ সুইচটি অন করুন।',
+        {id: 'system', label: 'Batch Runner'}
+      );
+      return;
+    }
+    unlockAudioContext();
     const ids = overrideIds && overrideIds.length > 0 ? overrideIds : selectedIdsRef.current;
     if (ids.length === 0) return;
 
@@ -984,6 +1159,7 @@ export default function App() {
           if (startProfile(p)) started += 1;
         } else {
           const tId = window.setTimeout(() => {
+            if (!appEnabledRef.current) return;
             if (profilesRef.current.some((cur) => cur.id === p.id)) {
               startProfile(p);
             }
@@ -1008,7 +1184,7 @@ export default function App() {
   useEffect(() => {
     const intervalId = window.setInterval(() => {
       const cfg = scheduleRef.current;
-      if (!cfg.enabled) return;
+      if (!appEnabledRef.current || !cfg.enabled) return;
 
       const now = new Date();
       const triggerKey = getTriggerKey(cfg, now);
@@ -1310,7 +1486,7 @@ export default function App() {
 
   // Poll /api/dates/status every 4s for server updates
   useEffect(() => {
-    if (mobileSenderMode) return;
+    if (mobileSenderMode || !appEnabled) return;
     let cancelled = false;
 
     const checkDateServer = async () => {
@@ -1354,7 +1530,7 @@ export default function App() {
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [applyServerUpdate, mobileSenderMode]);
+  }, [appEnabled, applyServerUpdate, mobileSenderMode]);
 
   const handleSimulateServerUpdate = useCallback(async () => {
     try {
@@ -1390,7 +1566,7 @@ export default function App() {
 
   // Parallel 1-second automation coordinator for all running profiles simultaneously
   useEffect(() => {
-    if (!anyProfileRunning) return;
+    if (!appEnabled || !anyProfileRunning) return;
 
     const timer = window.setInterval(() => {
       const pendingLogs: Array<{
@@ -1413,6 +1589,16 @@ export default function App() {
         if (!prev || prev.status !== 'running') continue;
 
         changed = true;
+        const safeRetry = Math.max(1, Math.min(60, Number(p.retryIntervalSec) || 2));
+        const clampedNext = Math.min(prev.nextInSec, safeRetry);
+
+        // Respect each profile's own retryIntervalSec countdown on every stage & round-robin tick
+        if (prev.stage === 'login' || prev.stage === 'mission' || prev.stage === 'upload' || prev.stage === 'otp') {
+          if (clampedNext > 1) {
+            nextStates[p.id] = {...prev, nextInSec: clampedNext - 1};
+            continue;
+          }
+        }
 
         if (prev.stage === 'login') {
           pendingLogs.push({
@@ -1421,7 +1607,7 @@ export default function App() {
             bn: 'সেশন যাচাই হয়েছে। মিশন ও সেন্টার নির্বাচন করা হচ্ছে...',
             profile: p,
           });
-          nextStates[p.id] = {...prev, stage: 'mission', nextInSec: p.retryIntervalSec};
+          nextStates[p.id] = {...prev, stage: 'mission', nextInSec: safeRetry};
           continue;
         }
 
@@ -1433,12 +1619,12 @@ export default function App() {
             bn: `${mission?.nameBn || 'ঢাকা'} মিশন ও সেন্টার স্বয়ংক্রিয়ভাবে নির্বাচিত হয়েছে।`,
             profile: p,
           });
-          nextStates[p.id] = {...prev, stage: 'upload', nextInSec: p.retryIntervalSec};
+          nextStates[p.id] = {...prev, stage: 'upload', nextInSec: safeRetry};
           continue;
         }
 
         if (prev.stage === 'upload') {
-          nextStates[p.id] = {...prev, stage: 'otp', nextInSec: p.retryIntervalSec};
+          nextStates[p.id] = {...prev, stage: 'otp', nextInSec: safeRetry};
           continue;
         }
 
@@ -1458,6 +1644,7 @@ export default function App() {
             currentDate: p.preferredDates[0] || '2026-12-14',
             currentDateAttempt: 1,
             attempts: prev.attempts + 1,
+            nextInSec: safeRetry,
           };
           continue;
         }
@@ -1469,8 +1656,8 @@ export default function App() {
             continue;
           }
 
-          if (prev.nextInSec > 1) {
-            nextStates[p.id] = {...prev, nextInSec: prev.nextInSec - 1};
+          if (clampedNext > 1) {
+            nextStates[p.id] = {...prev, nextInSec: clampedNext - 1};
             continue;
           }
 
@@ -1503,15 +1690,15 @@ export default function App() {
               foundDate: date,
               foundTimeSlot: chosenTime,
               paymentStep: 'awaiting_method',
-              nextInSec: p.retryIntervalSec,
+              nextInSec: safeRetry,
             };
             continue;
           }
 
           pendingLogs.push({
             level: 'info',
-            en: `Checking ${date} (attempt ${nextAttempt}) — no slot open yet.`,
-            bn: `${date} তারিখ চেক করা হচ্ছে (চেষ্টা ${nextAttempt}) — এখনো খালি নেই।`,
+            en: `Checking ${date} (attempt ${nextAttempt}, interval ${safeRetry}s) — no slot open yet.`,
+            bn: `${date} তারিখ চেক করা হচ্ছে (চেষ্টা ${nextAttempt}, রিট্রাই ${safeRetry}সে.) — এখনো খালি নেই।`,
             profile: p,
           });
           nextStates[p.id] = {
@@ -1520,7 +1707,7 @@ export default function App() {
             cycle: completedCycle ? prev.cycle + 1 : prev.cycle,
             currentDate: date,
             currentDateAttempt: completedCycle ? 1 : dateAttempt,
-            nextInSec: p.retryIntervalSec,
+            nextInSec: safeRetry,
           };
         }
       }
@@ -1547,7 +1734,7 @@ export default function App() {
     }, 1000);
 
     return () => window.clearInterval(timer);
-  }, [addLog, anyProfileRunning]);
+  }, [addLog, anyProfileRunning, appEnabled]);
 
   // Encrypted Vault handlers
   const handleCreateVault = async (pass: string): Promise<boolean> => {
@@ -1591,6 +1778,24 @@ export default function App() {
     setVaultCredentials([]);
   };
 
+  const handleResetVault = () => {
+    clearEncryptedVault();
+    setVaultInitialized(false);
+    setVaultUnlocked(false);
+    setVaultPassphrase(null);
+    setVaultCredentials([]);
+    setVaultError(null);
+    setProfiles((prev) =>
+      prev.map((p) => (p.vaultCredentialId ? {...p, vaultCredentialId: null} : p))
+    );
+    addLog(
+      'warn',
+      'Encrypted payment vault was reset. You can now create a new master passphrase.',
+      'এনক্রিপ্টেড পেমেন্ট ভল্ট রিসেট করা হয়েছে। এখন নতুন মাস্টার পাসওয়ার্ড সেট করতে পারবেন।',
+      {id: 'system', label: 'Vault'}
+    );
+  };
+
   const handleSaveCredential = async (cred: Omit<VaultCredential, 'id' | 'updatedAt'>) => {
     if (!vaultPassphrase) return;
     const item: VaultCredential = {
@@ -1632,7 +1837,7 @@ export default function App() {
   // Real-time Android OTP Relay Polling (/api/otp/latest)
   useEffect(() => {
     const code = activeProfile.androidPairingCode;
-    if (!liveSyncEnabled || mobileSenderMode || !code) return;
+    if (!appEnabled || !liveSyncEnabled || mobileSenderMode || !code) return;
 
     if (lastOtpTsByCodeRef.current[code] === undefined) {
       lastOtpTsByCodeRef.current[code] = Date.now() - 10_000;
@@ -1688,7 +1893,7 @@ export default function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeProfile.androidPairingCode, handleIncomingAndroidOtp, liveSyncEnabled, mobileSenderMode]);
+  }, [activeProfile.androidPairingCode, appEnabled, handleIncomingAndroidOtp, liveSyncEnabled, mobileSenderMode]);
 
   const linkedCredential = useMemo(
     () => vaultCredentials.find((c) => c.id === activeProfile.vaultCredentialId) || null,
@@ -1721,18 +1926,36 @@ export default function App() {
         onLangChange={setLang}
         theme={theme}
         onThemeToggle={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-        audio={audio}
-        onAudioChange={setAudio}
-        onOpenAudioSettings={() => setAudioPanelOpen(true)}
-        webhookEnabled={hasActiveWebhookChannel(webhook)}
-        onOpenWebhookSettings={() => setWebhookPanelOpen(true)}
-        onRequestNotifications={handleRequestNotifications}
-        notificationPermission={notificationPermission}
         profiles={profiles}
         activeProfileId={activeProfile.id}
         onSelectProfile={setActiveProfileId}
-        onExportExtension={() => exportChromeExtensionZip(profiles, BANNER_URL)}
+        appEnabled={appEnabled}
+        onToggleAppEnabled={() => handleSetAppEnabled(!appEnabled)}
       />
+
+      {/* Master App OFF Status Banner */}
+      {!appEnabled && (
+        <div className="bg-rose-500/12 border-b border-rose-500/30 px-4 py-2.5">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 text-xs font-medium text-rose-800 dark:text-rose-200">
+            <div className="flex items-center gap-2">
+              <Power className="h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+              <span>
+                {lang === 'en'
+                  ? 'Application is switched OFF. Automation, schedule timer, and live OTP/date polling are paused. All saved data remains safe.'
+                  : 'এ্যাপ্লিকেশন বন্ধ আছে। অটোমেশন, শিডিউল টাইমার ও লাইভ OTP/ডেট সিঙ্ক স্থগিত রাখা হয়েছে। আপনার সব সেভ করা তথ্য নিরাপদ আছে।'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleSetAppEnabled(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-3 py-1 text-xs font-semibold text-white dark:text-slate-950 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Power className="h-3.5 w-3.5" />
+              <span>{lang === 'en' ? 'Turn ON' : 'চালু করুন'}</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Offline Banner when disconnected */}
       {!isOnline && (
@@ -1806,11 +2029,11 @@ export default function App() {
             }}
             onAutoFillPaymentOtp={() => triggerOtpAlert(undefined, 'payment')}
             onConfirmPayment={() => handleConfirmPayment()}
+            onConfirmPaymentForProfile={(profileId) => handleConfirmPayment(profileId)}
             onClearLogs={() => setLogs([])}
             onOpenProfiles={() => setActiveTab('profiles')}
+            onEditProfile={handleEditProfile}
             onOpenVault={() => setActiveTab('vault')}
-            onOpenAudioSettings={() => setAudioPanelOpen(true)}
-            onOpenWebhookSettings={() => setWebhookPanelOpen(true)}
             schedule={schedule}
             onScheduleChange={setSchedule}
             onLog={(level, en, bn) => addLog(level, en, bn)}
@@ -1828,6 +2051,7 @@ export default function App() {
             onDuplicateProfile={handleDuplicateProfile}
             onDeleteProfile={handleDeleteProfile}
             onUpdateProfile={updateProfile}
+            onImportProfiles={handleImportProfiles}
             onRunPdfUploadQueue={runPdfUploadQueue}
             onDownloadSlip={handleDownloadSlip}
             onShareSlip={handleShareSlip}
@@ -1846,6 +2070,7 @@ export default function App() {
             onUnlockVault={handleUnlockVault}
             onCreateVault={handleCreateVault}
             onLockVault={handleLockVault}
+            onResetVault={handleResetVault}
             onSaveCredential={handleSaveCredential}
             onDeleteCredential={handleDeleteCredential}
             onUpdateProfile={updateProfile}
@@ -1872,6 +2097,36 @@ export default function App() {
             profileCount={profiles.length}
             onExportExtension={() => exportChromeExtensionZip(profiles, BANNER_URL)}
             onExportAndroid={() => exportAndroidKotlinZip(activeProfile.androidPairingCode)}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsPanel
+            lang={lang}
+            onLangChange={setLang}
+            theme={theme}
+            onThemeToggle={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+            profiles={profiles}
+            activeProfile={activeProfile}
+            selectedCount={selectedProfileIds.length}
+            onSelectProfile={setActiveProfileId}
+            onUpdateProfile={updateProfile}
+            audio={audio}
+            onAudioChange={setAudio}
+            onOpenAudioSettings={() => setAudioPanelOpen(true)}
+            notificationPermission={notificationPermission}
+            onRequestNotifications={handleRequestNotifications}
+            webhook={webhook}
+            onWebhookChange={setWebhook}
+            onOpenWebhookSettings={() => setWebhookPanelOpen(true)}
+            onOpenBackup={() => setBackupPanelOpen(true)}
+            onExportExtension={() => exportChromeExtensionZip(profiles, BANNER_URL)}
+            onOpenAndroid={() => setActiveTab('android')}
+            schedule={schedule}
+            onScheduleChange={setSchedule}
+            appEnabled={appEnabled}
+            onToggleAppEnabled={() => handleSetAppEnabled(!appEnabled)}
+            onLog={(level, en, bn) => addLog(level, en, bn)}
           />
         )}
       </main>
@@ -1924,6 +2179,20 @@ export default function App() {
         config={webhook}
         onConfigChange={setWebhook}
         activeProfile={activeProfile}
+        onLog={(level, en, bn) => addLog(level, en, bn)}
+      />
+
+      <EncryptedBackupModal
+        open={backupPanelOpen}
+        onClose={() => setBackupPanelOpen(false)}
+        lang={lang}
+        profiles={profiles}
+        vaultUnlocked={vaultUnlocked}
+        vaultCredentials={vaultCredentials}
+        webhook={webhook}
+        theme={theme}
+        audio={audio}
+        schedule={schedule}
         onLog={(level, en, bn) => addLog(level, en, bn)}
       />
     </div>

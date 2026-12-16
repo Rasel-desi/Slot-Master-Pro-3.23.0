@@ -1,6 +1,6 @@
 export type Language = 'en' | 'bn';
 export type ThemeMode = 'dark' | 'light';
-export type ActiveTab = 'run' | 'profiles' | 'vault' | 'android' | 'extension';
+export type ActiveTab = 'run' | 'profiles' | 'vault' | 'android' | 'extension' | 'settings';
 
 export type AutomationStatus = 'idle' | 'running' | 'paused' | 'stopped' | 'completed';
 
@@ -21,12 +21,14 @@ export interface WebfileSlot {
   fileId: string | null;
   fileName: string | null;
   fileSize: number;
+  fileHash?: string | null;
   uploadedAt: string | null;
   status: 'empty' | 'queued' | 'uploading' | 'failed' | 'retrying' | 'uploaded';
   attempts: number;
   maxRetries: number;
   lastError: string | null;
   simulateFailOnce?: boolean;
+  extractedApplicant?: ApplicantPdfDetails | null;
 }
 
 export interface ApplicantPdfDetails {
@@ -65,6 +67,7 @@ export interface ProfileSettings {
   id: string;
   label: string;
   applicantName: string;
+  dateOfBirth?: string;
   email: string;
   phone: string;
   portalUserNote: string;
@@ -109,7 +112,9 @@ export type AlertPattern =
   | 'triple'
   | 'ascending'
   | 'pulse'
-  | 'chime';
+  | 'chime'
+  | 'bell'
+  | 'fanfare';
 
 export interface AlertToneSettings {
   frequency: number; // Hz (220..2000)
@@ -184,6 +189,10 @@ export interface VaultCredential {
   provider: PaymentProvider;
   accountNumber: string;
   secretPin: string;
+  cardHolderName?: string;
+  cardIssueDate?: string;
+  cardExpiryDate?: string;
+  cardCvv?: string;
   updatedAt: string;
 }
 

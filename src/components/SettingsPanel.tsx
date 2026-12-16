@@ -1,0 +1,730 @@
+import {
+  Bell,
+  BellOff,
+  Check,
+  Copy,
+  Download,
+  FileLock2,
+  Globe,
+  Moon,
+  Power,
+  Puzzle,
+  RefreshCw,
+  Settings,
+  SlidersHorizontal,
+  Smartphone,
+  Sun,
+  Tag,
+  Volume2,
+  VolumeX,
+  Webhook,
+} from 'lucide-react';
+import {useState} from 'react';
+import type {
+  AudioConfig,
+  Language,
+  ProfileSettings,
+  ScheduleConfig,
+  ThemeMode,
+  WebhookConfig,
+} from '../types';
+import {hasActiveWebhookChannel} from '../utils/webhook';
+import {triggerNotification} from '../utils/audio';
+import {ScheduleTimerBar} from './ScheduleTimerBar';
+
+interface SettingsPanelProps {
+  lang: Language;
+  onLangChange: (lang: Language) => void;
+  theme: ThemeMode;
+  onThemeToggle: () => void;
+  profiles: ProfileSettings[];
+  activeProfile: ProfileSettings;
+  selectedCount: number;
+  onSelectProfile: (id: string) => void;
+  onUpdateProfile: (profile: ProfileSettings) => void;
+  audio: AudioConfig;
+  onAudioChange: (next: AudioConfig) => void;
+  onOpenAudioSettings: () => void;
+  notificationPermission: NotificationPermission | 'unsupported';
+  onRequestNotifications: () => void;
+  webhook: WebhookConfig;
+  onWebhookChange: (next: WebhookConfig) => void;
+  onOpenWebhookSettings: () => void;
+  onOpenBackup: () => void;
+  onExportExtension: () => void;
+  onOpenAndroid: () => void;
+  schedule: ScheduleConfig;
+  onScheduleChange: (next: ScheduleConfig) => void;
+  appEnabled: boolean;
+  onToggleAppEnabled: () => void;
+  onLog: (
+    level: 'info' | 'success' | 'warn' | 'error',
+    messageEn: string,
+    messageBn: string
+  ) => void;
+}
+
+function createCryptoPairingCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < 6; i++) {
+    out += chars[bytes[i] % chars.length];
+  }
+  return `${out.slice(0, 3)}-${out.slice(3)}`;
+}
+
+export function SettingsPanel({
+  lang,
+  onLangChange,
+  theme,
+  onThemeToggle,
+  profiles,
+  activeProfile,
+  selectedCount,
+  onSelectProfile,
+  onUpdateProfile,
+  audio,
+  onAudioChange,
+  onOpenAudioSettings,
+  notificationPermission,
+  onRequestNotifications,
+  webhook,
+  onWebhookChange,
+  onOpenWebhookSettings,
+  onOpenBackup,
+  onExportExtension,
+  onOpenAndroid,
+  schedule,
+  onScheduleChange,
+  appEnabled,
+  onToggleAppEnabled,
+  onLog,
+}: SettingsPanelProps) {
+  const [copiedCode, setCopiedCode] = useState(false);
+  const webhookActive = hasActiveWebhookChannel(webhook);
+  const tgConfigured = Boolean(webhook.telegram.botToken.trim() && webhook.telegram.chatId.trim());
+  const dcConfigured = Boolean(webhook.discord.webhookUrl.trim());
+  const alertsActive = audio.browserNotifications && notificationPermission === 'granted';
+
+  const handleCopyPairingCode = async () => {
+    try {
+      await navigator.clipboard.writeText(activeProfile.androidPairingCode);
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 1600);
+      onLog(
+        'info',
+        `Copied pairing code for ${activeProfile.label}.`,
+        `${activeProfile.label} এর পেয়ারিং কোড কপি করা হয়েছে।`
+      );
+    } catch {
+      onLog(
+        'warn',
+        'Clipboard blocked — copy the pairing code manually.',
+        'ক্লিপবোর্ড ব্লক হয়েছে — কোডটি ম্যানুয়ালি কপি করুন।'
+      );
+    }
+  };
+
+  const handleRegeneratePairingCode = () => {
+    const nextCode = createCryptoPairingCode();
+    onUpdateProfile({
+      ...activeProfile,
+      androidPairingCode: nextCode,
+    });
+    onLog(
+      'success',
+      `Generated new pairing code (${nextCode}) for ${activeProfile.label}.`,
+      `${activeProfile.label} এর জন্য নতুন পেয়ারিং কোড তৈরি হয়েছে (${nextCode})।`
+    );
+  };
+
+  const handleToggleBrowserNotifications = () => {
+    if (notificationPermission !== 'granted') {
+      onRequestNotifications();
+      return;
+    }
+    const next = !audio.browserNotifications;
+    onAudioChange({...audio, browserNotifications: next});
+    if (next) {
+      triggerNotification(
+        'Slot Master Pro 3.26.0',
+        lang === 'en' ? 'Desktop notifications enabled!' : 'ডেস্কটপ নোটিফিকেশন চালু হয়েছে!',
+        true
+      );
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h2 className="text-xl md:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50 flex items-center gap-2.5">
+            <Settings className="h-6 w-6 text-emerald-500" />
+            <span>{lang === 'en' ? 'Settings & Preferences' : 'সেটিংস ও পছন্দসমূহ'}</span>
+          </h2>
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+            {lang === 'en'
+              ? 'Control volume & audio alerts, desktop notifications, Telegram/Discord webhooks, encrypted JSON backups, auto-schedule, and pairing codes.'
+              : 'ভলিউম ও অডিও অ্যালার্ট, নোটিফিকেশন, ওয়েবহুক, এনক্রিপ্টেড JSON ব্যাকআপ, শিডিউল টাইমার ও পেয়ারিং কোড এখান থেকেই নিয়ন্ত্রণ করুন।'}
+          </p>
+        </div>
+      </div>
+
+      {/* Application Master ON / OFF Switch */}
+      <section
+        className={`rounded-xl border p-5 transition-colors ${
+          appEnabled
+            ? 'border-emerald-500/35 bg-emerald-500/[0.04] dark:bg-[#0D1624]'
+            : 'border-rose-500/40 bg-rose-500/[0.06] dark:bg-[#1A1018]'
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <div
+              className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
+                appEnabled
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                  : 'border-rose-500/40 bg-rose-500/15 text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              <Power className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  {lang === 'en' ? 'Application Master Switch' : 'এ্যাপ্লিকেশন অন / অফ সুইচ'}
+                </h3>
+                <span
+                  className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide ${
+                    appEnabled
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {appEnabled
+                    ? lang === 'en'
+                      ? 'ON'
+                      : 'চালু'
+                    : lang === 'en'
+                    ? 'OFF'
+                    : 'বন্ধ'}
+                </span>
+              </div>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                {lang === 'en'
+                  ? 'When turned OFF, all running profiles, the auto-schedule timer, and background OTP/date polling pause immediately. Your profiles, PDFs, vault, and settings remain safely saved.'
+                  : 'বন্ধ করলে চলমান সব প্রোফাইল, শিডিউল টাইমার এবং ব্যাকগ্রাউন্ড OTP/ডেট সিঙ্ক তাৎক্ষণিকভাবে স্থগিত হবে। আপনার সব প্রোফাইল, PDF, ভল্ট ও সেটিংস সম্পূর্ণ নিরাপদ থাকবে।'}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={appEnabled}
+            aria-label={
+              lang === 'en' ? 'Toggle application power' : 'এ্যাপ্লিকেশন চালু বা বন্ধ করুন'
+            }
+            onClick={onToggleAppEnabled}
+            className={`relative inline-flex h-7 w-14 shrink-0 items-center rounded-full transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
+              appEnabled ? 'bg-emerald-500' : 'bg-slate-400 dark:bg-slate-700'
+            }`}
+          >
+            <span
+              className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                appEnabled ? 'translate-x-8' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+      </section>
+
+      {/* Primary Settings Grid: Volume, Notifications, Webhooks, Encrypted JSON Backup */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+        {/* 1. Volume & Audio Alerts */}
+        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 flex flex-col justify-between gap-4">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-slate-100">
+                {audio.enabled ? (
+                  <Volume2 className="h-4 w-4 text-emerald-500" />
+                ) : (
+                  <VolumeX className="h-4 w-4 text-slate-400" />
+                )}
+                <span>{lang === 'en' ? 'Volume & Audio Alerts' : 'ভলিউম ও অডিও অ্যালার্ট'}</span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={audio.enabled}
+                aria-label={lang === 'en' ? 'Toggle sound' : 'সাউন্ড চালু বা বন্ধ করুন'}
+                onClick={() => onAudioChange({...audio, enabled: !audio.enabled})}
+                className={`relative inline-flex h-5 w-10 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                  audio.enabled ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                    audio.enabled ? 'translate-x-5' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {lang === 'en'
+                ? 'Adjust master volume and customize distinct alert sounds for OTP, slot found, and payment confirmed.'
+                : 'মাস্টার ভলিউম নিয়ন্ত্রণ করুন এবং OTP, স্লট ও পেমেন্ট কনফার্মের জন্য আলাদা সাউন্ড সেট করুন।'}
+            </p>
+            <div className="flex items-center gap-3 pt-1 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#08101C] px-3 py-2">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400 shrink-0">
+                {lang === 'en' ? 'Volume' : 'ভলিউম'}
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={audio.enabled ? audio.volume : 0}
+                aria-label={lang === 'en' ? 'Alert volume' : 'ভলিউম'}
+                onChange={(e) => {
+                  const vol = parseFloat(e.target.value);
+                  onAudioChange({...audio, enabled: vol > 0, volume: vol});
+                }}
+                className="flex-1 accent-emerald-500 cursor-pointer"
+              />
+              <span className="text-xs font-mono font-semibold tabular-nums text-slate-700 dark:text-slate-200 w-9 text-right">
+                {Math.round((audio.enabled ? audio.volume : 0) * 100)}%
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={onOpenAudioSettings}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-3.5 py-1.5 text-xs font-semibold text-white dark:text-slate-950 cursor-pointer"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <span>{lang === 'en' ? 'Customize Alert Tones' : 'অ্যালার্ট সাউন্ড সেটিংস'}</span>
+            </button>
+          </div>
+        </section>
+
+        {/* 2. Desktop Notifications */}
+        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 flex flex-col justify-between gap-4">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-slate-100">
+                {alertsActive ? (
+                  <Bell className="h-4 w-4 text-emerald-500" />
+                ) : (
+                  <BellOff className="h-4 w-4 text-slate-400" />
+                )}
+                <span>{lang === 'en' ? 'Desktop Notifications' : 'নোটিফিকেশন'}</span>
+              </div>
+              <span
+                className={`text-[11px] font-semibold ${
+                  alertsActive
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : notificationPermission === 'denied'
+                    ? 'text-rose-500'
+                    : 'text-slate-400'
+                }`}
+              >
+                {alertsActive
+                  ? lang === 'en'
+                    ? 'Enabled'
+                    : 'চালু'
+                  : notificationPermission === 'denied'
+                  ? lang === 'en'
+                    ? 'Blocked'
+                    : 'ব্লক করা'
+                  : lang === 'en'
+                  ? 'Off'
+                  : 'বন্ধ'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {lang === 'en'
+                ? 'Receive instant browser popup alerts even when working in another tab as soon as an OTP arrives or a slot is secured.'
+                : 'অন্য ট্যাবে কাজ করার সময়ও OTP এলে বা স্লট পাওয়ার সাথে সাথে ব্রাউজারে তাৎক্ষণিক পপআপ নোটিফিকেশন পান।'}
+            </p>
+            <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300 pt-0.5">
+              {lang === 'en' ? 'Browser Permission:' : 'ব্রাউজার পারমিশন:'}{' '}
+              <span className="font-semibold uppercase">{notificationPermission}</span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={handleToggleBrowserNotifications}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
+                alertsActive
+                  ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
+                  : 'bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 text-white dark:text-slate-950'
+              }`}
+            >
+              {alertsActive ? (
+                <Bell className="h-3.5 w-3.5" />
+              ) : (
+                <BellOff className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {alertsActive
+                  ? lang === 'en'
+                    ? 'Disable Alerts'
+                    : 'নোটিফিকেশন বন্ধ করুন'
+                  : lang === 'en'
+                  ? 'Enable Desktop Alerts'
+                  : 'নোটিফিকেশন চালু করুন'}
+              </span>
+            </button>
+            {alertsActive && (
+              <button
+                type="button"
+                onClick={() =>
+                  triggerNotification(
+                    'Slot Master Pro 3.26.0',
+                    lang === 'en'
+                      ? 'Test notification delivered successfully!'
+                      : 'টেস্ট নোটিফিকেশন সফলভাবে কাজ করছে!',
+                    true
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <span>{lang === 'en' ? 'Test Alert' : 'টেস্ট করুন'}</span>
+              </button>
+            )}
+          </div>
+        </section>
+
+        {/* 3. Notification Webhooks (Telegram & Discord) */}
+        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 flex flex-col justify-between gap-4">
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-slate-100">
+                <Webhook className="h-4 w-4 text-cyan-500" />
+                <span>
+                  {lang === 'en'
+                    ? 'Notification Hooks (Telegram & Discord)'
+                    : 'নোটিফিকেশন হুক (Telegram ও Discord)'}
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={webhook.enabled}
+                aria-label={lang === 'en' ? 'Toggle webhooks' : 'ওয়েবহুক চালু বা বন্ধ করুন'}
+                onClick={() => onWebhookChange({...webhook, enabled: !webhook.enabled})}
+                className={`relative inline-flex h-5 w-10 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                  webhook.enabled ? 'bg-cyan-500' : 'bg-slate-300 dark:bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                    webhook.enabled ? 'translate-x-5' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {lang === 'en'
+                ? 'Automatically forward slot found and booking confirmed alerts to your Telegram bot or Discord channel.'
+                : 'স্লট পাওয়া ও বুকিং কনফার্ম হওয়ার সাথে সাথে Telegram বট বা Discord চ্যানেলে অটো-নোটিফিকেশন পাঠান।'}
+            </p>
+            <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300 space-y-1 pt-1">
+              <div>
+                Status:{' '}
+                <span
+                  className={
+                    webhookActive
+                      ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                      : 'text-slate-400'
+                  }
+                >
+                  {webhookActive
+                    ? lang === 'en'
+                      ? 'Active'
+                      : 'চালু'
+                    : lang === 'en'
+                    ? 'Inactive'
+                    : 'বন্ধ'}
+                </span>
+              </div>
+              <div>
+                Telegram:{' '}
+                {tgConfigured
+                  ? webhook.telegram.enabled
+                    ? 'Enabled'
+                    : 'Paused'
+                  : 'Not configured'}{' '}
+                · Discord:{' '}
+                {dcConfigured
+                  ? webhook.discord.enabled
+                    ? 'Enabled'
+                    : 'Paused'
+                  : 'Not configured'}
+              </div>
+            </div>
+          </div>
+
+          <div className="pt-3 border-t border-slate-200 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={onOpenWebhookSettings}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 dark:bg-cyan-500 dark:hover:bg-cyan-400 px-3.5 py-1.5 text-xs font-semibold text-white dark:text-slate-950 cursor-pointer"
+            >
+              <Webhook className="h-3.5 w-3.5" />
+              <span>{lang === 'en' ? 'Configure Webhooks' : 'ওয়েবহুক সেটিংস'}</span>
+            </button>
+          </div>
+        </section>
+
+        {/* 4. Encrypted JSON Backup */}
+        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 flex flex-col justify-between gap-4">
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-slate-100">
+                <FileLock2 className="h-4 w-4 text-emerald-500" />
+                <span>{lang === 'en' ? 'Encrypted JSON Backup' : 'এনক্রিপ্টেড JSON ব্যাকআপ'}</span>
+              </div>
+              <span className="text-[11px] font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                AES-256-GCM
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {lang === 'en'
+                ? 'Export all profile settings, credentials metadata, webhooks, and preferences into a password-protected encrypted JSON file or verify existing backups.'
+                : 'সব প্রোফাইল সেটিংস, ক্রেডেনশিয়াল মেটাডেটা, ওয়েবহুক ও অ্যাপ সেটিংস পাসওয়ার্ড-সুরক্ষিত এনক্রিপ্টেড JSON ফাইলে এক্সপোর্ট বা যাচাই করুন।'}
+            </p>
+            <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300 pt-0.5">
+              {lang === 'en'
+                ? `Ready to protect ${profiles.length} profile(s), webhooks & preferences`
+                : `${profiles.length}টি প্রোফাইল, ওয়েবহুক ও সেটিংস ব্যাকআপের জন্য প্রস্তুত`}
+            </div>
+          </div>
+
+          <div className="pt-3 border-t border-slate-200 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={onOpenBackup}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3.5 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer"
+            >
+              <FileLock2 className="h-3.5 w-3.5" />
+              <span>{lang === 'en' ? 'Export / Verify Backup' : 'ব্যাকআপ এক্সপোর্ট / যাচাই'}</span>
+            </button>
+          </div>
+        </section>
+      </div>
+
+      {/* Chrome Extension ZIP Download */}
+      <section className="rounded-xl border border-emerald-500/30 bg-emerald-500/[0.04] dark:bg-[#0D1624] p-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/35 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+              <Puzzle className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm md:text-base font-bold text-slate-900 dark:text-slate-100">
+                  {lang === 'en'
+                    ? 'Chrome Extension ZIP Download'
+                    : 'ক্রোম এক্সটেনশন ZIP ডাউনলোড'}
+                </h3>
+                <span className="inline-flex items-center rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+                  Manifest V3
+                </span>
+              </div>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                {lang === 'en'
+                  ? `Export the ready-to-load Chrome extension ZIP bundled with all ${profiles.length} saved profile(s) and live 2-second Android OTP auto-fill.`
+                  : `আপনার সেভ করা ${profiles.length}টি প্রোফাইল ও ২-সেকেন্ড লাইভ এন্ড্রোয়েড OTP অটো-ফিল সহ ক্রোম এক্সটেনশন ZIP ফাইল ডাউনলোড করুন।`}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onExportExtension}
+            className="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-emerald-500/30 bg-gradient-to-b from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 px-4 text-xs sm:text-sm font-semibold text-white shadow-xs shadow-emerald-600/20 transition-all duration-150 active:scale-[0.98] whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="h-4 w-4 shrink-0" />
+            <span>{lang === 'en' ? 'Export Extension ZIP' : 'এক্সটেনশন ZIP ডাউনলোড'}</span>
+          </button>
+        </div>
+      </section>
+
+      {/* Auto-Schedule Timer */}
+      <section className="space-y-2">
+        <ScheduleTimerBar
+          lang={lang}
+          schedule={schedule}
+          selectedCount={selectedCount}
+          totalProfiles={profiles.length}
+          onScheduleChange={onScheduleChange}
+        />
+      </section>
+
+      {/* Secondary Grid: Pairing Code & Language/Appearance */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* Android Pairing Code */}
+        <section className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Tag className="h-4 w-4 text-emerald-500" />
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                {lang === 'en'
+                  ? 'Android OTP Pairing Code & Label'
+                  : 'এন্ড্রোয়েড OTP পেয়ারিং কোড ও লেবেল'}
+              </h3>
+            </div>
+            <select
+              value={activeProfile.id}
+              onChange={(e) => onSelectProfile(e.target.value)}
+              aria-label={lang === 'en' ? 'Select profile for pairing code' : 'পেয়ারিং কোডের প্রোফাইল'}
+              className="rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] px-3 py-1.5 text-xs font-medium text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none max-w-[220px]"
+            >
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <label className="space-y-1.5">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                {lang === 'en' ? 'Profile Label' : 'প্রোফাইল লেবেল'}
+              </span>
+              <input
+                type="text"
+                value={activeProfile.label}
+                onChange={(e) => onUpdateProfile({...activeProfile, label: e.target.value})}
+                placeholder={lang === 'en' ? 'e.g. Dhaka Family 1' : 'যেমন: ঢাকা ফ্যামিলি ১'}
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] px-3 py-2 text-xs font-medium text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+              />
+            </label>
+
+            <div className="space-y-1.5">
+              <span className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                {lang === 'en' ? 'Pairing Code (OTP Link)' : 'পেয়ারিং কোড (OTP সংযোগ)'}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <div className="flex-1 rounded-lg border border-emerald-500/40 bg-emerald-500/[0.06] dark:bg-[#070E17] px-3 py-2 font-mono text-xs font-bold tracking-[0.16em] text-emerald-700 dark:text-emerald-300 select-all">
+                  {activeProfile.androidPairingCode}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCopyPairingCode}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1B2B] hover:bg-slate-50 dark:hover:bg-slate-800 px-2.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer shrink-0"
+                  title={lang === 'en' ? 'Copy pairing code' : 'কোড কপি করুন'}
+                >
+                  {copiedCode ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRegeneratePairingCode}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1B2B] hover:bg-slate-50 dark:hover:bg-slate-800 px-2.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer shrink-0"
+                  title={lang === 'en' ? 'Generate new code' : 'নতুন কোড তৈরি করুন'}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan-500/25 bg-cyan-500/[0.05] px-3 py-2 text-xs text-slate-700 dark:text-slate-300">
+            <div className="flex items-start gap-2 min-w-0">
+              <Smartphone className="h-4 w-4 text-cyan-500 shrink-0 mt-0.5" />
+              <span>
+                {lang === 'en'
+                  ? 'Routes incoming Login & Payment OTP SMS from your Android phone strictly to this profile.'
+                  : 'আপনার এন্ড্রোয়েড ফোনের লগইন ও পেমেন্ট OTP SMS শুধুমাত্র এই প্রোফাইলে অটো-ফিলাপ করে।'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenAndroid}
+              className="text-xs font-semibold text-cyan-700 dark:text-cyan-300 hover:underline whitespace-nowrap cursor-pointer shrink-0"
+            >
+              {lang === 'en' ? 'Android Bridge →' : 'এন্ড্রোয়েড ব্রিজ →'}
+            </button>
+          </div>
+        </section>
+
+        {/* Language & Appearance */}
+        <section className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 flex flex-col justify-between gap-4">
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-slate-100">
+              <Globe className="h-4 w-4 text-indigo-500" />
+              <span>{lang === 'en' ? 'Language & Appearance' : 'ভাষা ও থিম'}</span>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {lang === 'en'
+                ? 'Switch between English and বাংলা interface or toggle dark/light workspace theme.'
+                : 'ইংরেজি ও বাংলা ভাষা এবং ডার্ক বা লাইট থিম পরিবর্তন করুন।'}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">
+            <div className="inline-flex items-center rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] p-0.5">
+              <button
+                type="button"
+                onClick={() => onLangChange('en')}
+                className={`px-3 py-1 text-xs font-semibold rounded-md cursor-pointer ${
+                  lang === 'en'
+                    ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                English
+              </button>
+              <button
+                type="button"
+                onClick={() => onLangChange('bn')}
+                className={`px-3 py-1 text-xs font-semibold rounded-md cursor-pointer ${
+                  lang === 'bn'
+                    ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                বাংলা
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={onThemeToggle}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              {theme === 'dark' ? (
+                <Sun className="h-3.5 w-3.5 text-amber-400" />
+              ) : (
+                <Moon className="h-3.5 w-3.5 text-slate-600" />
+              )}
+              <span>
+                {theme === 'dark'
+                  ? lang === 'en'
+                    ? 'Switch to Light'
+                    : 'লাইট মোড'
+                  : lang === 'en'
+                  ? 'Switch to Dark'
+                  : 'ডার্ক মোড'}
+              </span>
+            </button>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

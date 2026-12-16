@@ -400,6 +400,8 @@ async function startServer() {
 
       const body = req.body as Record<string, unknown> | undefined;
       const imageBase64Raw = typeof body?.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+      const rawText =
+        typeof body?.rawText === 'string' ? body.rawText.trim().slice(0, 6000) : '';
       const mimeType =
         body?.mimeType === 'image/png' ||
         body?.mimeType === 'image/jpeg' ||
@@ -416,6 +418,24 @@ async function startServer() {
 
       try {
         const ai = createGeminiClient();
+        const promptText =
+          'Extract the applicant details from this Indian Visa / IVAC webfile PDF page. ' +
+          'Return exact values for:\n' +
+          '- fullName (applicant full name, Combining Given Name + Surname if split)\n' +
+          '- bgdrNo (the BGDR / webfile registration number starting with BGD if present)\n' +
+          '- mobileNo (Bangladesh phone number)\n' +
+          '- email\n' +
+          '- passportNo\n' +
+          '- dateOfBirth (look carefully for "Date of Birth", "DOB", or birth date; return strictly in YYYY-MM-DD format if clearly readable, e.g. 15-DEC-1992 -> 1992-12-15, 05/03/1995 -> 1995-03-05)\n' +
+          '- missionName (Indian Mission city such as Dhaka, Chattogram/Chittagong, Rajshahi, Khulna, or Sylhet)\n' +
+          '- centerName (IVAC center name such as Jamuna Future Park, Motijheel, Cumilla, Noakhali, Brahmanbaria, Bogura, Rangpur, Thakurgaon, Kushtia, Jashore, Satkhira, Barishal, or Mymensingh)\n' +
+          '- visaCategory (STRICTLY the "Visa Type" / "Category" such as Medical, Medical Attendant, Tourist, Business, Student, Entry Visa (X), Double Entry, Transit, Employment, Conference, Research, or Journalist. NEVER use "No. of Entries" like Single/Double/Multiple unless the Visa Type itself is literally Double Entry.)\n' +
+          'If a field is not visible or unreadable, return an empty string "".\n' +
+          'PHOTO LOCATION (CRITICAL): Locate ONLY the real human applicant\'s rectangular passport-style photograph showing a PERSON\'S FACE, HEAD, AND SHOULDERS (on Indian Visa / IVAC webfile forms this is commonly directly BELOW the top-left logo/emblem, or in the top-right photo box). ' +
+          'NEVER select any logo, emblem, Ashoka pillar/lion symbol, Indian flag, IVAC badge, watermark, signature, stamp, QR code, or barcode. ' +
+          'Return photoBox with normalized coordinates ymin, xmin, ymax, xmax on a 0 to 1000 scale (top-left origin). If no real human portrait photo is visible, set photoBoxFound to false and zeros.' +
+          (rawText ? `\n\nEmbedded PDF text (for faster exact reading):\n"""\n${rawText}\n"""` : '');
+
         const response = await ai.models.generateContent({
           model: 'gemini-4-hydrogen',
           contents: {
@@ -427,21 +447,13 @@ async function startServer() {
                 },
               },
               {
-                text:
-                  'Extract the applicant details from this Indian Visa / IVAC webfile PDF page. ' +
-                  'Return exact values for: fullName, bgdrNo (the BGDR / webfile registration number starting with BGD if present), ' +
-                  'mobileNo, email, passportNo, dateOfBirth (as printed, e.g. DD/MM/YYYY), ' +
-                  'missionName (Indian Mission city such as Dhaka, Chattogram/Chittagong, Rajshahi, Khulna, or Sylhet), ' +
-                  'centerName (IVAC center name such as Jamuna Future Park, Motijheel, Cumilla, Noakhali, Brahmanbaria, Bogura, Rangpur, Thakurgaon, Kushtia, Jashore, Satkhira, Barishal, or Mymensingh), ' +
-                  'and visaCategory (such as Medical, Tourist, Business, Student, Entry, or Double Entry/Transit). ' +
-                  'If a field is not visible or unreadable, return an empty string "". ' +
-                  'Also locate the rectangular portrait photo of the applicant on the page and return photoBox with normalized coordinates ymin, xmin, ymax, xmax on a 0 to 1000 scale (top-left origin). If no portrait photo is visible, set photoBoxFound to false and zeros.',
+                text: promptText,
               },
             ],
           },
           config: {
             systemInstruction:
-              'You are a precise document data extractor for Indian Visa webfile forms. Extract only visible text accurately without inventing or guessing missing fields.',
+              'You are a precise document data extractor for Indian Visa webfile forms. Extract only visible text accurately without inventing or guessing missing fields. Always convert Date of Birth to YYYY-MM-DD when readable, never confuse Visa Type with Number of Entries, and for photoBox locate ONLY the real human face/head-and-shoulders passport photograph — NEVER a logo, emblem, seal, barcode, or QR code.',
             thinkingConfig: {thinkingLevel: ThinkingLevel.LOW},
             responseMimeType: 'application/json',
             responseSchema: {
@@ -484,22 +496,54 @@ async function startServer() {
         }
 
         const photoBoxRaw = parsed.photoBox as Record<string, unknown> | undefined;
-        const ymin = Number(photoBoxRaw?.ymin);
-        const xmin = Number(photoBoxRaw?.xmin);
-        const ymax = Number(photoBoxRaw?.ymax);
-        const xmax = Number(photoBoxRaw?.xmax);
-        const hasValidBox =
-          parsed.photoBoxFound === true &&
+        let ymin = Number(photoBoxRaw?.ymin);
+        let xmin = Number(photoBoxRaw?.xmin);
+        let ymax = Number(photoBoxRaw?.ymax);
+        let xmax = Number(photoBoxRaw?.xmax);
+
+        let normalizedBox: {ymin: number; xmin: number; ymax: number; xmax: number} | null = null;
+        if (
+          photoBoxRaw &&
           Number.isFinite(ymin) &&
           Number.isFinite(xmin) &&
           Number.isFinite(ymax) &&
           Number.isFinite(xmax) &&
-          ymax > ymin + 20 &&
-          xmax > xmin + 20 &&
-          ymin >= 0 &&
-          xmin >= 0 &&
-          ymax <= 1000 &&
-          xmax <= 1000;
+          (ymax !== 0 || xmax !== 0 || ymin !== 0 || xmin !== 0)
+        ) {
+          // Auto-scale 0..1 coordinates up to 0..1000 if model returned fractional coordinates
+          const maxCoord = Math.max(Math.abs(ymin), Math.abs(xmin), Math.abs(ymax), Math.abs(xmax));
+          if (maxCoord > 0 && maxCoord <= 1.05) {
+            ymin *= 1000;
+            xmin *= 1000;
+            ymax *= 1000;
+            xmax *= 1000;
+          }
+          // Ensure min <= max
+          if (ymin > ymax) [ymin, ymax] = [ymax, ymin];
+          if (xmin > xmax) [xmin, xmax] = [xmax, xmin];
+          ymin = Math.max(0, Math.min(1000, ymin));
+          xmin = Math.max(0, Math.min(1000, xmin));
+          ymax = Math.max(0, Math.min(1000, ymax));
+          xmax = Math.max(0, Math.min(1000, xmax));
+
+          const boxW = xmax - xmin;
+          const boxH = ymax - ymin;
+          const areaFraction = (boxW * boxH) / 1_000_000;
+          const looksValid =
+            boxW >= 25 &&
+            boxH >= 25 &&
+            areaFraction <= 0.6 &&
+            parsed.photoBoxFound !== false;
+          // Accept even if photoBoxFound was omitted whenever coordinates look realistic
+          if (looksValid) {
+            normalizedBox = {
+              ymin: Math.round(ymin),
+              xmin: Math.round(xmin),
+              ymax: Math.round(ymax),
+              xmax: Math.round(xmax),
+            };
+          }
+        }
 
         res.json({
           ok: true,
@@ -513,20 +557,27 @@ async function startServer() {
             missionName: typeof parsed.missionName === 'string' ? parsed.missionName.trim() : '',
             centerName: typeof parsed.centerName === 'string' ? parsed.centerName.trim() : '',
             visaCategory: typeof parsed.visaCategory === 'string' ? parsed.visaCategory.trim() : '',
-            photoBox: hasValidBox ? {ymin, xmin, ymax, xmax} : null,
+            photoBox: normalizedBox,
           },
         });
       } catch (err) {
         const message = err instanceof Error ? err.message : 'PDF extraction failed.';
+        const isQuota =
+          message.includes('RESOURCE_EXHAUSTED') ||
+          message.includes('429') ||
+          message.toLowerCase().includes('quota');
         const statusCode =
           message.includes('PERMISSION_DENIED') || message.includes('403')
             ? 403
-            : message.includes('RESOURCE_EXHAUSTED') || message.includes('429')
+            : isQuota
             ? 429
             : 500;
         res.status(statusCode).json({
           ok: false,
-          error: message,
+          code: isQuota ? 'QUOTA_EXCEEDED' : 'EXTRACTION_FAILED',
+          error: isQuota
+            ? 'Server OCR daily quota reached — using local PDF extraction.'
+            : message.slice(0, 220),
         });
       }
     }

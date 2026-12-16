@@ -12,15 +12,15 @@ import {
   BellRing,
   Smartphone,
   ShieldCheck,
-  SlidersHorizontal,
   Layers,
   Plus,
   Zap,
   CheckSquare,
   Square as UncheckedSquare,
-  Webhook,
   Share2,
   ReceiptText,
+  Pencil,
+  User,
 } from 'lucide-react';
 import {useMemo, useState} from 'react';
 import {AnimatePresence, motion} from 'motion/react';
@@ -29,6 +29,7 @@ import {IVAC_MISSIONS, PAYMENT_PROVIDERS} from '../data/ivacCatalog';
 import {DateDemoChecker} from './DateDemoChecker';
 import {ApplicantDetailsCard} from './ApplicantDetailsCard';
 import {ScheduleTimerBar} from './ScheduleTimerBar';
+import {SlotSuccessAnalyticsChart} from './SlotSuccessAnalyticsChart';
 import type {
   AutomationStage,
   DateServerSyncStatus,
@@ -75,11 +76,11 @@ interface RunConsoleProps {
   onAutoFillPaymentPin: () => void;
   onAutoFillPaymentOtp: () => void;
   onConfirmPayment: () => void;
+  onConfirmPaymentForProfile: (profileId: string) => void;
   onClearLogs: () => void;
   onOpenProfiles: () => void;
+  onEditProfile: (profileId: string) => void;
   onOpenVault: () => void;
-  onOpenAudioSettings: () => void;
-  onOpenWebhookSettings: () => void;
   schedule: ScheduleConfig;
   onScheduleChange: (next: ScheduleConfig) => void;
   onLog: (level: LogEntry['level'], en: string, bn: string) => void;
@@ -95,24 +96,43 @@ const STAGE_ORDER: AutomationStage[] = [
   'confirmed',
 ];
 
-function getStageVisuals(stage: AutomationStage, status: RoundRobinState['status']) {
+function getStageVisuals(
+  stage: AutomationStage,
+  status: RoundRobinState['status'],
+  hasPersistedConfirmed = false
+) {
   const isLoginGroup =
     stage === 'login' || stage === 'mission' || stage === 'upload' || stage === 'otp';
   const isSlot = stage === 'slot';
   const isPayment = stage === 'payment';
-  const isConfirmed = stage === 'confirmed' || status === 'completed';
+  const isLiveConfirmed = stage === 'confirmed' || status === 'completed';
+  const isPersistedConfirmed = hasPersistedConfirmed && status === 'idle' && stage === 'idle';
 
+  if (isLiveConfirmed || isPersistedConfirmed) {
+    return {
+      group: 'confirmed' as const,
+      pulseClass: isLiveConfirmed ? 'runner-pulse-confirmed' : '',
+      cardBorder:
+        'border-emerald-500/65 dark:border-emerald-400/55 bg-gradient-to-b from-emerald-50/70 via-white to-white dark:from-emerald-950/30 dark:via-[#0C1826] dark:to-[#0B1422] shadow-sm shadow-emerald-900/5 dark:shadow-black/30',
+      dotColor: 'bg-emerald-500 dark:bg-emerald-400',
+      pingColor: 'bg-emerald-400',
+      badgeText: 'text-emerald-700 dark:text-emerald-300',
+      barColor: 'from-emerald-500 to-green-400',
+      flashColor: 'rgba(16, 185, 129, 0.14)',
+      shouldPulse: isLiveConfirmed,
+    };
+  }
   if (isPayment) {
     return {
       group: 'payment' as const,
       pulseClass: 'runner-pulse-payment',
       cardBorder:
-        'border-amber-500/80 dark:border-amber-400/75 bg-amber-500/[0.06] dark:bg-amber-500/[0.09]',
+        'border-amber-400/70 dark:border-amber-500/50 bg-gradient-to-b from-amber-50/65 via-white to-white dark:from-amber-950/25 dark:via-[#0D1726] dark:to-[#0B1422]',
       dotColor: 'bg-amber-500 dark:bg-amber-400',
       pingColor: 'bg-amber-400',
       badgeText: 'text-amber-700 dark:text-amber-300',
-      barColor: 'from-amber-400 to-orange-500',
-      flashColor: 'rgba(245, 158, 11, 0.22)',
+      barColor: 'from-amber-400 to-orange-400',
+      flashColor: 'rgba(245, 158, 11, 0.14)',
       shouldPulse: status !== 'stopped',
     };
   }
@@ -121,12 +141,12 @@ function getStageVisuals(stage: AutomationStage, status: RoundRobinState['status
       group: 'slot' as const,
       pulseClass: 'runner-pulse-slot',
       cardBorder:
-        'border-emerald-500/80 dark:border-emerald-400/75 bg-emerald-500/[0.07] dark:bg-emerald-500/[0.11]',
-      dotColor: 'bg-emerald-500 dark:bg-emerald-400',
-      pingColor: 'bg-emerald-400',
-      badgeText: 'text-emerald-700 dark:text-emerald-300',
-      barColor: 'from-emerald-500 to-teal-400',
-      flashColor: 'rgba(16, 185, 129, 0.22)',
+        'border-teal-400/70 dark:border-teal-500/50 bg-gradient-to-b from-teal-50/60 via-white to-white dark:from-teal-950/25 dark:via-[#0C1826] dark:to-[#0B1422]',
+      dotColor: 'bg-teal-500 dark:bg-teal-400',
+      pingColor: 'bg-teal-400',
+      badgeText: 'text-teal-700 dark:text-teal-300',
+      barColor: 'from-teal-500 to-cyan-400',
+      flashColor: 'rgba(20, 184, 166, 0.14)',
       shouldPulse: status === 'running',
     };
   }
@@ -135,39 +155,25 @@ function getStageVisuals(stage: AutomationStage, status: RoundRobinState['status
       group: 'login' as const,
       pulseClass: 'runner-pulse-login',
       cardBorder:
-        'border-sky-500/75 dark:border-sky-400/70 bg-sky-500/[0.06] dark:bg-sky-500/[0.1]',
+        'border-sky-400/65 dark:border-sky-500/45 bg-gradient-to-b from-sky-50/60 via-white to-white dark:from-sky-950/25 dark:via-[#0C1726] dark:to-[#0B1422]',
       dotColor: 'bg-sky-500 dark:bg-sky-400',
       pingColor: 'bg-sky-400',
       badgeText: 'text-sky-700 dark:text-sky-300',
-      barColor: 'from-sky-500 to-cyan-400',
-      flashColor: 'rgba(56, 189, 248, 0.22)',
+      barColor: 'from-sky-500 to-blue-400',
+      flashColor: 'rgba(56, 189, 248, 0.14)',
       shouldPulse: status === 'running',
-    };
-  }
-  if (isConfirmed) {
-    return {
-      group: 'confirmed' as const,
-      pulseClass: '',
-      cardBorder:
-        'border-cyan-500/70 dark:border-cyan-400/65 bg-cyan-500/[0.06] dark:bg-cyan-500/[0.09]',
-      dotColor: 'bg-cyan-500 dark:bg-cyan-400',
-      pingColor: 'bg-cyan-400',
-      badgeText: 'text-cyan-700 dark:text-cyan-300',
-      barColor: 'from-emerald-400 to-cyan-400',
-      flashColor: 'rgba(34, 211, 238, 0.18)',
-      shouldPulse: false,
     };
   }
   return {
     group: 'idle' as const,
     pulseClass: '',
     cardBorder:
-      'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#070E17] hover:border-slate-300 dark:hover:border-slate-700',
+      'border-slate-200/90 dark:border-slate-800/90 bg-white dark:bg-[#0B1422] hover:border-slate-300 dark:hover:border-slate-700 hover:bg-slate-50/60 dark:hover:bg-[#0E1A2C]',
     dotColor: 'bg-slate-400 dark:bg-slate-600',
     pingColor: 'bg-slate-400',
     badgeText: 'text-slate-500 dark:text-slate-400',
     barColor: 'from-slate-300 to-slate-400 dark:from-slate-700 dark:to-slate-600',
-    flashColor: 'rgba(148, 163, 184, 0.08)',
+    flashColor: 'rgba(148, 163, 184, 0.06)',
     shouldPulse: false,
   };
 }
@@ -207,11 +213,11 @@ export function RunConsole({
   onAutoFillPaymentPin,
   onAutoFillPaymentOtp,
   onConfirmPayment,
+  onConfirmPaymentForProfile,
   onClearLogs,
   onOpenProfiles,
+  onEditProfile,
   onOpenVault,
-  onOpenAudioSettings,
-  onOpenWebhookSettings,
   schedule,
   onScheduleChange,
   onLog,
@@ -244,6 +250,17 @@ export function RunConsole({
 
   const runningCount = useMemo(
     () => profiles.filter((p) => profileStates[p.id]?.status === 'running').length,
+    [profiles, profileStates]
+  );
+
+  const confirmedCount = useMemo(
+    () =>
+      profiles.filter(
+        (p) =>
+          profileStates[p.id]?.status === 'completed' ||
+          profileStates[p.id]?.stage === 'confirmed' ||
+          Boolean(p.lastConfirmed)
+      ).length,
     [profiles, profileStates]
   );
 
@@ -356,6 +373,15 @@ export function RunConsole({
               · {runningCount}/{profiles.length}{' '}
               {lang === 'en' ? 'running' : 'চলছে'}
             </span>
+            {confirmedCount > 0 && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-green-500/50 bg-green-600 dark:bg-green-500 px-2.5 py-0.5 text-[11px] font-bold text-white dark:text-slate-950 shadow-xs shadow-green-500/25 whitespace-nowrap">
+                <span className="h-2 w-2 rounded-full bg-white dark:bg-slate-950 shrink-0" />
+                <span>
+                  {confirmedCount}{' '}
+                  {lang === 'en' ? 'Paid Confirmed' : 'পেমেন্ট কনফার্ম'}
+                </span>
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -380,9 +406,9 @@ export function RunConsole({
               type="button"
               onClick={onStartSelected}
               disabled={selectedProfileIds.length === 0}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-3 py-1.5 text-xs font-semibold text-white dark:text-slate-950 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              className="ctrl-btn-spin ctrl-btn-start inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-500 dark:from-emerald-500 dark:via-emerald-400 dark:to-teal-400 px-3.5 py-1.5 text-xs font-bold text-white dark:text-slate-950 shadow-sm shadow-emerald-600/25 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
             >
-              <Play className="h-3.5 w-3.5" />
+              <Play className="h-3.5 w-3.5 fill-current" />
               <span>
                 {lang === 'en'
                   ? `Start (${selectedProfileIds.length})`
@@ -394,9 +420,9 @@ export function RunConsole({
               onClick={onPauseSelected}
               disabled={selectedProfileIds.length === 0}
               title={lang === 'en' ? 'Pause selected profiles' : 'নির্বাচিত প্রোফাইল পজ করুন'}
-              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/12 px-2.5 py-1.5 text-xs font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-45 cursor-pointer whitespace-nowrap"
+              className="ctrl-btn-spin ctrl-btn-pause inline-flex items-center gap-1.5 rounded-full bg-amber-50 dark:bg-amber-950/55 px-3 py-1.5 text-xs font-bold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/65 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
             >
-              <Pause className="h-3.5 w-3.5" />
+              <Pause className="h-3.5 w-3.5 fill-current" />
               <span>{lang === 'en' ? 'Pause' : 'পজ'}</span>
             </button>
             <button
@@ -404,9 +430,9 @@ export function RunConsole({
               onClick={onStopSelected}
               disabled={selectedProfileIds.length === 0}
               title={lang === 'en' ? 'Stop selected profiles' : 'নির্বাচিত প্রোফাইল বন্ধ করুন'}
-              className="inline-flex items-center gap-1 rounded-lg border border-rose-500/50 bg-rose-500/12 px-2.5 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 disabled:opacity-45 cursor-pointer whitespace-nowrap"
+              className="ctrl-btn-spin ctrl-btn-stop inline-flex items-center gap-1.5 rounded-full bg-rose-50 dark:bg-rose-950/55 px-3 py-1.5 text-xs font-bold text-rose-700 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/65 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
             >
-              <Square className="h-3.5 w-3.5" />
+              <Square className="h-3.5 w-3.5 fill-current" />
               <span>{lang === 'en' ? 'Stop' : 'স্টপ'}</span>
             </button>
             <button
@@ -445,81 +471,138 @@ export function RunConsole({
           onScheduleChange={onScheduleChange}
         />
 
-        {/* Selectable Parallel Profile Tiles with Stage Pulse & Transition Animations */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+        {/* Selectable Parallel Profile Tiles with Photo, Main Name & Large Controls */}
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
           {profiles.map((p) => {
             const pState = profileStates[p.id];
             const isSelected = selectedProfileIds.includes(p.id);
             const isActiveView = p.id === profile.id;
             const pStatus = pState?.status || 'idle';
             const pStage = pState?.stage || 'idle';
-            const visuals = getStageVisuals(pStage, pStatus);
+            const isPaymentConfirmed =
+              pStatus === 'completed' ||
+              pStage === 'confirmed' ||
+              (Boolean(p.lastConfirmed) && pStatus === 'idle' && pStage === 'idle');
+            const visuals = getStageVisuals(pStage, pStatus, Boolean(p.lastConfirmed));
             const stageIdx = STAGE_ORDER.indexOf(pStage);
             const stagePct =
-              pStage === 'confirmed'
+              isPaymentConfirmed
                 ? 100
                 : stageIdx >= 0
                 ? Math.round(((stageIdx + 1) / STAGE_ORDER.length) * 100)
                 : 0;
-            const statusColor =
-              pStatus === 'running'
-                ? 'text-emerald-600 dark:text-emerald-400'
-                : pStatus === 'paused'
-                ? 'text-amber-600 dark:text-amber-400'
-                : pStatus === 'completed'
-                ? 'text-cyan-600 dark:text-cyan-400'
-                : pStatus === 'stopped'
-                ? 'text-rose-600 dark:text-rose-400'
-                : 'text-slate-500 dark:text-slate-400';
+            const statusColor = isPaymentConfirmed
+              ? 'text-white dark:text-slate-950 bg-green-600 dark:bg-green-500 border-green-500 shadow-xs shadow-green-500/30'
+              : pStatus === 'running'
+              ? 'text-cyan-700 dark:text-cyan-300 bg-cyan-500/12 border-cyan-500/35'
+              : pStatus === 'paused'
+              ? 'text-amber-700 dark:text-amber-300 bg-amber-500/12 border-amber-500/35'
+              : pStatus === 'stopped'
+              ? 'text-rose-700 dark:text-rose-300 bg-rose-500/12 border-rose-500/35'
+              : 'text-slate-600 dark:text-slate-300 bg-slate-200/70 dark:bg-slate-800/80 border-slate-300/70 dark:border-slate-700';
 
-            const compactStageText =
-              pStage === 'payment'
-                ? lang === 'en'
-                  ? 'Payment'
-                  : 'পেমেন্ট'
-                : pStage === 'slot'
-                ? lang === 'en'
-                  ? 'Slot check'
-                  : 'স্লট চেক'
-                : pStage === 'confirmed'
-                ? lang === 'en'
-                  ? 'Confirmed'
-                  : 'সম্পন্ন'
-                : pStage === 'idle'
-                ? lang === 'en'
-                  ? 'Ready'
-                  : 'প্রস্তুত'
-                : lang === 'en'
-                ? stageLabelMap[pStage]
-                : stageLabelMap[pStage];
+            const statusLabel = isPaymentConfirmed
+              ? lang === 'en'
+                ? 'PAID ✓'
+                : 'কনফার্ম ✓'
+              : pStatus === 'running'
+              ? lang === 'en'
+                ? 'RUNNING'
+                : 'চলছে'
+              : pStatus === 'paused'
+              ? lang === 'en'
+                ? 'PAUSED'
+                : 'পজ'
+              : pStatus === 'stopped'
+              ? lang === 'en'
+                ? 'STOPPED'
+                : 'বন্ধ'
+              : lang === 'en'
+              ? 'READY'
+              : 'প্রস্তুত';
 
-            const cardHighlightClass =
-              visuals.shouldPulse
-                ? `${visuals.cardBorder} ${visuals.pulseClass}`
-                : isActiveView
-                ? 'border-emerald-500 bg-emerald-500/8 dark:bg-emerald-500/12'
-                : visuals.cardBorder;
+            const mainApplicantName =
+              p.applicantName?.trim() ||
+              p.extractedApplicant?.fullName?.trim() ||
+              p.webfiles?.[0]?.extractedApplicant?.fullName?.trim() ||
+              '';
+
+            const applicantPhotoUrl =
+              p.extractedApplicant?.photoDataUrl ||
+              p.webfiles?.[0]?.extractedApplicant?.photoDataUrl ||
+              p.webfiles.find((w) => Boolean(w.extractedApplicant?.photoDataUrl))
+                ?.extractedApplicant?.photoDataUrl ||
+              null;
+
+            const compactStageText = isPaymentConfirmed
+              ? lang === 'en'
+                ? 'Slot & Payment Confirmed'
+                : 'স্লট ও পেমেন্ট কনফার্ম হয়েছে'
+              : pStage === 'payment'
+              ? lang === 'en'
+                ? 'Slot Found · Payment Ready'
+                : 'স্লট পাওয়া গেছে · পেমেন্ট করুন'
+              : pStage === 'slot'
+              ? lang === 'en'
+                ? 'Slot check'
+                : 'স্লট চেক চলছে'
+              : pStage === 'idle'
+              ? lang === 'en'
+                ? 'Ready to start'
+                : 'শুরুর জন্য প্রস্তুত'
+              : stageLabelMap[pStage];
+
+            const isSlotFoundSuccess =
+              !isPaymentConfirmed && (Boolean(pState?.foundDate) || pStage === 'payment');
+            const hasSlotSucceeded = isPaymentConfirmed || isSlotFoundSuccess;
+
+            const cardHighlightClass = isPaymentConfirmed
+              ? `${visuals.cardBorder} ${visuals.pulseClass}`
+              : visuals.shouldPulse
+              ? `${visuals.cardBorder} ${visuals.pulseClass}`
+              : isActiveView
+              ? 'border-emerald-500/65 dark:border-emerald-400/55 bg-gradient-to-b from-slate-50/90 to-white dark:from-[#101F34] dark:to-[#0C1626]'
+              : visuals.cardBorder;
 
             return (
               <motion.div
                 key={p.id}
                 layout
                 onClick={() => onSelectProfile(p.id)}
-                whileTap={{scale: 0.99}}
-                transition={{layout: {duration: 0.25, ease: 'easeOut'}}}
-                className={`relative overflow-hidden rounded-lg border p-3 transition-[border-color,background-color,box-shadow] duration-500 ease-out cursor-pointer flex items-start gap-2.5 ${cardHighlightClass} ${
+                whileTap={{scale: 0.992}}
+                transition={{layout: {duration: 0.28, ease: [0.22, 1, 0.36, 1]}}}
+                className={`profile-card-elevate relative overflow-hidden rounded-xl border p-3.5 pb-4 cursor-pointer flex flex-col gap-3 ${cardHighlightClass} ${
                   isActiveView
-                    ? visuals.group === 'payment'
-                      ? 'ring-1 ring-amber-400/55 dark:ring-amber-400/45'
+                    ? isPaymentConfirmed
+                      ? 'ring-1 ring-emerald-500/50 dark:ring-emerald-400/45 shadow-md shadow-emerald-900/10 dark:shadow-black/40'
+                      : visuals.group === 'payment'
+                      ? 'ring-1 ring-amber-400/55 dark:ring-amber-400/45 shadow-md shadow-amber-900/10 dark:shadow-black/40'
                       : visuals.group === 'login'
-                      ? 'ring-1 ring-sky-400/55 dark:ring-sky-400/45'
-                      : 'ring-1 ring-emerald-500/40 dark:ring-emerald-400/35'
+                      ? 'ring-1 ring-sky-400/50 dark:ring-sky-400/40 shadow-md shadow-sky-900/10 dark:shadow-black/40'
+                      : 'ring-1 ring-emerald-500/35 dark:ring-emerald-400/35 shadow-md shadow-slate-900/8 dark:shadow-black/40'
                     : ''
                 }`}
               >
-                {/* One-shot transition shimmer when stage switches between login, slot, payment */}
+                {/* Refined 2px top status accent bar for active or stage-highlighted cards */}
+                {(isActiveView || isPaymentConfirmed || visuals.group !== 'idle') && (
+                  <div
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${
+                      isPaymentConfirmed
+                        ? 'from-emerald-500 via-green-400 to-teal-400'
+                        : visuals.group === 'payment'
+                        ? 'from-amber-400 via-orange-400 to-amber-500'
+                        : visuals.group === 'slot'
+                        ? 'from-teal-400 via-cyan-400 to-emerald-400'
+                        : visuals.group === 'login'
+                        ? 'from-sky-400 via-blue-400 to-cyan-400'
+                        : 'from-emerald-500/80 via-teal-400/80 to-cyan-400/80'
+                    }`}
+                  />
+                )}
+                {/* One-shot transition shimmer when stage switches between login, slot, payment, confirmed */}
                 <AnimatePresence mode="popLayout">
-                  {pStage !== 'idle' && (
+                  {(pStage !== 'idle' || isPaymentConfirmed) && (
                     <motion.span
                       key={`${p.id}-${visuals.group}`}
                       aria-hidden="true"
@@ -527,7 +610,7 @@ export function RunConsole({
                       animate={{opacity: 0, scale: 1.06}}
                       exit={{opacity: 0}}
                       transition={{duration: 0.65, ease: 'easeOut'}}
-                      className="pointer-events-none absolute inset-0 rounded-lg"
+                      className="pointer-events-none absolute inset-0 rounded-xl"
                       style={{
                         background: `radial-gradient(circle at 20% 25%, ${visuals.flashColor}, transparent 72%)`,
                       }}
@@ -535,188 +618,322 @@ export function RunConsole({
                   )}
                 </AnimatePresence>
 
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleSelectProfile(p.id);
-                  }}
-                  aria-label={`Select ${p.label}`}
-                  className="relative z-10 mt-0.5 text-emerald-600 dark:text-emerald-400 shrink-0 cursor-pointer"
-                >
-                  {isSelected ? (
-                    <CheckSquare className="h-4 w-4" />
-                  ) : (
-                    <UncheckedSquare className="h-4 w-4 text-slate-400 dark:text-slate-600" />
-                  )}
-                </button>
-                <div className="relative z-10 min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
-                        {visuals.shouldPulse && (
-                          <span
-                            className={`stage-dot-ping absolute inline-flex h-full w-full rounded-full ${visuals.pingColor}`}
-                          />
-                        )}
-                        <span
-                          className={`relative inline-flex h-2 w-2 rounded-full transition-colors duration-300 ${visuals.dotColor}`}
-                        />
-                      </span>
-                      <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                        {p.label}
-                      </span>
-                    </div>
-                    <span className={`text-[10px] font-mono font-bold uppercase shrink-0 ${statusColor}`}>
-                      {pStatus}
-                    </span>
-                  </div>
-
-                  {/* Animated stage label */}
-                  <div className="mt-1 flex items-center justify-between gap-2 min-h-[16px]">
-                    <AnimatePresence mode="wait">
-                      <motion.span
-                        key={pStage}
-                        initial={{opacity: 0, y: 4}}
-                        animate={{opacity: 1, y: 0}}
-                        exit={{opacity: 0, y: -4}}
-                        transition={{duration: 0.22, ease: 'easeOut'}}
-                        className={`text-[11px] font-semibold truncate transition-colors duration-300 ${visuals.badgeText}`}
-                      >
-                        {compactStageText}
-                      </motion.span>
-                    </AnimatePresence>
-                    <span className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
-                      {pState?.attempts || 0} {lang === 'en' ? 'hits' : 'হিট'}
-                    </span>
-                  </div>
-
-                  <div className="mt-0.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
-                    {pState?.currentDate || p.preferredDates[0] || '—'}
-                    {(pState?.autoHealedCount || 0) > 0 ? ` · ${pState?.autoHealedCount} sync` : ''}
-                  </div>
-
-                  {/* Mini 7-Step Working Stage Strip */}
-                  <div className="mt-2 flex items-center gap-0.5" title={compactStageText}>
-                    {STAGE_ORDER.map((st, idx) => {
-                      const done =
-                        pStage === 'confirmed' || (stageIdx >= 0 && idx < stageIdx);
-                      const current = pStage === st;
-                      return (
-                        <span
-                          key={st}
-                          title={stageLabelMap[st]}
-                          className={`h-1.5 flex-1 rounded-full transition-colors ${
-                            done
-                              ? 'bg-emerald-500'
-                              : current
-                              ? pStage === 'payment'
-                                ? 'bg-amber-500'
-                                : pStage === 'login'
-                                ? 'bg-sky-500'
-                                : 'bg-cyan-400'
-                              : 'bg-slate-200 dark:bg-slate-800'
-                          }`}
-                        />
-                      );
-                    })}
-                  </div>
-
-                  {/* Per-Profile Quick Start / Pause / Stop Controls */}
-                  <div
-                    className="mt-2 flex items-center justify-between gap-1"
-                    onClick={(e) => e.stopPropagation()}
+                {/* Top Row: Selection Checkbox + PDF Person Photo + Main Profile & Applicant Name + Status/Edit */}
+                <div className="relative z-10 flex items-start gap-2.5">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleSelectProfile(p.id);
+                    }}
+                    aria-label={`Select ${p.label}`}
+                    className="mt-1 text-emerald-600 dark:text-emerald-400 shrink-0 cursor-pointer"
                   >
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => onStartProfile(p.id)}
-                        disabled={pStatus === 'running'}
-                        title={lang === 'en' ? `Start ${p.label}` : `${p.label} স্টার্ট`}
-                        aria-label={`Start ${p.label}`}
-                        className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-35 disabled:cursor-not-allowed px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer"
-                      >
-                        <Play className="h-2.5 w-2.5" />
-                        <span>{lang === 'en' ? 'Start' : 'শুরু'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onPauseResumeProfile(p.id)}
-                        disabled={pStatus !== 'running' && pStatus !== 'paused'}
-                        title={
-                          pStatus === 'paused'
-                            ? lang === 'en'
-                              ? 'Resume'
-                              : 'চালু'
-                            : lang === 'en'
-                            ? 'Pause'
-                            : 'পজ'
-                        }
-                        aria-label={pStatus === 'paused' ? `Resume ${p.label}` : `Pause ${p.label}`}
-                        className="inline-flex items-center justify-center rounded border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 disabled:opacity-35 disabled:cursor-not-allowed p-1 text-amber-700 dark:text-amber-300 cursor-pointer"
-                      >
-                        {pStatus === 'paused' ? (
-                          <Play className="h-2.5 w-2.5" />
-                        ) : (
-                          <Pause className="h-2.5 w-2.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onStopProfile(p.id)}
-                        disabled={pStatus !== 'running' && pStatus !== 'paused'}
-                        title={lang === 'en' ? 'Stop' : 'বন্ধ'}
-                        aria-label={`Stop ${p.label}`}
-                        className="inline-flex items-center justify-center rounded border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-35 disabled:cursor-not-allowed p-1 text-rose-700 dark:text-rose-300 cursor-pointer"
-                      >
-                        <Square className="h-2.5 w-2.5" />
-                      </button>
-                    </div>
-                    <span className="text-[9px] font-mono text-slate-400">
-                      {stageIdx >= 0 ? `${stageIdx + 1}/${STAGE_ORDER.length}` : `0/${STAGE_ORDER.length}`}
+                    {isSelected ? (
+                      <CheckSquare className="h-4 w-4" />
+                    ) : (
+                      <UncheckedSquare className="h-4 w-4 text-slate-400 dark:text-slate-600" />
+                    )}
+                  </button>
+
+                  {/* Applicant Photo from Uploaded PDF with Glowing Success Status Ring */}
+                  <div
+                    className={`relative h-14 w-12 shrink-0 overflow-hidden rounded-lg border-2 bg-slate-100 dark:bg-[#0B1524] flex items-center justify-center transition-shadow duration-300 ${
+                      isPaymentConfirmed
+                        ? 'border-emerald-500 dark:border-emerald-400 slot-success-ring-green'
+                        : isSlotFoundSuccess
+                        ? 'border-amber-500 dark:border-amber-400 slot-success-ring-amber'
+                        : 'border-slate-200 dark:border-slate-700 shadow-xs'
+                    }`}
+                  >
+                    {applicantPhotoUrl ? (
+                      <img
+                        src={applicantPhotoUrl}
+                        alt={mainApplicantName || p.label}
+                        className="h-full w-full object-cover object-top"
+                      />
+                    ) : (
+                      <User className="h-6 w-6 text-slate-400 dark:text-slate-600" />
+                    )}
+                    <span
+                      className="absolute bottom-1 right-1 flex h-3 w-3"
+                      aria-hidden="true"
+                    >
+                      {(visuals.shouldPulse || hasSlotSucceeded) && (
+                        <span
+                          className={`stage-dot-ping absolute inline-flex h-full w-full rounded-full ${visuals.pingColor}`}
+                        />
+                      )}
+                      <span
+                        className={`relative inline-flex h-3 w-3 rounded-full ring-2 ring-white dark:ring-[#0D1624] transition-all duration-300 ${visuals.dotColor} ${
+                          isPaymentConfirmed
+                            ? 'status-led-glow-green'
+                            : isSlotFoundSuccess
+                            ? 'status-led-glow-amber'
+                            : ''
+                        }`}
+                      />
                     </span>
                   </div>
 
-                  {/* Persistent Last Confirmed Status + Payment Slip Download/Share */}
-                  {p.lastConfirmed && (
-                    <div
-                      className="mt-2 pt-2 border-t border-cyan-500/30 space-y-1.5"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <div className="flex items-center gap-1 text-[10px] font-semibold text-cyan-700 dark:text-cyan-300 min-w-0">
-                        <CheckCircle2 className="h-3 w-3 shrink-0" />
-                        <span className="truncate">
-                          {lang === 'en' ? 'Last:' : 'সর্বশেষ:'} {p.lastConfirmed.date} ·{' '}
-                          {p.lastConfirmed.paymentProvider.toUpperCase()}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-1 text-[9px] font-mono text-slate-500 dark:text-slate-400">
-                        <span className="truncate">{p.lastConfirmed.refId}</span>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => onDownloadSlip(p)}
-                            title={lang === 'en' ? 'Download Payment Slip' : 'পেমেন্ট স্লিপ ডাউনলোড'}
-                            aria-label="Download Payment Slip"
-                            className="inline-flex items-center gap-0.5 rounded border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-700 dark:text-cyan-300 cursor-pointer"
+                  {/* Main Profile Name + Applicant Name + Status */}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-start justify-between gap-1.5">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={`text-[11px] font-bold truncate ${
+                              isPaymentConfirmed
+                                ? 'text-green-700 dark:text-green-300'
+                                : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
                           >
-                            <Download className="h-2.5 w-2.5" />
-                            <span>{lang === 'en' ? 'Slip' : 'স্লিপ'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onShareSlip(p)}
-                            title={lang === 'en' ? 'Share Payment Slip' : 'পেমেন্ট স্লিপ শেয়ার'}
-                            aria-label="Share Payment Slip"
-                            className="inline-flex items-center justify-center rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-800 p-0.5 text-slate-600 dark:text-slate-300 cursor-pointer"
+                            {p.label}
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[9px] font-mono font-bold uppercase leading-none shrink-0 transition-shadow duration-300 ${statusColor} ${
+                              isPaymentConfirmed
+                                ? 'slot-success-ring-green'
+                                : isSlotFoundSuccess
+                                ? 'slot-success-ring-amber'
+                                : ''
+                            }`}
                           >
-                            <Share2 className="h-2.5 w-2.5" />
-                          </button>
+                            {hasSlotSucceeded && (
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full ${
+                                  isPaymentConfirmed
+                                    ? 'bg-white dark:bg-slate-950'
+                                    : 'bg-amber-500 dark:bg-amber-300'
+                                }`}
+                              />
+                            )}
+                            {statusLabel}
+                          </span>
+                        </div>
+                        <div
+                          className="mt-0.5 text-sm font-bold text-slate-900 dark:text-slate-50 truncate"
+                          title={mainApplicantName || p.label}
+                        >
+                          {mainApplicantName ||
+                            (lang === 'en' ? 'Unnamed Applicant' : 'আবেদনকারীর নাম নেই')}
                         </div>
                       </div>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onEditProfile(p.id);
+                        }}
+                        title={lang === 'en' ? `Edit ${p.label}` : `${p.label} এডিট করুন`}
+                        aria-label={`Edit ${p.label}`}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white/85 dark:bg-[#0F1B2B] hover:border-cyan-500/60 hover:text-cyan-700 dark:hover:text-cyan-300 px-2 py-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300 shrink-0 cursor-pointer transition-colors"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        <span>{lang === 'en' ? 'Edit' : 'এডিট'}</span>
+                      </button>
                     </div>
-                  )}
+
+                    {/* Stage & Attempts Info */}
+                    <div className="mt-1 flex items-center justify-between gap-2 min-h-[16px]">
+                      <AnimatePresence mode="wait">
+                        <motion.span
+                          key={isPaymentConfirmed ? 'confirmed' : pStage}
+                          initial={{opacity: 0, y: 4}}
+                          animate={{opacity: 1, y: 0}}
+                          exit={{opacity: 0, y: -4}}
+                          transition={{duration: 0.22, ease: 'easeOut'}}
+                          className={`text-[11px] font-bold truncate transition-colors duration-300 ${visuals.badgeText}`}
+                        >
+                          {compactStageText}
+                        </motion.span>
+                      </AnimatePresence>
+                      <span className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
+                        {pState?.attempts || 0} {lang === 'en' ? 'hits' : 'হিট'} ·{' '}
+                        {isPaymentConfirmed
+                          ? `${STAGE_ORDER.length}/${STAGE_ORDER.length}`
+                          : stageIdx >= 0
+                          ? `${stageIdx + 1}/${STAGE_ORDER.length}`
+                          : `0/${STAGE_ORDER.length}`}
+                      </span>
+                    </div>
+
+                    <div className="mt-0.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+                      {pState?.currentDate || p.lastConfirmed?.date || p.preferredDates[0] || '—'} ·{' '}
+                      {Math.max(1, Number(p.retryIntervalSec) || 2)}s
+                      {(pState?.autoHealedCount || 0) > 0
+                        ? ` · ${pState?.autoHealedCount} sync`
+                        : ''}
+                    </div>
+                  </div>
                 </div>
+
+                {/* Mini 7-Step Working Stage Strip */}
+                <div className="relative z-10 flex items-center gap-1" title={compactStageText}>
+                  {STAGE_ORDER.map((st, idx) => {
+                    const done =
+                      isPaymentConfirmed || (stageIdx >= 0 && idx < stageIdx);
+                    const current = !isPaymentConfirmed && pStage === st;
+                    return (
+                      <span
+                        key={st}
+                        title={stageLabelMap[st]}
+                        className={`h-1.5 flex-1 rounded-full transition-colors ${
+                          done
+                            ? isPaymentConfirmed
+                              ? 'bg-green-500'
+                              : 'bg-emerald-500'
+                            : current
+                            ? pStage === 'payment'
+                              ? 'bg-amber-500'
+                              : pStage === 'login'
+                              ? 'bg-sky-500'
+                              : 'bg-cyan-400'
+                            : 'bg-slate-200 dark:bg-slate-800'
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+
+                {/* Attractive Per-Profile Start / Pause / Stop Bar with Rotating Animated Borders */}
+                <div
+                  className="relative z-10 grid grid-cols-3 gap-2"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onStartProfile(p.id)}
+                    disabled={pStatus === 'running'}
+                    title={lang === 'en' ? `Start ${p.label}` : `${p.label} শুরু করুন`}
+                    aria-label={`Start ${p.label}`}
+                    className="ctrl-btn-spin ctrl-btn-start inline-flex h-10 items-center justify-center gap-1.5 rounded-full bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-500 dark:from-emerald-500 dark:via-emerald-400 dark:to-teal-400 text-white dark:text-slate-950 font-bold text-xs shadow-sm shadow-emerald-600/25 active:scale-[0.97] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                  >
+                    <Play className="h-3.5 w-3.5 fill-current shrink-0" />
+                    <span>{lang === 'en' ? 'Start' : 'স্টার্ট'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onPauseResumeProfile(p.id)}
+                    disabled={pStatus !== 'running' && pStatus !== 'paused'}
+                    title={
+                      pStatus === 'paused'
+                        ? lang === 'en'
+                          ? `Resume ${p.label}`
+                          : `${p.label} পুনরায় চালু করুন`
+                        : lang === 'en'
+                        ? `Pause ${p.label}`
+                        : `${p.label} পজ করুন`
+                    }
+                    aria-label={pStatus === 'paused' ? `Resume ${p.label}` : `Pause ${p.label}`}
+                    className={`ctrl-btn-spin inline-flex h-10 items-center justify-center gap-1.5 rounded-full font-bold text-xs shadow-sm active:scale-[0.97] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap ${
+                      pStatus === 'paused'
+                        ? 'ctrl-btn-resume bg-gradient-to-r from-sky-500 to-cyan-500 text-white dark:text-slate-950 shadow-sky-500/25'
+                        : 'ctrl-btn-pause bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 dark:hover:bg-amber-900/70 text-amber-800 dark:text-amber-200'
+                    }`}
+                  >
+                    {pStatus === 'paused' ? (
+                      <>
+                        <Play className="h-3.5 w-3.5 fill-current shrink-0" />
+                        <span>{lang === 'en' ? 'Resume' : 'চালু'}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="h-3.5 w-3.5 fill-current shrink-0" />
+                        <span>{lang === 'en' ? 'Pause' : 'পজ'}</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onStopProfile(p.id)}
+                    disabled={pStatus !== 'running' && pStatus !== 'paused'}
+                    title={lang === 'en' ? `Stop ${p.label}` : `${p.label} স্টপ করুন`}
+                    aria-label={`Stop ${p.label}`}
+                    className="ctrl-btn-spin ctrl-btn-stop inline-flex h-10 items-center justify-center gap-1.5 rounded-full bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/70 text-rose-700 dark:text-rose-200 font-bold text-xs shadow-sm active:scale-[0.97] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current shrink-0" />
+                    <span>{lang === 'en' ? 'Stop' : 'স্টপ'}</span>
+                  </button>
+                </div>
+
+                {/* Quick 1-Click Confirm Payment button when this specific profile hits a slot */}
+                {pStage === 'payment' && !isPaymentConfirmed && (
+                  <div
+                    className="relative z-10"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onConfirmPaymentForProfile(p.id)}
+                      className="w-full inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shadow-xs transition-all active:scale-[0.98] cursor-pointer"
+                    >
+                      <CreditCard className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        {lang === 'en'
+                          ? 'Confirm Slot Payment Now'
+                          : 'এই প্রোফাইলের পেমেন্ট কনফার্ম করুন'}
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                {/* Green Payment Confirmed Signal + Prominent Per-Profile Payment Slip Download */}
+                {p.lastConfirmed && (
+                  <div
+                    className="relative z-10 rounded-lg border border-emerald-500/35 dark:border-emerald-400/30 bg-emerald-50/75 dark:bg-emerald-950/35 p-2.5 space-y-2"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-800 dark:text-emerald-300 min-w-0">
+                        <span className="h-2.5 w-2.5 rounded-full bg-green-500 shrink-0 shadow-xs shadow-green-500/70" />
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">
+                          {lang === 'en' ? 'Payment Confirmed' : 'পেমেন্ট কনফার্ম হয়েছে'}
+                        </span>
+                      </div>
+                      <span className="text-[10px] font-mono font-semibold text-emerald-700 dark:text-emerald-300 shrink-0">
+                        {p.lastConfirmed.refId}
+                      </span>
+                    </div>
+
+                    <div className="text-[10px] font-mono tabular-nums text-slate-600 dark:text-emerald-200/75 truncate">
+                      {p.lastConfirmed.date} · {p.lastConfirmed.timeSlot} ·{' '}
+                      {p.lastConfirmed.paymentProvider.toUpperCase()}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onDownloadSlip(p)}
+                        title={
+                          lang === 'en'
+                            ? `Download Payment Slip (${p.label})`
+                            : `${p.label} পেমেন্ট স্লিপ ডাউনলোড`
+                        }
+                        aria-label={`Download Payment Slip for ${p.label}`}
+                        className="flex-1 inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-3 text-xs font-bold text-white dark:text-slate-950 shadow-xs shadow-emerald-600/20 transition-all active:scale-[0.98] cursor-pointer whitespace-nowrap"
+                      >
+                        <Download className="h-3.5 w-3.5 shrink-0" />
+                        <span>
+                          {lang === 'en' ? 'Download Payment Slip' : 'পেমেন্ট স্লিপ ডাউনলোড'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onShareSlip(p)}
+                        title={lang === 'en' ? 'Share Payment Slip' : 'পেমেন্ট স্লিপ শেয়ার'}
+                        aria-label={`Share Payment Slip for ${p.label}`}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-500/35 bg-white/90 dark:bg-[#0D1624] hover:bg-emerald-100 dark:hover:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 cursor-pointer transition-colors shrink-0"
+                      >
+                        <Share2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Smooth bottom stage progress track */}
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[3px] bg-slate-200/70 dark:bg-slate-800/80">
@@ -878,13 +1095,13 @@ export function RunConsole({
             <button
               type="button"
               onClick={isPaused ? onPauseResume : onStart}
-              className={`flex items-center justify-center gap-2 rounded-xl border-2 px-4 py-3.5 text-sm font-bold tracking-wide transition-all cursor-pointer whitespace-nowrap ${
+              className={`ctrl-btn-spin flex items-center justify-center gap-2 rounded-full px-4 py-3.5 text-sm font-bold tracking-wide active:scale-[0.98] cursor-pointer whitespace-nowrap shadow-sm ${
                 isRunning
-                  ? 'border-cyan-400 bg-cyan-500/18 text-cyan-800 dark:text-cyan-200'
-                  : 'border-emerald-500 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-800 dark:text-emerald-300'
+                  ? 'ctrl-btn-resume bg-gradient-to-r from-cyan-600 to-teal-500 dark:from-cyan-500 dark:to-teal-400 text-white dark:text-slate-950 shadow-cyan-500/30'
+                  : 'ctrl-btn-start bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-500 dark:from-emerald-500 dark:via-emerald-400 dark:to-teal-400 text-white dark:text-slate-950 shadow-emerald-600/30'
               }`}
             >
-              <Play className="h-4 w-4 shrink-0" />
+              <Play className="h-4 w-4 fill-current shrink-0" />
               <span>{isRunning ? t.btnRunning : t.btnStart}</span>
             </button>
 
@@ -892,22 +1109,28 @@ export function RunConsole({
               type="button"
               onClick={onPauseResume}
               disabled={!isRunning && !isPaused}
-              className={`flex items-center justify-center gap-2 rounded-xl border-2 px-4 py-3.5 text-sm font-bold tracking-wide transition-all whitespace-nowrap ${
-                isRunning || isPaused
-                  ? 'border-amber-500 bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 cursor-pointer'
-                  : 'border-slate-300 dark:border-slate-800 bg-slate-100 dark:bg-[#0A1320] text-slate-400 dark:text-slate-600 cursor-not-allowed'
+              className={`ctrl-btn-spin flex items-center justify-center gap-2 rounded-full px-4 py-3.5 text-sm font-bold tracking-wide active:scale-[0.98] whitespace-nowrap shadow-sm ${
+                isPaused
+                  ? 'ctrl-btn-resume bg-gradient-to-r from-sky-500 to-cyan-500 text-white dark:text-slate-950 shadow-sky-500/30 cursor-pointer'
+                  : isRunning
+                  ? 'ctrl-btn-pause bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 dark:hover:bg-amber-900/70 text-amber-800 dark:text-amber-200 cursor-pointer'
+                  : 'ctrl-btn-pause bg-slate-100 dark:bg-[#0A1320] text-slate-400 dark:text-slate-500 cursor-not-allowed'
               }`}
             >
-              <Pause className="h-4 w-4 shrink-0" />
+              {isPaused ? (
+                <Play className="h-4 w-4 fill-current shrink-0" />
+              ) : (
+                <Pause className="h-4 w-4 fill-current shrink-0" />
+              )}
               <span>{isPaused ? t.btnResume : t.btnPause}</span>
             </button>
 
             <button
               type="button"
               onClick={onStop}
-              className="flex items-center justify-center gap-2 rounded-xl border-2 border-rose-500 bg-rose-500/15 hover:bg-rose-500/25 px-4 py-3.5 text-sm font-bold tracking-wide text-rose-700 dark:text-rose-300 transition-all cursor-pointer whitespace-nowrap"
+              className="ctrl-btn-spin ctrl-btn-stop flex items-center justify-center gap-2 rounded-full bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/70 px-4 py-3.5 text-sm font-bold tracking-wide text-rose-700 dark:text-rose-200 active:scale-[0.98] cursor-pointer whitespace-nowrap shadow-sm"
             >
-              <Square className="h-4 w-4 shrink-0" />
+              <Square className="h-4 w-4 fill-current shrink-0" />
               <span>{t.btnStop}</span>
             </button>
           </section>
@@ -1046,17 +1269,26 @@ export function RunConsole({
                 animate={{opacity: 1, y: 0, scale: 1}}
                 exit={{opacity: 0, y: 8, scale: 0.985}}
                 transition={{duration: 0.3, ease: 'easeOut'}}
-                className={`rounded-xl border-2 p-5 space-y-4 transition-colors duration-500 ${
+                className={`rounded-xl border p-5 space-y-4 transition-colors duration-500 ${
                   state.stage === 'confirmed'
-                    ? 'border-cyan-500/60 bg-cyan-50/70 dark:bg-cyan-950/25'
-                    : 'border-amber-500/70 bg-amber-50/70 dark:bg-amber-950/20 runner-pulse-payment'
+                    ? 'border-emerald-500/60 dark:border-emerald-400/50 bg-gradient-to-b from-emerald-50/75 via-white to-white dark:from-emerald-950/30 dark:via-[#0D1624] dark:to-[#0D1624] runner-pulse-confirmed'
+                    : 'border-amber-400/70 dark:border-amber-500/50 bg-gradient-to-b from-amber-50/65 via-white to-white dark:from-amber-950/25 dark:via-[#0D1624] dark:to-[#0D1624] runner-pulse-payment'
                 }`}
               >
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300 font-bold text-base">
+                  <div
+                    className={`flex items-center gap-2 font-bold text-base ${
+                      state.stage === 'confirmed'
+                        ? 'text-green-700 dark:text-green-300'
+                        : 'text-emerald-800 dark:text-emerald-300'
+                    }`}
+                  >
                     {state.stage === 'confirmed' ? (
-                      <CheckCircle2 className="h-5 w-5" />
+                      <>
+                        <span className="h-3 w-3 rounded-full bg-green-500 shrink-0 shadow-xs shadow-green-500/70" />
+                        <CheckCircle2 className="h-5 w-5" />
+                      </>
                     ) : (
                       <CreditCard className="h-5 w-5" />
                     )}
@@ -1110,7 +1342,7 @@ export function RunConsole({
                   <button
                     type="button"
                     onClick={onConfirmPayment}
-                    className="rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-3 py-2 text-xs font-semibold text-white dark:text-slate-950 cursor-pointer"
+                    className="rounded-lg bg-green-600 hover:bg-green-500 dark:bg-green-500 dark:hover:bg-green-400 px-3 py-2 text-xs font-bold text-white dark:text-slate-950 cursor-pointer"
                   >
                     4. {t.confirmPayment}
                   </button>
@@ -1118,13 +1350,13 @@ export function RunConsole({
               )}
 
               {state.stage === 'confirmed' && profile.lastConfirmed && (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-cyan-500/40 bg-white/80 dark:bg-[#0D1624] px-3.5 py-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-green-500/50 bg-white/90 dark:bg-[#0D1624] px-3.5 py-2.5">
                   <div className="flex items-center gap-2 min-w-0">
-                    <ReceiptText className="h-4 w-4 text-cyan-500 shrink-0" />
+                    <ReceiptText className="h-4 w-4 text-green-600 dark:text-green-400 shrink-0" />
                     <div className="text-xs min-w-0">
                       <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
                         {lang === 'en' ? 'Payment Slip Ready' : 'পেমেন্ট স্লিপ প্রস্তুত'} ·{' '}
-                        <span className="font-mono text-cyan-600 dark:text-cyan-400">
+                        <span className="font-mono text-green-600 dark:text-green-400">
                           {profile.lastConfirmed.refId}
                         </span>
                       </div>
@@ -1139,15 +1371,15 @@ export function RunConsole({
                     <button
                       type="button"
                       onClick={() => onDownloadSlip(profile)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 dark:bg-cyan-500 dark:hover:bg-cyan-400 px-3 py-1.5 text-xs font-semibold text-white dark:text-slate-950 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-green-600 hover:bg-green-500 dark:bg-green-500 dark:hover:bg-green-400 px-3.5 py-2 text-xs font-bold text-white dark:text-slate-950 shadow-xs cursor-pointer"
                     >
                       <Download className="h-3.5 w-3.5" />
-                      <span>{lang === 'en' ? 'Download Slip' : 'স্লিপ ডাউনলোড'}</span>
+                      <span>{lang === 'en' ? 'Download Payment Slip' : 'পেমেন্ট স্লিপ ডাউনলোড'}</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => onShareSlip(profile)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#070E17] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-green-500/40 bg-white dark:bg-[#070E17] hover:bg-green-50 dark:hover:bg-green-950/40 px-3 py-2 text-xs font-semibold text-green-700 dark:text-green-300 cursor-pointer"
                     >
                       <Share2 className="h-3.5 w-3.5" />
                       <span>{lang === 'en' ? 'Share Slip' : 'শেয়ার করুন'}</span>
@@ -1179,24 +1411,6 @@ export function RunConsole({
               <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
                 <Volume2 className="h-4 w-4 text-emerald-500" />
                 <span>{t.quickTriggers}</span>
-              </div>
-              <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={onOpenWebhookSettings}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-cyan-600 dark:text-cyan-400 hover:underline cursor-pointer"
-                >
-                  <Webhook className="h-3.5 w-3.5" />
-                  <span>{lang === 'en' ? 'Webhooks' : 'ওয়েবহুক'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onOpenAudioSettings}
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                  <span>{lang === 'en' ? 'Customize' : 'কাস্টমাইজ'}</span>
-                </button>
               </div>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -1323,6 +1537,14 @@ export function RunConsole({
           </section>
         </aside>
       </div>
+
+      {/* IVAC Slot Success Rate Analytics (Recharts) */}
+      <SlotSuccessAnalyticsChart
+        lang={lang}
+        profiles={profiles}
+        profileStates={profileStates}
+        activeProfile={activeProfile}
+      />
     </div>
   );
 }

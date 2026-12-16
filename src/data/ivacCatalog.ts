@@ -69,12 +69,19 @@ export const IVAC_MISSIONS: IvacMission[] = [
 ];
 
 export const VISA_CATEGORIES = [
-  {id: 'medical', nameEn: 'Medical / Medical Attendant', nameBn: 'মেডিকেল / মেডিকেল অ্যাটেনডেন্ট'},
+  {id: 'medical', nameEn: 'Medical Visa', nameBn: 'মেডিকেল ভিসা'},
+  {id: 'medical-attendant', nameEn: 'Medical Attendant', nameBn: 'মেডিকেল অ্যাটেনডেন্ট'},
   {id: 'tourist', nameEn: 'Tourist Visa', nameBn: 'ট্যুরিস্ট ভিসা'},
   {id: 'business', nameEn: 'Business Visa', nameBn: 'বিজনেস ভিসা'},
   {id: 'student', nameEn: 'Student Visa', nameBn: 'স্টুডেন্ট ভিসা'},
-  {id: 'entry', nameEn: 'Entry Visa', nameBn: 'এন্ট্রি ভিসা'},
-  {id: 'double-entry', nameEn: 'Double Entry / Transit', nameBn: 'ডাবল এন্ট্রি / ট্রানজিট'},
+  {id: 'entry', nameEn: 'Entry Visa (X)', nameBn: 'এন্ট্রি ভিসা (X)'},
+  {id: 'double-entry', nameEn: 'Double Entry Visa', nameBn: 'ডাবল এন্ট্রি ভিসা'},
+  {id: 'transit', nameEn: 'Transit Visa', nameBn: 'ট্রানজিট ভিসা'},
+  {id: 'employment', nameEn: 'Employment Visa', nameBn: 'এমপ্লয়মেন্ট ভিসা'},
+  {id: 'conference', nameEn: 'Conference Visa', nameBn: 'কনফারেন্স ভিসা'},
+  {id: 'research', nameEn: 'Research Visa', nameBn: 'রিসার্চ ভিসা'},
+  {id: 'journalist', nameEn: 'Journalist Visa', nameBn: 'জার্নালিস্ট ভিসা'},
+  {id: 'others', nameEn: 'Others', nameBn: 'অন্যান্য'},
 ];
 
 export const PAYMENT_PROVIDERS: {

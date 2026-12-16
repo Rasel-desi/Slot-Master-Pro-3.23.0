@@ -2,7 +2,7 @@ import type {EncryptedVaultBlob, VaultCredential} from '../types';
 
 const STORAGE_KEY = 'ivac_pro_encrypted_vault_v1';
 
-function toBase64(buffer: ArrayBuffer | Uint8Array): string {
+export function toBase64(buffer: ArrayBuffer | Uint8Array): string {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
   let binary = '';
   for (let i = 0; i < bytes.byteLength; i++) {
@@ -11,7 +11,7 @@ function toBase64(buffer: ArrayBuffer | Uint8Array): string {
   return btoa(binary);
 }
 
-function fromBase64(base64: string): Uint8Array {
+export function fromBase64(base64: string): Uint8Array {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
@@ -20,7 +20,7 @@ function fromBase64(base64: string): Uint8Array {
   return bytes;
 }
 
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+export function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return copy.buffer;
@@ -55,6 +55,30 @@ export function hasEncryptedVault(): boolean {
     return Boolean(localStorage.getItem(STORAGE_KEY));
   } catch {
     return false;
+  }
+}
+
+export function getRawEncryptedVaultBlob(): EncryptedVaultBlob | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<EncryptedVaultBlob>;
+    if (
+      typeof parsed?.salt === 'string' &&
+      typeof parsed?.iv === 'string' &&
+      typeof parsed?.ciphertext === 'string' &&
+      typeof parsed?.updatedAt === 'string'
+    ) {
+      return {
+        salt: parsed.salt,
+        iv: parsed.iv,
+        ciphertext: parsed.ciphertext,
+        updatedAt: parsed.updatedAt,
+      };
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 

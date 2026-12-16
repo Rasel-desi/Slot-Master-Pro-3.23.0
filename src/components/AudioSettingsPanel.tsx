@@ -48,6 +48,8 @@ const PATTERNS: {
   {id: 'ascending', labelEn: 'Ascending', labelBn: 'উর্ধ্বগামী', bars: [42, 68, 96]},
   {id: 'pulse', labelEn: 'Pulse', labelBn: 'পালস', bars: [55, 78, 55, 86]},
   {id: 'chime', labelEn: 'Chime', labelBn: 'চাইম', bars: [38, 58, 76, 100]},
+  {id: 'bell', labelEn: 'Crystal Bell', labelBn: 'ক্রিস্টাল বেল', bars: [48, 66, 82, 100]},
+  {id: 'fanfare', labelEn: 'Victory Chime', labelBn: 'রয়্যাল চাইম', bars: [36, 52, 68, 84, 100]},
 ];
 
 const FREQ_PRESETS = [
@@ -83,15 +85,15 @@ export function AudioSettingsPanel({
       id: 'slotAlert',
       labelEn: 'Slot Confirmed',
       labelBn: 'স্লট কনফার্ম',
-      descEn: 'Urgent rhythmic pulse alarm when an appointment slot is secured.',
-      descBn: 'অ্যাপয়েন্টমেন্ট স্লট বুকিং/পাওয়া কনফার্ম হলে পালস অ্যালার্ম সাউন্ড বাজবে।',
+      descEn: 'Bright crystal marimba-bell melody when an appointment slot is secured.',
+      descBn: 'অ্যাপয়েন্টমেন্ট স্লট কনফার্ম হলে মিষ্টি ও স্পষ্ট ক্রিস্টাল বেল সাউন্ড বাজবে।',
     },
     {
       id: 'paymentAlert',
       labelEn: 'Payment Confirmed',
       labelBn: 'পেমেন্ট কনফার্ম',
-      descEn: 'Warm rising harmonic chime when payment checkout is confirmed.',
-      descBn: 'পেমেন্ট কনফার্ম সম্পন্ন হলে সুরেলা চাইম সাউন্ড বাজবে।',
+      descEn: 'Warm celebratory victory chord chime when payment checkout is confirmed.',
+      descBn: 'পেমেন্ট কনফার্ম সম্পন্ন হলে সুরেলা রয়্যাল ভিক্টরি চাইম সাউন্ড বাজবে।',
     },
   ];
 
