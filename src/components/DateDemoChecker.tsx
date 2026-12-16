@@ -9,6 +9,7 @@ import {
   RefreshCw,
   AlertTriangle,
   Loader2,
+  ShieldCheck,
 } from 'lucide-react';
 import {useEffect, useRef, useState} from 'react';
 import {AnimatePresence, motion} from 'motion/react';
@@ -32,7 +33,7 @@ export interface DemoCheckResult {
 
 interface DateDemoCheckerProps {
   lang: Language;
-  activeProfile: ProfileSettings;
+  demoProfile: ProfileSettings;
   onLog: (level: LogEntry['level'], en: string, bn: string) => void;
   onOpenSlotForPayment: (date: string, timeSlot?: string) => void;
   onTriggerServerUpdate: () => void;
@@ -40,14 +41,16 @@ interface DateDemoCheckerProps {
 
 export function DateDemoChecker({
   lang,
-  activeProfile,
+  demoProfile,
   onLog,
   onOpenSlotForPayment,
   onTriggerServerUpdate,
 }: DateDemoCheckerProps) {
   const [scenario, setScenario] = useState<DemoScenario>('auto');
+  const [demoMissionId, setDemoMissionId] = useState<string>(demoProfile.missionId || 'dhaka');
+  const [demoCenterId, setDemoCenterId] = useState<string>(demoProfile.centerId || 'dhaka-jfp');
   const [singleDate, setSingleDate] = useState<string>(
-    activeProfile.preferredDates[0] || '2026-12-15'
+    demoProfile.preferredDates[0] || '2026-12-15'
   );
   const [isScanning, setIsScanning] = useState(false);
   const [progressText, setProgressText] = useState<string | null>(null);
@@ -55,8 +58,8 @@ export function DateDemoChecker({
   const cancelRef = useRef(false);
 
   useEffect(() => {
-    setSingleDate(activeProfile.preferredDates[0] || '2026-12-15');
-  }, [activeProfile.id, activeProfile.preferredDates]);
+    setSingleDate(demoProfile.preferredDates[0] || '2026-12-15');
+  }, [demoProfile.id, demoProfile.preferredDates]);
 
   useEffect(() => {
     return () => {
@@ -65,9 +68,15 @@ export function DateDemoChecker({
   }, []);
 
   const mission =
-    IVAC_MISSIONS.find((m) => m.id === activeProfile.missionId) || IVAC_MISSIONS[0];
+    IVAC_MISSIONS.find((m) => m.id === demoMissionId) || IVAC_MISSIONS[0];
   const center =
-    mission.centers.find((c) => c.id === activeProfile.centerId) || mission.centers[0];
+    mission.centers.find((c) => c.id === demoCenterId) || mission.centers[0];
+
+  const handleDemoMissionChange = (nextMissionId: string) => {
+    setDemoMissionId(nextMissionId);
+    const nextMission = IVAC_MISSIONS.find((m) => m.id === nextMissionId) || IVAC_MISSIONS[0];
+    setDemoCenterId(nextMission.centers[0]?.id || '');
+  };
 
   const runSingleDateRequest = async (
     date: string,
@@ -79,9 +88,9 @@ export function DateDemoChecker({
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           date,
-          missionId: activeProfile.missionId,
-          centerId: activeProfile.centerId,
-          profileLabel: activeProfile.label,
+          missionId: mission.id,
+          centerId: center.id,
+          profileLabel: demoProfile.label,
           scenario: mode,
         }),
       });
@@ -97,8 +106,8 @@ export function DateDemoChecker({
             latencyMs: Number(data.latencyMs || 140),
             serverRevision: data.serverRevision || 'v3.26-rev1',
             checkedAt: new Date(data.checkedAt || Date.now()).toLocaleTimeString(),
-            messageEn: data.messageEn,
-            messageBn: data.messageBn,
+            messageEn: `[Demo Sandbox] ${data.messageEn}`,
+            messageBn: `[ডেমো প্রোফাইল] ${data.messageBn}`,
           };
         }
       }
@@ -117,11 +126,11 @@ export function DateDemoChecker({
       serverRevision: 'local-demo',
       checkedAt: new Date().toLocaleTimeString(),
       messageEn: fallbackOpen
-        ? `Local demo: 3 slots open on ${date}.`
-        : `Local demo: Checked ${date} — no slot open.`,
+        ? `[Demo Sandbox] Local demo: 3 slots open on ${date}.`
+        : `[Demo Sandbox] Local demo: Checked ${date} — no slot open.`,
       messageBn: fallbackOpen
-        ? `লোকাল ডেমো: ${date} তারিখে ৩টি স্লট খালি আছে।`
-        : `লোকাল ডেমো: ${date} তারিখ চেক সম্পন্ন — এখনো খালি নেই।`,
+        ? `[ডেমো প্রোফাইল] লোকাল ডেমো: ${date} তারিখে ৩টি স্লট খালি আছে।`
+        : `[ডেমো প্রোফাইল] লোকাল ডেমো: ${date} তারিখ চেক সম্পন্ন — এখনো খালি নেই।`,
     };
   };
 
@@ -129,7 +138,7 @@ export function DateDemoChecker({
     if (!singleDate || isScanning) return;
     setIsScanning(true);
     setProgressText(
-      lang === 'en' ? `Checking ${singleDate}...` : `${singleDate} চেক হচ্ছে...`
+      lang === 'en' ? `Checking ${singleDate} on Demo Sandbox...` : `ডেমো প্রোফাইলে ${singleDate} চেক হচ্ছে...`
     );
 
     const item = await runSingleDateRequest(singleDate, scenario);
@@ -158,8 +167,8 @@ export function DateDemoChecker({
 
   const handleRunAllDatesDemo = async () => {
     const dates =
-      activeProfile.preferredDates.length > 0
-        ? activeProfile.preferredDates
+      demoProfile.preferredDates.length > 0
+        ? demoProfile.preferredDates
         : [singleDate || '2026-12-15'];
 
     cancelRef.current = false;
@@ -174,7 +183,7 @@ export function DateDemoChecker({
       setProgressText(
         lang === 'en'
           ? `Demo scanning ${d} (${i + 1}/${dates.length})...`
-          : `ডেমো চেক চলছে: ${d} (${i + 1}/${dates.length})...`
+          : `ডেমো প্রোফাইলে চেক চলছে: ${d} (${i + 1}/${dates.length})...`
       );
 
       const item = await runSingleDateRequest(d, scenario);
@@ -229,19 +238,25 @@ export function DateDemoChecker({
   ];
 
   return (
-    <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 space-y-4">
+    <section className="rounded-xl border border-violet-500/35 dark:border-violet-500/30 bg-white dark:bg-[#0D1624] p-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <CalendarCheck2 className="h-4 w-4 text-cyan-500 shrink-0" />
-          <div>
-            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-              {lang === 'en'
-                ? 'Date Booking Demo Test Check'
-                : 'ডেট বুকিং ডেমো টেস্ট চেকিং'}
-            </h3>
+          <CalendarCheck2 className="h-4 w-4 text-violet-500 shrink-0" />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                {lang === 'en'
+                  ? 'Date Booking Demo Test Check'
+                  : 'ডেট বুকিং ডেমো টেস্ট চেকিং'}
+              </h3>
+              <span className="inline-flex items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/12 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-violet-700 dark:text-violet-300">
+                <ShieldCheck className="h-3 w-3 shrink-0" />
+                <span>{lang === 'en' ? 'Demo Sandbox Only' : 'শুধু ডেমো প্রোফাইল'}</span>
+              </span>
+            </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
               {lang === 'en' ? mission.nameEn : mission.nameBn} ·{' '}
-              {lang === 'en' ? center.nameEn : center.nameBn} · {activeProfile.label}
+              {lang === 'en' ? center.nameEn : center.nameBn} · {demoProfile.label}
             </p>
           </div>
         </div>
@@ -261,6 +276,46 @@ export function DateDemoChecker({
         </div>
       </div>
 
+      {/* Isolation Protection Banner */}
+      <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/8 px-3 py-2 flex items-center gap-2 text-[11px] text-emerald-800 dark:text-emerald-300">
+        <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+        <span>
+          {lang === 'en'
+            ? 'Isolated Demo Profile active — your real uploaded PDF profiles ready for date hitting are never touched or modified.'
+            : 'আলাদা ডেমো প্রোফাইল সক্রিয় — ডেট হিট করার জন্য আপলোড করা আপনার আসল PDF প্রোফাইলে কোনো ডেমো টেস্ট চলবে না এবং কোনো পরিবর্তন হবে না।'}
+        </span>
+      </div>
+
+      {/* Sandbox Mission / Center Selector (does not alter any real profile) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <select
+          value={mission.id}
+          onChange={(e) => handleDemoMissionChange(e.target.value)}
+          disabled={isScanning}
+          aria-label={lang === 'en' ? 'Demo Mission' : 'ডেমো মিশন'}
+          className="rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-violet-500 focus:outline-none disabled:opacity-50"
+        >
+          {IVAC_MISSIONS.map((m) => (
+            <option key={m.id} value={m.id}>
+              {lang === 'en' ? m.nameEn : m.nameBn}
+            </option>
+          ))}
+        </select>
+        <select
+          value={center.id}
+          onChange={(e) => setDemoCenterId(e.target.value)}
+          disabled={isScanning}
+          aria-label={lang === 'en' ? 'Demo Center' : 'ডেমো সেন্টার'}
+          className="rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-violet-500 focus:outline-none disabled:opacity-50"
+        >
+          {mission.centers.map((c) => (
+            <option key={c.id} value={c.id}>
+              {lang === 'en' ? c.nameEn : c.nameBn}
+            </option>
+          ))}
+        </select>
+      </div>
+
       {/* Scenario Selector */}
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-xs font-medium text-slate-500 dark:text-slate-400 mr-1">
@@ -276,7 +331,7 @@ export function DateDemoChecker({
               disabled={isScanning}
               className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
                 active
-                  ? 'border-cyan-500 bg-cyan-500/15 text-cyan-800 dark:text-cyan-200'
+                  ? 'border-violet-500 bg-violet-500/15 text-violet-800 dark:text-violet-200'
                   : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
             >
@@ -320,8 +375,8 @@ export function DateDemoChecker({
           <Play className="h-3.5 w-3.5" />
           <span>
             {lang === 'en'
-              ? `Run All Dates Demo (${activeProfile.preferredDates.length})`
-              : `সব তারিখ ডেমো চেক (${activeProfile.preferredDates.length})`}
+              ? `Run All Dates Demo (${demoProfile.preferredDates.length})`
+              : `সব তারিখ ডেমো চেক (${demoProfile.preferredDates.length})`}
           </span>
         </button>
 

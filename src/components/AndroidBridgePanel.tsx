@@ -13,7 +13,7 @@ import {
 import {useState} from 'react';
 import {COPY} from '../data/i18n';
 import type {AndroidOtpEvent, Language, ProfileSettings} from '../types';
-import {exportAndroidKotlinZip} from '../utils/bundleExporter';
+import {getPublicOrigin} from '../utils/extRuntime';
 import {usePWAInstall} from '../hooks/usePWAInstall';
 
 interface AndroidBridgePanelProps {
@@ -69,7 +69,7 @@ export function AndroidBridgePanel({
 
   const mobileSenderUrl =
     typeof window !== 'undefined'
-      ? `${window.location.origin}/?mode=mobile-sender&pair=${encodeURIComponent(
+      ? `${getPublicOrigin()}/?mode=mobile-sender&pair=${encodeURIComponent(
           activeProfile.androidPairingCode
         )}`
       : '';
@@ -197,7 +197,10 @@ export function AndroidBridgePanel({
           </button>
           <button
             type="button"
-            onClick={() => exportAndroidKotlinZip(activeProfile.androidPairingCode)}
+            onClick={async () => {
+              const {exportAndroidKotlinZip} = await import('../utils/bundleExporter');
+              await exportAndroidKotlinZip(activeProfile.androidPairingCode);
+            }}
             className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-4 py-2 text-sm font-semibold text-white dark:text-slate-950 transition-colors cursor-pointer"
           >
             <Download className="h-4 w-4" />

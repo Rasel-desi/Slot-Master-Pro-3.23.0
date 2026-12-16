@@ -3,7 +3,14 @@ import path from 'path';
 import fs from 'fs';
 import {fileURLToPath} from 'url';
 import crypto from 'crypto';
+import JSZip from 'jszip';
 import {GoogleGenAI, ThinkingLevel, Type} from '@google/genai';
+import {IVAC_MISSIONS, PAYMENT_PROVIDERS, VISA_CATEGORIES} from './src/data/ivacCatalog.ts';
+import {
+  getExtensionBackgroundJs,
+  getExtensionContentJs,
+  getExtensionReadmeMd,
+} from './src/utils/bundleExporter.ts';
 
 function createGeminiClient(): GoogleGenAI {
   return new GoogleGenAI({
@@ -117,15 +124,15 @@ async function startServer() {
   app.set('trust proxy', 1);
   const smallJsonParser = express.json({limit: '32kb'});
   app.use((req: Request, res: Response, next) => {
-    if (req.path === '/api/pdf/extract-applicant') {
+    if (req.path === '/api/pdf/extract-applicant' || req.path === '/api/extension/build-zip') {
       next();
       return;
     }
     smallJsonParser(req, res, next);
   });
 
-  // CORS for Chrome Extension & paired Android clients on OTP endpoints (pairing-code scoped)
-  app.use('/api/otp', (req: Request, res: Response, next) => {
+  // CORS for Chrome Extension (chrome-extension://*) and paired Android clients across all /api/* routes
+  app.use('/api', (req: Request, res: Response, next) => {
     const origin = req.headers.origin;
     if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
@@ -135,6 +142,10 @@ async function startServer() {
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Pairing-Code');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'X-Extension-Build-Id, X-Extension-Built-At, Content-Disposition'
+    );
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -286,7 +297,11 @@ async function startServer() {
   let simCycle = 0;
 
   app.get('/api/dates/status', (_req: Request, res: Response) => {
-    res.json({ok: true, ...dateServerState});
+    res.json({
+      ok: true,
+      serverOpen: dateServerState.availableDates.length > 0,
+      ...dateServerState,
+    });
   });
 
   app.post('/api/dates/simulate-update', (_req: Request, res: Response) => {
@@ -324,7 +339,11 @@ async function startServer() {
       dateServerState.noteBn = `সার্ভারে নতুন স্লট আপডেট হয়েছে (v${dateServerState.schemaVersion})। সবচেয়ে দ্রুত খালি তারিখটিতে অগ্রাধিকার দেওয়া হচ্ছে।`;
     }
 
-    res.json({ok: true, ...dateServerState});
+    res.json({
+      ok: true,
+      serverOpen: dateServerState.availableDates.length > 0,
+      ...dateServerState,
+    });
   });
 
   // 3. Date Booking Demo Test Checking Endpoint
@@ -419,9 +438,11 @@ async function startServer() {
       try {
         const ai = createGeminiClient();
         const promptText =
-          'Extract the applicant details from this Indian Visa / IVAC webfile PDF page. ' +
+          'Extract the MAIN VISA APPLICANT details from this Indian Visa / IVAC webfile PDF page. ' +
           'Return exact values for:\n' +
-          '- fullName (applicant full name, Combining Given Name + Surname if split)\n' +
+          '- givenName (STRICTLY the main applicant\'s "Given Name" / "Given Name/s" / "First Name" from Personal Particulars; exact letter-for-letter spelling as printed on the PDF; "" if not split)\n' +
+          '- surname (STRICTLY the main applicant\'s "Surname" / "Last Name" from Personal Particulars; return "" if blank, NIL, N/A, NONE, or dashes)\n' +
+          '- fullName (STRICTLY the MAIN VISA APPLICANT\'s exact full name as printed on the PDF: combine Given Name + " " + Surname in that exact order, or copy the exact single "Applicant\'s Name" / "Full Name" field. Copy EVERY letter/prefix like MD, MD., MST, MOHAMMAD, SK verbatim — NEVER invent, abbreviate, or alter letters. NEVER use Father\'s Name, Mother\'s Name, Spouse\'s Name, Previous/Changed Name, Reference Name, or form labels like "as in Passport".)\n' +
           '- bgdrNo (the BGDR / webfile registration number starting with BGD if present)\n' +
           '- mobileNo (Bangladesh phone number)\n' +
           '- email\n' +
@@ -453,12 +474,14 @@ async function startServer() {
           },
           config: {
             systemInstruction:
-              'You are a precise document data extractor for Indian Visa webfile forms. Extract only visible text accurately without inventing or guessing missing fields. Always convert Date of Birth to YYYY-MM-DD when readable, never confuse Visa Type with Number of Entries, and for photoBox locate ONLY the real human face/head-and-shoulders passport photograph — NEVER a logo, emblem, seal, barcode, or QR code.',
-            thinkingConfig: {thinkingLevel: ThinkingLevel.LOW},
+              'You are a precise document data extractor for Indian Visa webfile forms. Extract only the MAIN VISA APPLICANT\'s visible text verbatim without inventing, expanding, or guessing letters. Never confuse Father/Mother/Spouse/Reference names with the Applicant\'s Name. Always combine Given Name + Surname in Given-First order while ignoring NIL/N/A/NONE. Always convert Date of Birth to YYYY-MM-DD when readable, never confuse Visa Type with Number of Entries, and for photoBox locate ONLY the real human face/head-and-shoulders passport photograph — NEVER a logo, emblem, seal, barcode, or QR code.',
+            thinkingConfig: {thinkingLevel: ThinkingLevel.MINIMAL},
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
               properties: {
+                givenName: {type: Type.STRING},
+                surname: {type: Type.STRING},
                 fullName: {type: Type.STRING},
                 bgdrNo: {type: Type.STRING},
                 mobileNo: {type: Type.STRING},
@@ -545,10 +568,59 @@ async function startServer() {
           }
         }
 
+        const cleanNamePart = (raw: unknown): string => {
+          if (typeof raw !== 'string') return '';
+          const cleaned = raw
+            .replace(/\([^)]*(?:passport|block\s*letter|if\s*any)[^)]*\)/gi, ' ')
+            .replace(/^[\s:;\-–—.,/|]+|[\s:;\-–—,|/]+$/g, '')
+            .replace(/\s{2,}/g, ' ')
+            .trim();
+          if (!cleaned || /^(?:nil|n\/a|na|none|not\s+applicable|as\s+in\s+passport)$/i.test(cleaned)) {
+            return '';
+          }
+          return cleaned;
+        };
+        const parsedGiven = cleanNamePart(parsed.givenName);
+        const parsedSurname = cleanNamePart(parsed.surname);
+        const parsedFull = cleanNamePart(parsed.fullName);
+        let resolvedFullName = parsedFull;
+        if (parsedGiven && parsedSurname) {
+          const gUp = parsedGiven.toUpperCase();
+          const sUp = parsedSurname.toUpperCase();
+          const combined =
+            gUp === sUp ||
+            gUp.endsWith(` ${sUp}`) ||
+            gUp.includes(` ${sUp} `) ||
+            gUp.startsWith(`${sUp} `)
+              ? parsedGiven
+              : sUp.startsWith(`${gUp} `)
+              ? parsedSurname
+              : `${parsedGiven} ${parsedSurname}`;
+          const fUp = parsedFull.toUpperCase();
+          const fullHasBothInOrder =
+            parsedFull.length > combined.length &&
+            fUp.includes(gUp) &&
+            fUp.includes(sUp) &&
+            fUp.indexOf(gUp) < fUp.lastIndexOf(sUp);
+          resolvedFullName = fullHasBothInOrder ? parsedFull : combined;
+        } else if (parsedFull && parsedSurname && !parsedGiven) {
+          const fUp = parsedFull.toUpperCase();
+          const sUp = parsedSurname.toUpperCase();
+          resolvedFullName =
+            fUp === sUp ||
+            fUp.endsWith(` ${sUp}`) ||
+            fUp.includes(` ${sUp} `) ||
+            fUp.startsWith(`${sUp} `)
+              ? parsedFull
+              : `${parsedFull} ${parsedSurname}`;
+        } else if (!resolvedFullName) {
+          resolvedFullName = parsedGiven || parsedSurname;
+        }
+
         res.json({
           ok: true,
           applicant: {
-            fullName: typeof parsed.fullName === 'string' ? parsed.fullName.trim() : '',
+            fullName: resolvedFullName,
             bgdrNo: typeof parsed.bgdrNo === 'string' ? parsed.bgdrNo.trim() : '',
             mobileNo: typeof parsed.mobileNo === 'string' ? parsed.mobileNo.trim() : '',
             email: typeof parsed.email === 'string' ? parsed.email.trim() : '',
@@ -826,6 +898,481 @@ async function startServer() {
       error: anyOk ? undefined : results.map((r) => `${r.channel}: ${r.error}`).join(' | '),
     });
   });
+
+  // 6. Build 1:1 Identical React-Powered Chrome Extension ZIP (MV3)
+  let extBuildPromise: Promise<string> | null = null;
+  const EXT_SOURCE_STAMP_FILE = '.ext-src-stamp.json';
+
+  function computeExtensionSourceFingerprint(): string {
+    const hash = crypto.createHash('sha256');
+    const walkSrc = (dir: string) => {
+      if (!fs.existsSync(dir)) return;
+      const entries = fs.readdirSync(dir, {withFileTypes: true}).sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name === 'node_modules' || entry.name === 'aistudio') continue;
+          walkSrc(full);
+        } else {
+          const rel = path.relative(__dirname, full).replace(/\\/g, '/');
+          hash.update(`FILE:${rel}\n`);
+          hash.update(fs.readFileSync(full));
+          hash.update('\n');
+        }
+      }
+    };
+
+    walkSrc(path.resolve(__dirname, 'src'));
+    for (const rootFile of ['index.html', 'vite.config.ts']) {
+      const p = path.resolve(__dirname, rootFile);
+      if (fs.existsSync(p)) {
+        hash.update(`FILE:${rootFile}\n`);
+        hash.update(fs.readFileSync(p));
+        hash.update('\n');
+      }
+    }
+    return hash.digest('hex');
+  }
+
+  function isExtensionDistFresh(distExtDir: string, expectedFingerprint: string): boolean {
+    const indexHtmlPath = path.join(distExtDir, 'index.html');
+    const stampPath = path.join(distExtDir, EXT_SOURCE_STAMP_FILE);
+    if (!fs.existsSync(indexHtmlPath) || !fs.existsSync(stampPath)) {
+      return false;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(stampPath, 'utf-8')) as {
+        sourceFingerprint?: string;
+      };
+      if (parsed?.sourceFingerprint !== expectedFingerprint) {
+        return false;
+      }
+      // Verify the entry script referenced in dist-ext/index.html actually exists on disk
+      const html = fs.readFileSync(indexHtmlPath, 'utf-8');
+      const scriptMatch = html.match(/src=["']\.\/(assets\/[^"']+\.js)["']/i);
+      if (!scriptMatch) return false;
+      return fs.existsSync(path.join(distExtDir, scriptMatch[1]));
+    } catch {
+      return false;
+    }
+  }
+
+  async function ensureExtensionDistBuilt(forceRebuild = false): Promise<string> {
+    const distExtDir = path.resolve(__dirname, 'dist-ext');
+    const sourceFingerprint = computeExtensionSourceFingerprint();
+    if (!forceRebuild && isExtensionDistFresh(distExtDir, sourceFingerprint)) {
+      return distExtDir;
+    }
+    if (!extBuildPromise) {
+      extBuildPromise = (async () => {
+        // Always wipe dist-ext before rebuilding so zero stale/duplicate chunks ever survive
+        try {
+          fs.rmSync(distExtDir, {recursive: true, force: true});
+        } catch {
+          // Ignore cleanup errors
+        }
+        const prevTarget = process.env.BUILD_TARGET;
+        process.env.BUILD_TARGET = 'extension';
+        try {
+          const {build: viteBuild} = await import('vite');
+          await viteBuild({
+            configFile: path.resolve(__dirname, 'vite.config.ts'),
+            logLevel: 'warn',
+          });
+          // Remove user-uploaded chat screenshots copied from public/assets/aistudio if present
+          const aistudioAssets = path.join(distExtDir, 'assets', 'aistudio');
+          if (fs.existsSync(aistudioAssets)) {
+            fs.rmSync(aistudioAssets, {recursive: true, force: true});
+          }
+          fs.writeFileSync(
+            path.join(distExtDir, EXT_SOURCE_STAMP_FILE),
+            JSON.stringify(
+              {
+                sourceFingerprint,
+                builtAt: new Date().toISOString(),
+              },
+              null,
+              2
+            )
+          );
+        } finally {
+          if (prevTarget === undefined) delete process.env.BUILD_TARGET;
+          else process.env.BUILD_TARGET = prevTarget;
+        }
+        return distExtDir;
+      })().finally(() => {
+        extBuildPromise = null;
+      });
+    }
+    return extBuildPromise;
+  }
+
+  function addDirectoryToZip(zip: JSZip, rootDir: string, currentDir: string, skipRootIndex = true) {
+    if (!fs.existsSync(currentDir)) return;
+    for (const entry of fs.readdirSync(currentDir, {withFileTypes: true})) {
+      const fullPath = path.join(currentDir, entry.name);
+      const relPath = path.relative(rootDir, fullPath).replace(/\\/g, '/');
+      if (entry.isDirectory()) {
+        if (relPath === 'assets/aistudio' || relPath.startsWith('assets/aistudio/')) continue;
+        addDirectoryToZip(zip, rootDir, fullPath, skipRootIndex);
+      } else {
+        if (skipRootIndex && relPath === 'index.html') continue;
+        if (relPath === EXT_SOURCE_STAMP_FILE) continue;
+        if (relPath.endsWith('.map')) continue;
+        zip.file(relPath, fs.readFileSync(fullPath));
+      }
+    }
+  }
+
+  function computeExtensionBuildMeta(distExtDir: string): {
+    buildId: string;
+    builtAt: string;
+    fileCount: number;
+    entryScript: string;
+  } {
+    const hash = crypto.createHash('sha256');
+    let latestMtime = 0;
+    let fileCount = 0;
+
+    const walk = (dir: string) => {
+      if (!fs.existsSync(dir)) return;
+      const entries = fs.readdirSync(dir, {withFileTypes: true}).sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        const rel = path.relative(distExtDir, full).replace(/\\/g, '/');
+        if (entry.isDirectory()) {
+          if (rel === 'assets/aistudio' || rel.startsWith('assets/aistudio/')) continue;
+          walk(full);
+        } else {
+          if (entry.name.endsWith('.map') || rel === EXT_SOURCE_STAMP_FILE) continue;
+          const stat = fs.statSync(full);
+          if (stat.mtimeMs > latestMtime) latestMtime = stat.mtimeMs;
+          fileCount += 1;
+          hash.update(`${rel}:${stat.size}:`);
+          hash.update(fs.readFileSync(full));
+          hash.update('|');
+        }
+      }
+    };
+    walk(distExtDir);
+
+    // Also include server extension runtime script templates so any background/content change bumps buildId
+    hash.update(getExtensionContentJs());
+    hash.update(getExtensionBackgroundJs('default'));
+    const digest = hash.digest('hex').slice(0, 8);
+
+    let entryScript = '';
+    try {
+      const html = fs.readFileSync(path.join(distExtDir, 'index.html'), 'utf-8');
+      const m = html.match(/src=["']\.\/(assets\/[^"']+\.js)["']/i);
+      if (m) entryScript = m[1];
+    } catch {
+      entryScript = '';
+    }
+
+    return {
+      buildId: `3.26.0-${digest}`,
+      builtAt: new Date(latestMtime || Date.now()).toISOString(),
+      fileCount,
+      entryScript,
+    };
+  }
+
+  // 6a. Live Extension Version & Build Metadata Endpoint (for In-Extension Update Checker)
+  app.get('/api/extension/version', async (req: Request, res: Response) => {
+    try {
+      const force = req.query.force === '1' || req.query.force === 'true';
+      const distExtDir = await ensureExtensionDistBuilt(force);
+      const meta = computeExtensionBuildMeta(distExtDir);
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+      res.json({
+        ok: true,
+        appName: 'Slot Master Pro 3.26.0',
+        appVersion: '3.26.0',
+        buildId: meta.buildId,
+        builtAt: meta.builtAt,
+        fileCount: meta.fileCount,
+        entryScript: meta.entryScript,
+        dateServer: {
+          schemaVersion: dateServerState.schemaVersion,
+          endpointRevision: dateServerState.endpointRevision,
+          availableDates: dateServerState.availableDates,
+          recommendedRetrySec: dateServerState.recommendedRetrySec,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Could not inspect extension build metadata.',
+      });
+    }
+  });
+
+  app.post(
+    '/api/extension/build-zip',
+    express.json({limit: '12mb'}),
+    async (req: Request, res: Response) => {
+      try {
+        const forceRebuild =
+          req.query.force === '1' ||
+          Boolean(
+            req.body &&
+              typeof req.body === 'object' &&
+              (req.body as Record<string, unknown>).forceRebuild === true
+          );
+        const distExtDir = await ensureExtensionDistBuilt(forceRebuild);
+        const indexHtmlPath = path.join(distExtDir, 'index.html');
+        if (!fs.existsSync(indexHtmlPath)) {
+          res.status(500).json({ok: false, error: 'Extension build output not found.'});
+          return;
+        }
+        const buildMeta = computeExtensionBuildMeta(distExtDir);
+
+        const body = (req.body && typeof req.body === 'object'
+          ? req.body
+          : {}) as Record<string, unknown>;
+        const rawRelay =
+          typeof body.relayOrigin === 'string' && /^https?:\/\//i.test(body.relayOrigin.trim())
+            ? body.relayOrigin.trim().replace(/\/+$/, '')
+            : 'https://ais-pre-2dbncrn7wj7ufgxnr5pyhz-984495279464.asia-southeast1.run.app';
+        const relayOrigin = rawRelay.includes('ais-dev-')
+          ? rawRelay.replace('ais-dev-', 'ais-pre-')
+          : rawRelay;
+        const rawOrigin =
+          typeof body.rawOrigin === 'string' && /^https?:\/\//i.test(body.rawOrigin.trim())
+            ? body.rawOrigin.trim().replace(/\/+$/, '')
+            : relayOrigin;
+
+        const rawProfiles = Array.isArray(body.profiles)
+          ? (body.profiles as Record<string, unknown>[])
+          : [];
+
+        const enrichedProfiles: Record<string, unknown>[] = rawProfiles.map((p) => {
+          const mission = IVAC_MISSIONS.find((m) => m.id === p.missionId);
+          const center = mission?.centers.find((c) => c.id === p.centerId);
+          const webfiles = Array.isArray(p.webfiles)
+            ? (p.webfiles as Record<string, unknown>[]).map((slot, idx) => ({
+                ...slot,
+                slotIndex: typeof slot.slotIndex === 'number' ? slot.slotIndex : idx,
+                // IndexedDB file blobs are local to each origin; reset slot cleanly for extension
+                fileId: null,
+                fileName: null,
+                fileSize: 0,
+                fileHash: null,
+                uploadedAt: null,
+                status: 'empty',
+                attempts: 0,
+                maxRetries: typeof slot.maxRetries === 'number' ? slot.maxRetries : 3,
+                lastError: null,
+              }))
+            : [0, 1, 2, 3].map((idx) => ({
+                slotIndex: idx,
+                fileId: null,
+                fileName: null,
+                fileSize: 0,
+                fileHash: null,
+                uploadedAt: null,
+                status: 'empty',
+                attempts: 0,
+                maxRetries: 3,
+                lastError: null,
+              }));
+
+          return {
+            ...p,
+            missionName: mission?.nameEn || String(p.missionId || ''),
+            centerName: center?.nameEn || String(p.centerId || ''),
+            webfiles,
+          };
+        });
+
+        const portalMatches = [
+          'https://*.ivacbd.com/*',
+          'https://ivacbd.com/*',
+          'https://*.indianvisa-bangladesh.nic.in/*',
+          'https://*.bka.sh/*',
+          'https://*.bkash.com/*',
+          'https://*.mynagad.com/*',
+          'https://*.nagad.com.bd/*',
+          'https://*.sslcommerz.com/*',
+          'https://*.upaybd.com/*',
+          'https://*.dutchbanglabank.com/*',
+        ];
+
+        const hostPermissions = Array.from(
+          new Set([
+            ...portalMatches,
+            'https://*.run.app/*',
+            'https://api.telegram.org/*',
+            'https://discord.com/*',
+            `${relayOrigin}/*`,
+            `${rawOrigin}/*`,
+          ])
+        );
+
+        const manifest = {
+          manifest_version: 3,
+          name: 'Slot Master Pro 3.26.0',
+          version: '3.26.0',
+          version_name: buildMeta.buildId,
+          author: 'মোঃ মনিরুজ্জামান রাসেল (017rasel@gmail.com | WhatsApp: 01740610375)',
+          description:
+            'Slot Master Pro 3.26.0 — Exact 1:1 Indian Visa appointment assistant, analytics dashboard, multi-profile webfile PDF uploader, encrypted payment vault, payment slip generator, and Android OTP bridge.',
+          permissions: [
+            'storage',
+            'alarms',
+            'notifications',
+            'cookies',
+            'tabs',
+            'activeTab',
+            'scripting',
+            'sidePanel',
+          ],
+          host_permissions: hostPermissions,
+          icons: {
+            '16': 'icons/icon-16.png',
+            '48': 'icons/icon-48.png',
+            '128': 'icons/icon-128.png',
+          },
+          action: {
+            default_popup: 'popup.html',
+            default_title: 'Slot Master Pro 3.26.0',
+            default_icon: {
+              '16': 'icons/icon-16.png',
+              '48': 'icons/icon-48.png',
+              '128': 'icons/icon-128.png',
+            },
+          },
+          side_panel: {
+            default_path: 'popup.html?mode=sidepanel',
+          },
+          options_page: 'popup.html?mode=tab',
+          background: {
+            service_worker: 'background.js',
+          },
+          content_scripts: [
+            {
+              matches: portalMatches,
+              js: ['content.js'],
+              run_at: 'document_idle',
+              all_frames: true,
+            },
+          ],
+          content_security_policy: {
+            extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';",
+          },
+          web_accessible_resources: [
+            {
+              resources: ['assets/*', 'icons/*', 'presets/*', 'pdfjs-wasm/*'],
+              matches: ['<all_urls>'],
+            },
+          ],
+        };
+
+        const zip = new JSZip();
+        zip.file('manifest.json', JSON.stringify(manifest, null, 2));
+
+        // Package the exact compiled React app as popup.html + all ./assets/*
+        // Remove external render-blocking Google Fonts <link> in extension popup for instant 0ms First Paint
+        const compiledHtml = fs.readFileSync(indexHtmlPath, 'utf-8');
+        const extPopupHtml = compiledHtml
+          .replace(/<link[^>]+fonts\.(?:googleapis|gstatic)\.com[^>]*>\s*/gi, '')
+          .replace(
+            '</head>',
+            `    <script src="./ext-boot.js?v=${encodeURIComponent(buildMeta.buildId)}"></script>\n  </head>`
+          );
+        zip.file('popup.html', extPopupHtml);
+        addDirectoryToZip(zip, distExtDir, distExtDir, true);
+
+        // External MV3-CSP-compliant boot script (zero inline JS; sets popup width, build ID & theme BEFORE first paint)
+        zip.file(
+          'ext-boot.js',
+          `window.__SLOT_MASTER_IS_EXT__ = true;\n` +
+            `window.__SLOT_MASTER_API_BASE__ = ${JSON.stringify(relayOrigin)};\n` +
+            `window.__SLOT_MASTER_BUILD_ID__ = ${JSON.stringify(buildMeta.buildId)};\n` +
+            `window.__SLOT_MASTER_BUILT_AT__ = ${JSON.stringify(buildMeta.builtAt)};\n` +
+            `(function(){try{var p=new URLSearchParams(location.search).get('mode');` +
+            `if(p!=='window'&&p!=='tab'&&p!=='sidepanel'){document.documentElement.classList.add('ext-popup-mode');}` +
+            `var raw=localStorage.getItem('ivac_pro_prefs_v1');` +
+            `if(raw){var pr=JSON.parse(raw);if(pr&&pr.theme==='light'){document.documentElement.classList.remove('dark');}}` +
+            `}catch(e){}})();\n`
+        );
+
+        // Guaranteed crisp PNG extension icons under icons/
+        const publicDir = path.resolve(__dirname, 'public');
+        for (const sz of [16, 48, 128]) {
+          const iconPath = path.join(publicDir, `icon-${sz}.png`);
+          if (fs.existsSync(iconPath)) {
+            zip.file(`icons/icon-${sz}.png`, fs.readFileSync(iconPath));
+          }
+        }
+
+        // Seed user's exact profiles, prefs, bridge, and IVAC catalog
+        zip.file('presets/profiles.json', JSON.stringify(enrichedProfiles, null, 2));
+        if (body.prefs && typeof body.prefs === 'object') {
+          zip.file('presets/prefs.json', JSON.stringify(body.prefs, null, 2));
+        }
+        zip.file(
+          'presets/catalog.json',
+          JSON.stringify(
+            {
+              missions: IVAC_MISSIONS,
+              visaCategories: VISA_CATEGORIES,
+              paymentProviders: PAYMENT_PROVIDERS,
+            },
+            null,
+            2
+          )
+        );
+        zip.file(
+          'presets/bridge.json',
+          JSON.stringify(
+            {
+              relayBaseUrl: relayOrigin,
+              buildId: buildMeta.buildId,
+              builtAt: buildMeta.builtAt,
+              defaultPairingCode: String(enrichedProfiles[0]?.androidPairingCode || ''),
+              pollIntervalMs: 2000,
+              profilePairingCodes: Object.fromEntries(
+                enrichedProfiles.map((p) => [String(p.id || ''), String(p.androidPairingCode || '')])
+              ),
+            },
+            null,
+            2
+          )
+        );
+
+        // Live MV3 Service Worker + IVAC Content Script + README
+        zip.file('background.js', getExtensionBackgroundJs(relayOrigin));
+        zip.file('content.js', getExtensionContentJs());
+        zip.file('README.md', getExtensionReadmeMd());
+
+        const zipBuffer = await zip.generateAsync({
+          type: 'nodebuffer',
+          compression: 'DEFLATE',
+          compressionOptions: {level: 6},
+        });
+
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+        res.setHeader('X-Extension-Build-Id', buildMeta.buildId);
+        res.setHeader('X-Extension-Built-At', buildMeta.builtAt);
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="Slot-Master-Pro-${buildMeta.buildId}-Extension.zip"`
+        );
+        res.send(zipBuffer);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to package extension ZIP.';
+        console.error('[extension/build-zip] error:', msg);
+        res.status(500).json({ok: false, error: msg});
+      }
+    }
+  );
 
   // ---- Static / Vite Middleware ----
   if (!isProduction) {

@@ -1,9 +1,10 @@
-import {Copy, Crop, Download, Eye, FileText, FileUp, Loader2, Pencil, Plus, Printer, RefreshCw, Search, Share2, Trash2, CheckCircle2, AlertCircle, CalendarDays, Upload, X} from 'lucide-react';
+import {Copy, Crop, Download, Eye, FileText, FileUp, Loader2, Pencil, Plus, Printer, RefreshCw, Search, Share2, ShieldCheck, Trash2, CheckCircle2, AlertCircle, CalendarDays, Upload, X, Zap} from 'lucide-react';
 import {COPY} from '../data/i18n';
-import {createDefaultProfile, DEFAULT_AVAILABLE_DATES, IVAC_MISSIONS, PAYMENT_PROVIDERS, VISA_CATEGORIES} from '../data/ivacCatalog';
+import {createDefaultProfile, DEFAULT_AVAILABLE_DATES, DEMO_PROFILE_ID, INDIAN_VISA_PRESETS, IVAC_MISSIONS, PAYMENT_PROVIDERS, VISA_CATEGORIES} from '../data/ivacCatalog';
 import type {Language, PaymentProvider, ProfileSettings, VaultCredential, WebfileSlot} from '../types';
 import {formatBytes, savePdfFile, getPdfFile, deletePdfFile} from '../utils/pdfStore';
-import {computeBlobSha256, extractApplicantFromPdf, matchProfileFieldsFromApplicant, normalizeDateToIso} from '../utils/pdfExtractor';
+import {computeBlobSha256, extractApplicantFromPdf, matchProfileFieldsFromApplicant, normalizeDateToIso, prewarmPdfWorker} from '../utils/pdfExtractor';
+import {syncProfileLabel} from '../utils/profileLabel';
 import {ApplicantDetailsCard} from './ApplicantDetailsCard';
 import {PdfPreviewModal} from './PdfPreviewModal';
 import {PdfPhotoCropModal} from './PdfPhotoCropModal';
@@ -51,6 +52,8 @@ export function ProfilesManager({
   const [extractingBySlot, setExtractingBySlot] = useState<Record<string, boolean>>({});
   const [extractErrorBySlot, setExtractErrorBySlot] = useState<Record<string, string | null>>({});
   const [pdfNotice, setPdfNotice] = useState<{kind: 'warn' | 'error' | 'info'; text: string} | null>(null);
+  const [selectedPresetId, setSelectedPresetId] = useState<string>(INDIAN_VISA_PRESETS[0]?.id || '');
+  const [presetFeedback, setPresetFeedback] = useState<string | null>(null);
   const [previewPdf, setPreviewPdf] = useState<{
     fileId: string;
     fileName: string;
@@ -71,6 +74,19 @@ export function ProfilesManager({
   useEffect(() => {
     activeProfileRef.current = activeProfile;
   }, [activeProfile]);
+
+  // Pre-warm PDF.js worker script on idle so the very first PDF upload is instantaneous
+  useEffect(() => {
+    const timer = window.setTimeout(() => prewarmPdfWorker(), 120);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const realProfiles = useMemo(
+    () => profiles.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID),
+    [profiles]
+  );
+  const firstRealProfile = realProfiles[0] || profiles[0];
+  const isDemoActive = Boolean(activeProfile.isDemo || activeProfile.id === DEMO_PROFILE_ID);
 
   const filteredProfiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -97,7 +113,8 @@ export function ProfilesManager({
     IVAC_MISSIONS.find((m) => m.id === activeProfile.missionId) || IVAC_MISSIONS[0];
 
   const handleField = <K extends keyof ProfileSettings>(key: K, value: ProfileSettings[K]) => {
-    onUpdateProfile({...activeProfile, [key]: value});
+    const next = {...activeProfile, [key]: value};
+    onUpdateProfile(key === 'applicantName' ? syncProfileLabel(next) : next);
   };
 
   const handleMissionChange = (missionId: string) => {
@@ -114,13 +131,80 @@ export function ProfilesManager({
     );
   };
 
+  const activeHasUploadedPdf = useMemo(
+    () => activeProfile.webfiles.some((w) => Boolean(w.fileName || w.fileId)),
+    [activeProfile.webfiles]
+  );
+
+  const demoSandboxProfile = useMemo(
+    () => profiles.find((p) => p.isDemo || p.id === DEMO_PROFILE_ID) || null,
+    [profiles]
+  );
+
+  const handleApplyVisaPreset = (presetId: string, targetDemo = false) => {
+    const preset = INDIAN_VISA_PRESETS.find((item) => item.id === presetId);
+    if (!preset) return;
+    const target = targetDemo && demoSandboxProfile ? demoSandboxProfile : activeProfile;
+    const isTargetDemo = Boolean(target.isDemo || target.id === DEMO_PROFILE_ID);
+    const mission = IVAC_MISSIONS.find((m) => m.id === preset.missionId);
+    const center = mission?.centers.find((c) => c.id === preset.centerId);
+    const visa = VISA_CATEGORIES.find((v) => v.id === preset.visaCategory);
+
+    const updatedBase: ProfileSettings = {
+      ...target,
+      applicantName: preset.applicantName,
+      dateOfBirth: preset.dateOfBirth,
+      email: preset.email,
+      phone: preset.phone,
+      portalUserNote: `BGDR: ${preset.bgdrNo} | Passport: ${preset.passportNo}`,
+      missionId: preset.missionId,
+      centerId: preset.centerId,
+      visaCategory: preset.visaCategory,
+      paymentProvider: preset.paymentProvider,
+      preferredDates: [...preset.preferredDates],
+      retryIntervalSec: preset.retryIntervalSec,
+      extractedApplicant: {
+        sourceSlotIndex: 0,
+        sourceFileName: `${preset.bgdrNo}.pdf (Preset)`,
+        fullName: preset.applicantName,
+        bgdrNo: preset.bgdrNo,
+        mobileNo: preset.phone,
+        email: preset.email,
+        passportNo: preset.passportNo,
+        dateOfBirth: preset.dateOfBirth,
+        missionName: mission?.nameEn || preset.missionId,
+        centerName: center?.nameEn || preset.centerId,
+        visaCategory: visa?.nameEn || preset.visaCategory,
+        photoDataUrl: target.extractedApplicant?.photoDataUrl || null,
+        extractedAt: new Date().toISOString(),
+      },
+    };
+
+    const finalProfile = isTargetDemo ? updatedBase : syncProfileLabel(updatedBase);
+    onUpdateProfile(finalProfile);
+    if (targetDemo && demoSandboxProfile) {
+      onSelectProfile(demoSandboxProfile.id);
+    }
+
+    const feedbackText =
+      lang === 'en'
+        ? `Loaded preset "${preset.nameEn}" (${preset.applicantName}) into ${isTargetDemo ? 'Demo Sandbox' : finalProfile.label}.`
+        : `"${preset.nameBn}" (${preset.applicantName}) প্রিসেট ${isTargetDemo ? 'ডেমো স্যান্ডবক্সে' : finalProfile.label + '-এ'} লোড হয়েছে।`;
+    setPresetFeedback(feedbackText);
+    onLog(
+      'success',
+      `Quick-fill preset applied: ${preset.nameEn} (${preset.bgdrNo}).`,
+      `কুইক-ফিল প্রিসেট লোড হয়েছে: ${preset.nameBn} (${preset.bgdrNo})।`
+    );
+  };
+
   const applyDetailsToProfile = (
     base: ProfileSettings,
     info: ApplicantPdfDetails
   ): {updated: ProfileSettings; summaryEn: string; summaryBn: string} => {
     const matched = matchProfileFieldsFromApplicant(info);
     const normalizedDob = normalizeDateToIso(info.dateOfBirth);
-    const updated: ProfileSettings = {
+    const updated: ProfileSettings = syncProfileLabel({
       ...base,
       applicantName: info.fullName || base.applicantName,
       dateOfBirth: normalizedDob || base.dateOfBirth || '',
@@ -133,7 +217,7 @@ export function ProfilesManager({
       centerId: matched.centerId || base.centerId,
       visaCategory: matched.visaCategory || base.visaCategory,
       extractedApplicant: info,
-    };
+    });
     const partsEn: string[] = [];
     const partsBn: string[] = [];
     if (matched.missionLabelEn) {
@@ -159,7 +243,8 @@ export function ProfilesManager({
     fileBlob: Blob,
     fileName: string,
     expectedFileId: string,
-    baseProfileOverride?: ProfileSettings
+    baseProfileOverride?: ProfileSettings,
+    forceServerOcr = false
   ) => {
     const key = slotStateKey(targetProfileId, slotIndex);
     setExtractingBySlot((prev) => ({...prev, [key]: true}));
@@ -198,9 +283,10 @@ export function ProfilesManager({
             );
           }
         } else {
-          onUpdateProfile(withSlotData);
+          const syncedSlotProfile = syncProfileLabel(withSlotData);
+          onUpdateProfile(syncedSlotProfile);
           if (activeProfileRef.current.id === targetProfileId) {
-            activeProfileRef.current = withSlotData;
+            activeProfileRef.current = syncedSlotProfile;
           }
           if (!isFastPreview) {
             onLog(
@@ -216,7 +302,11 @@ export function ProfilesManager({
         fileBlob,
         fileName,
         slotIndex,
-        (fastPartial) => applySlotInfo(fastPartial, true)
+        (fastPartial) => applySlotInfo(fastPartial, true),
+        {
+          forceServerOcr,
+          onEnriched: (enriched) => applySlotInfo(enriched, false),
+        }
       );
       applySlotInfo(details, false);
     } catch (err) {
@@ -326,6 +416,18 @@ export function ProfilesManager({
   const handlePdfPick = async (slotIndex: number, file: File | null) => {
     if (!file) return;
     setPdfNotice(null);
+
+    const targetProfile = activeProfileRef.current;
+    if (targetProfile.isDemo || targetProfile.id === DEMO_PROFILE_ID) {
+      const msgEn =
+        'Demo Test Profile is isolated for sandbox tests only. Switch to a real profile to upload date-hitting PDFs.';
+      const msgBn =
+        'ডেমো টেস্ট প্রোফাইলে আসল ডেট হিটের PDF আপলোড করা যাবে না। অনুগ্রহ করে আপনার আসল প্রোফাইলে গিয়ে PDF আপলোড করুন।';
+      setPdfNotice({kind: 'warn', text: lang === 'en' ? msgEn : msgBn});
+      onLog('warn', msgEn, msgBn);
+      return;
+    }
+
     if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
       onLog('error', `Rejected non-PDF file: ${file.name}`, `অবৈধ ফাইল (শুধু PDF গ্রহণযোগ্য): ${file.name}`);
       setPdfNotice({
@@ -338,7 +440,6 @@ export function ProfilesManager({
       return;
     }
 
-    const targetProfile = activeProfileRef.current;
     const pickLockKey = slotStateKey(targetProfile.id, slotIndex);
     if (inFlightPickRef.current.has(pickLockKey)) {
       return;
@@ -401,7 +502,10 @@ export function ProfilesManager({
             }
           : slot
       );
-      const nextProfile: ProfileSettings = {...targetProfile, webfiles: updatedSlots};
+      const nextProfile: ProfileSettings = syncProfileLabel({
+        ...targetProfile,
+        webfiles: updatedSlots,
+      });
       onUpdateProfile(nextProfile);
       activeProfileRef.current = nextProfile;
       onLog(
@@ -453,7 +557,9 @@ export function ProfilesManager({
       preferredSlot.slotIndex,
       stored.blob,
       preferredSlot.fileName,
-      preferredSlot.fileId
+      preferredSlot.fileId,
+      undefined,
+      true
     );
   };
 
@@ -495,11 +601,11 @@ export function ProfilesManager({
     const key = slotStateKey(latest.id, slotIndex);
     setExtractErrorBySlot((prev) => ({...prev, [key]: null}));
     setExtractingBySlot((prev) => ({...prev, [key]: false}));
-    const nextProfile: ProfileSettings = {
+    const nextProfile: ProfileSettings = syncProfileLabel({
       ...latest,
       webfiles: updatedSlots,
       extractedApplicant: shouldClearMain ? null : latest.extractedApplicant,
-    };
+    });
     activeProfileRef.current = nextProfile;
     onUpdateProfile(nextProfile);
   };
@@ -534,11 +640,12 @@ export function ProfilesManager({
       : null);
 
   const handleExportProfilesJson = () => {
+    const exportable = profiles.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID);
     const payload = {
       format: 'slot-master-pro-profiles-backup',
       version: 1,
       exportedAt: new Date().toISOString(),
-      profiles: profiles.map((p) => ({
+      profiles: exportable.map((p) => ({
         ...p,
         cookieString: '',
         cookieUpdatedAt: null,
@@ -813,7 +920,12 @@ export function ProfilesManager({
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1.5">
+                          {(p.isDemo || p.id === DEMO_PROFILE_ID) && (
+                            <span className="rounded border border-violet-500/45 bg-violet-500/15 px-1.5 py-0.5 text-[9px] font-mono font-bold uppercase leading-none text-violet-700 dark:text-violet-300 shrink-0">
+                              DEMO
+                            </span>
+                          )}
                           <span className={`font-semibold text-sm truncate ${active ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-900 dark:text-slate-100'}`}>
                             {p.label}
                           </span>
@@ -835,16 +947,18 @@ export function ProfilesManager({
                         >
                           <Pencil className="h-3.5 w-3.5" />
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => onDuplicateProfile(p.id)}
-                          className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-700/60 cursor-pointer"
-                          title={t.duplicate}
-                          aria-label={`Clone ${p.label}`}
-                        >
-                          <Copy className="h-3.5 w-3.5" />
-                        </button>
-                        {profiles.length > 1 && (
+                        {!(p.isDemo || p.id === DEMO_PROFILE_ID) && (
+                          <button
+                            type="button"
+                            onClick={() => onDuplicateProfile(p.id)}
+                            className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-700/60 cursor-pointer"
+                            title={t.duplicate}
+                            aria-label={`Clone ${p.label}`}
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        {!(p.isDemo || p.id === DEMO_PROFILE_ID) && realProfiles.length > 1 && (
                           <button
                             type="button"
                             onClick={() =>
@@ -864,7 +978,7 @@ export function ProfilesManager({
                       </div>
                     </div>
 
-                    {confirmingDelete && profiles.length > 1 && (
+                    {confirmingDelete && !(p.isDemo || p.id === DEMO_PROFILE_ID) && realProfiles.length > 1 && (
                       <div
                         className="mt-2.5 rounded-lg border border-rose-500/40 bg-rose-500/8 p-2.5 space-y-2"
                         onClick={(e) => e.stopPropagation()}
@@ -940,6 +1054,35 @@ export function ProfilesManager({
 
         {/* Right: Active Profile Settings + 4 PDFs */}
         <div className="lg:col-span-8 space-y-6">
+          {isDemoActive && (
+            <div className="rounded-xl border border-violet-500/45 bg-violet-500/10 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <ShieldCheck className="h-5 w-5 text-violet-600 dark:text-violet-400 shrink-0 mt-0.5" />
+                <div className="text-xs text-violet-950 dark:text-violet-100 space-y-0.5">
+                  <div className="font-bold">
+                    {lang === 'en'
+                      ? 'Isolated Demo Test Profile (Sandbox)'
+                      : 'আলাদা ডেমো টেস্ট প্রোফাইল (স্যান্ডবক্স)'}
+                  </div>
+                  <p className="text-violet-800 dark:text-violet-300 leading-relaxed">
+                    {lang === 'en'
+                      ? 'All demo tests (Date Demo Check, Test OTP, Test Slot, Test Payment) run exclusively here so your real date-hit PDF profiles stay 100% unchanged. Upload real PDFs in your real profile instead.'
+                      : 'সব ধরনের ডেমো টেস্ট (ডেট ডেমো চেক, OTP টেস্ট, স্লট টেস্ট, পেমেন্ট টেস্ট) শুধুমাত্র এই ডেমো প্রোফাইলে চলবে। ডেট হিট করার জন্য আসল PDF আপনার আসল প্রোফাইলে আপলোড করুন।'}
+                  </p>
+                </div>
+              </div>
+              {firstRealProfile && firstRealProfile.id !== activeProfile.id && (
+                <button
+                  type="button"
+                  onClick={() => onSelectProfile(firstRealProfile.id)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-3.5 py-2 text-xs font-bold text-white dark:text-slate-950 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <span>{lang === 'en' ? 'Switch to Real Profile' : 'আসল প্রোফাইলে যান'}</span>
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Core Identity & Mission */}
           <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 md:p-6 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -950,8 +1093,94 @@ export function ProfilesManager({
                 <span className="text-slate-500 dark:text-slate-400">
                   {lang === 'en' ? 'Label:' : 'প্রোফাইল লেবেল:'}
                 </span>
-                <span className="truncate max-w-[180px]">{activeProfile.label || (lang === 'en' ? 'Untitled' : 'নামহীন')}</span>
+                <span className="truncate max-w-[260px]">{activeProfile.label || (lang === 'en' ? 'Untitled' : 'নামহীন')}</span>
               </span>
+            </div>
+
+            {/* Quick-Fill Indian Visa Application Preset Selector */}
+            <div className="rounded-xl border border-cyan-500/35 bg-cyan-50/55 dark:bg-cyan-950/20 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-cyan-900 dark:text-cyan-200">
+                  <Zap className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" />
+                  <span>
+                    {lang === 'en'
+                      ? 'Quick-Fill Indian Visa Preset (Fast Testing)'
+                      : 'কুইক-ফিল ইন্ডিয়ান ভিসা প্রিসেট (দ্রুত টেস্টিং)'}
+                  </span>
+                </div>
+                <span className="text-[10px] font-mono text-cyan-700 dark:text-cyan-300/80">
+                  {INDIAN_VISA_PRESETS.length} {lang === 'en' ? 'presets' : 'টি প্রিসেট'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={selectedPresetId}
+                  onChange={(e) => {
+                    setSelectedPresetId(e.target.value);
+                    setPresetFeedback(null);
+                  }}
+                  aria-label={lang === 'en' ? 'Select Indian Visa quick-fill preset' : 'ইন্ডিয়ান ভিসা প্রিসেট নির্বাচন করুন'}
+                  className="flex-1 min-w-[210px] rounded-lg border border-cyan-500/40 dark:border-cyan-500/35 bg-white dark:bg-[#070E17] px-3 py-1.5 text-xs font-medium text-slate-900 dark:text-slate-100 focus:border-cyan-500 focus:outline-none"
+                >
+                  {INDIAN_VISA_PRESETS.map((preset) => (
+                    <option key={preset.id} value={preset.id}>
+                      {lang === 'en'
+                        ? `${preset.nameEn} — ${preset.applicantName} (${preset.bgdrNo})`
+                        : `${preset.nameBn} — ${preset.applicantName} (${preset.bgdrNo})`}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  onClick={() => handleApplyVisaPreset(selectedPresetId, false)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 dark:bg-cyan-500 dark:hover:bg-cyan-400 px-3 py-1.5 text-xs font-bold text-white dark:text-slate-950 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Zap className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    {lang === 'en' ? 'Quick Fill' : 'কুইক ফিল'}
+                  </span>
+                </button>
+
+                {!isDemoActive && activeHasUploadedPdf && demoSandboxProfile && (
+                  <button
+                    type="button"
+                    onClick={() => handleApplyVisaPreset(selectedPresetId, true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/45 bg-violet-500/12 hover:bg-violet-500/20 px-2.5 py-1.5 text-xs font-semibold text-violet-700 dark:text-violet-300 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      {lang === 'en' ? 'Load in Demo Profile' : 'ডেমো প্রোফাইলে লোড'}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {!isDemoActive && activeHasUploadedPdf && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                  {lang === 'en'
+                    ? 'Note: This profile already has uploaded PDFs. Use "Load in Demo Profile" to keep your date-hit profile untouched.'
+                    : 'নোট: এই প্রোফাইলে ইতিমধ্যেই PDF আপলোড করা আছে। আসল ডেট-হিট প্রোফাইল অপরিবর্তিত রাখতে "ডেমো প্রোফাইলে লোড" ব্যবহার করুন।'}
+                </p>
+              )}
+
+              {presetFeedback && (
+                <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800 dark:text-emerald-200">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <span className="truncate">{presetFeedback}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPresetFeedback(null)}
+                    aria-label="Dismiss preset notice"
+                    className="p-0.5 hover:opacity-75 cursor-pointer shrink-0"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1000,12 +1229,18 @@ export function ProfilesManager({
                   />
                   <label
                     className={`shrink-0 inline-flex items-center gap-1.5 border-l border-slate-300 dark:border-slate-700 px-3 text-xs font-semibold transition-colors select-none ${
-                      isMainPdfExtracting
+                      isDemoActive
+                        ? 'bg-slate-200/70 dark:bg-slate-800/70 text-slate-400 dark:text-slate-500 cursor-not-allowed'
+                        : isMainPdfExtracting
                         ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 cursor-wait'
                         : 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 cursor-pointer'
                     }`}
                     title={
-                      lang === 'en'
+                      isDemoActive
+                        ? lang === 'en'
+                          ? 'Real PDF upload is disabled on Demo Sandbox Profile'
+                          : 'ডেমো প্রোফাইলে আসল PDF আপলোড বন্ধ রাখা হয়েছে'
+                        : lang === 'en'
                         ? 'Upload Main Person PDF to auto-fill the form'
                         : 'মেইন পারসনের PDF আপলোড করে ফর্ম স্বয়ংক্রিয়ভাবে পূরণ করুন'
                     }
@@ -1029,7 +1264,7 @@ export function ProfilesManager({
                       type="file"
                       accept=".pdf,application/pdf"
                       className="hidden"
-                      disabled={isMainPdfExtracting}
+                      disabled={isMainPdfExtracting || isDemoActive}
                       onChange={(e) => {
                         handlePdfPick(0, e.target.files?.[0] || null);
                         e.target.value = '';
@@ -1289,8 +1524,9 @@ export function ProfilesManager({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  disabled={isDemoActive}
                   onClick={() => onRunPdfUploadQueue(activeProfile.id, false)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-3 py-1.5 text-xs font-semibold text-white dark:text-slate-950 transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-3 py-1.5 text-xs font-semibold text-white dark:text-slate-950 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   <FileUp className="h-3.5 w-3.5" />
                   <span>{lang === 'en' ? 'Start Auto Upload' : 'অটো আপলোড শুরু'}</span>
@@ -1453,8 +1689,9 @@ export function ProfilesManager({
                     )}
                     <button
                       type="button"
+                      disabled={isDemoActive}
                       onClick={() => mainPdfInputRef.current?.click()}
-                      className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       <FileUp className="h-3 w-3" />
                       <span>
@@ -1624,7 +1861,13 @@ export function ProfilesManager({
                             </button>
                           </>
                         )}
-                        <label className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] hover:border-emerald-500/50 px-2.5 py-1 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 cursor-pointer transition-colors">
+                        <label
+                          className={`inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                            isDemoActive
+                              ? 'opacity-45 text-slate-400 cursor-not-allowed'
+                              : 'hover:border-emerald-500/50 text-emerald-600 dark:text-emerald-400 cursor-pointer'
+                          }`}
+                        >
                           <FileUp className="h-3 w-3" />
                           <span>
                             {lang === 'en'
@@ -1635,6 +1878,7 @@ export function ProfilesManager({
                             type="file"
                             accept=".pdf,application/pdf"
                             className="hidden"
+                            disabled={isDemoActive}
                             onChange={(e) => {
                               handlePdfPick(slot.slotIndex, e.target.files?.[0] || null);
                               e.target.value = '';

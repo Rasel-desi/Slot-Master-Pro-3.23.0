@@ -12,6 +12,28 @@
     scroll-behavior: smooth;
   }
 
+  html.ext-popup-mode,
+  html.ext-popup-mode body {
+    width: 460px;
+    min-width: 460px;
+    max-width: 460px;
+    min-height: 580px;
+    max-height: 600px;
+    overflow-x: hidden;
+  }
+
+  html.ext-popup-mode header > div:first-child {
+    padding-left: 0.75rem;
+    padding-right: 0.75rem;
+    height: 3.5rem;
+  }
+
+  html.ext-popup-mode main {
+    padding-left: 0.75rem;
+    padding-right: 0.75rem;
+    padding-top: 0.75rem;
+  }
+
   .font-mono {
     font-family: var(--font-mono);
   }
@@ -481,6 +503,34 @@
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
+}
+
+/* Always-visible, easy-to-grab horizontal scrollbar under the navigation menu */
+.nav-menu-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(16, 185, 129, 0.55) rgba(148, 163, 184, 0.18);
+  scrollbar-gutter: stable;
+}
+.dark .nav-menu-scrollbar {
+  scrollbar-color: rgba(52, 211, 153, 0.55) rgba(30, 41, 59, 0.7);
+}
+.nav-menu-scrollbar::-webkit-scrollbar {
+  height: 7px;
+  display: block;
+}
+.nav-menu-scrollbar::-webkit-scrollbar-track {
+  background: rgba(148, 163, 184, 0.2);
+  border-radius: 9999px;
+}
+.dark .nav-menu-scrollbar::-webkit-scrollbar-track {
+  background: rgba(30, 41, 59, 0.75);
+}
+.nav-menu-scrollbar::-webkit-scrollbar-thumb {
+  background: linear-gradient(90deg, #10b981, #06b6d4);
+  border-radius: 9999px;
+}
+.nav-menu-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(90deg, #059669, #0891b2);
 }
 
 @media (prefers-reduced-motion: reduce) {

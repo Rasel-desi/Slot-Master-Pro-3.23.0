@@ -1,4 +1,5 @@
 import {
+  ArrowUpCircle,
   Moon,
   Power,
   Sun,
@@ -13,7 +14,7 @@ import {
 import {COPY} from '../data/i18n';
 import type {ActiveTab, Language, ProfileSettings, ThemeMode} from '../types';
 import {usePWAInstall} from '../hooks/usePWAInstall';
-import {useState} from 'react';
+import {useState, type WheelEvent} from 'react';
 import extensionIconUrl from '../assets/images/ivac_extension_icon_1797159605518.jpg';
 
 interface ExtensionHeaderProps {
@@ -28,6 +29,8 @@ interface ExtensionHeaderProps {
   onSelectProfile: (id: string) => void;
   appEnabled: boolean;
   onToggleAppEnabled: () => void;
+  updateAvailable?: boolean;
+  onOpenExtensionUpdater?: () => void;
 }
 
 export function ExtensionHeader({
@@ -42,6 +45,8 @@ export function ExtensionHeader({
   onSelectProfile,
   appEnabled,
   onToggleAppEnabled,
+  updateAvailable = false,
+  onOpenExtensionUpdater,
 }: ExtensionHeaderProps) {
   const t = COPY[lang];
   const {isInstallable, isInstalled, isIOS, install} = usePWAInstall();
@@ -57,11 +62,18 @@ export function ExtensionHeader({
   }[] = [
     {id: 'run', label: t.navRun, icon: PlayCircle, iconColor: 'text-emerald-500 dark:text-emerald-400'},
     {id: 'profiles', label: t.navProfiles, icon: Users, iconColor: 'text-cyan-600 dark:text-cyan-400'},
-    {id: 'vault', label: t.navVault, icon: ShieldCheck, iconColor: 'text-sky-600 dark:text-sky-400'},
-    {id: 'android', label: t.navAndroid, icon: Smartphone, iconColor: 'text-violet-600 dark:text-violet-400'},
-    {id: 'extension', label: t.navExtension, icon: Puzzle, iconColor: 'text-amber-600 dark:text-amber-400'},
     {id: 'settings', label: t.navSettings, icon: Settings, iconColor: 'text-teal-600 dark:text-teal-400'},
+    {id: 'extension', label: t.navExtension, icon: Puzzle, iconColor: 'text-amber-600 dark:text-amber-400'},
+    {id: 'android', label: t.navAndroid, icon: Smartphone, iconColor: 'text-violet-600 dark:text-violet-400'},
+    {id: 'vault', label: t.navVault, icon: ShieldCheck, iconColor: 'text-sky-600 dark:text-sky-400'},
   ];
+
+  const handleNavWheel = (e: WheelEvent<HTMLElement>) => {
+    const el = e.currentTarget;
+    if (el.scrollWidth > el.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      el.scrollLeft += e.deltaY;
+    }
+  };
 
   return (
     <>
@@ -88,7 +100,8 @@ export function ExtensionHeader({
           {/* Zone 2: Rounded Animated Multi-Color Border Navigation Rail */}
           <nav
             aria-label={lang === 'en' ? 'Primary navigation' : 'প্রধান মেনু'}
-            className="hidden lg:flex items-center gap-1.5 rounded-full bg-slate-100/85 dark:bg-[#0B1524]/90 p-1.5 nav-rail-animated shadow-xs"
+            onWheel={handleNavWheel}
+            className="hidden lg:flex items-center gap-1.5 min-w-0 max-w-full overflow-x-auto nav-menu-scrollbar rounded-full bg-slate-100/85 dark:bg-[#0B1524]/90 p-1.5 nav-rail-animated shadow-xs"
           >
             {navItems.map((item) => {
               const active = activeTab === item.id;
@@ -116,8 +129,23 @@ export function ExtensionHeader({
             })}
           </nav>
 
-          {/* Zone 3: App ON/OFF Switch + Language (EN/বাং) + Theme Toggle */}
+          {/* Zone 3: Update Badge (when available) + App ON/OFF Switch + Language (EN/বাং) + Theme Toggle */}
           <div className="flex items-center gap-1.5 shrink-0">
+            {updateAvailable && onOpenExtensionUpdater && (
+              <button
+                type="button"
+                onClick={onOpenExtensionUpdater}
+                title={
+                  lang === 'en'
+                    ? 'New extension update available — click to update'
+                    : 'নতুন এক্সটেনশন আপডেট পাওয়া গেছে — আপডেট করতে ক্লিক করুন'
+                }
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 px-2 text-[11px] font-bold text-amber-700 dark:text-amber-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{lang === 'en' ? 'Update' : 'আপডেট'}</span>
+              </button>
+            )}
             <button
               type="button"
               role="switch"
@@ -216,10 +244,11 @@ export function ExtensionHeader({
           </div>
         </div>
 
-        {/* Mobile & tablet compact rounded animated nav row */}
+        {/* Compact & Extension Navigation Row with Visible Horizontal Scrollbar */}
         <nav
-          aria-label={lang === 'en' ? 'Mobile navigation' : 'মোবাইল মেনু'}
-          className="flex lg:hidden items-center sm:justify-center gap-2 overflow-x-auto no-scrollbar px-3 pb-2.5 border-t border-slate-100 dark:border-slate-800/70 pt-2"
+          aria-label={lang === 'en' ? 'Navigation menu' : 'নেভিগেশন মেনু'}
+          onWheel={handleNavWheel}
+          className="flex lg:hidden items-center justify-start gap-2 overflow-x-scroll nav-menu-scrollbar px-3 pt-2 pb-2 border-t border-slate-100 dark:border-slate-800/70"
         >
           {navItems.map((item) => {
             const active = activeTab === item.id;
@@ -273,7 +302,10 @@ export function ExtensionHeader({
                 >
                   {profiles.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.label} — {p.applicantName || p.missionId}
+                      {p.applicantName &&
+                      p.label.toLowerCase().includes(p.applicantName.trim().toLowerCase())
+                        ? p.label
+                        : `${p.label} — ${p.applicantName || p.missionId}`}
                     </option>
                   ))}
                 </select>

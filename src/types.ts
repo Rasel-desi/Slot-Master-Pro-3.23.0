@@ -65,6 +65,7 @@ export interface PaymentSlipRecord {
 
 export interface ProfileSettings {
   id: string;
+  isDemo?: boolean;
   label: string;
   applicantName: string;
   dateOfBirth?: string;
@@ -215,6 +216,7 @@ export interface AndroidOtpEvent {
 export interface DateServerSnapshot {
   schemaVersion: number;
   endpointRevision: string;
+  serverOpen?: boolean;
   availableDates: string[];
   recommendedRetrySec: number;
   lastChangeType: 'initial' | 'dates_updated' | 'endpoint_shifted' | 'session_refresh' | 'slot_opened';
@@ -225,6 +227,10 @@ export interface DateServerSnapshot {
 
 export interface DateServerSyncStatus {
   state: 'synced' | 'update_detected' | 'adapting' | 'resolved';
+  serverOpen: boolean;
+  availableDates: string[];
+  serverOpenedAt: string | null;
+  lastChangeType?: DateServerSnapshot['lastChangeType'];
   schemaVersion: number;
   endpointRevision: string;
   recommendedRetrySec: number;

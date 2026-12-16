@@ -5,6 +5,39 @@ import {IVAC_MISSIONS, VISA_CATEGORIES} from '../data/ivacCatalog';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
+function resolvePdfWasmUrl(): string {
+  try {
+    const ch = (globalThis as unknown as {chrome?: {runtime?: {getURL?: (p: string) => string}}})
+      .chrome;
+    if (typeof window !== 'undefined' && window.location.protocol === 'chrome-extension:' && ch?.runtime?.getURL) {
+      return ch.runtime.getURL('pdfjs-wasm/');
+    }
+    if (typeof window !== 'undefined' && /^https?:$/i.test(window.location.protocol)) {
+      return new URL('/pdfjs-wasm/', window.location.origin).href;
+    }
+  } catch {
+    // Fall back to relative path
+  }
+  return './pdfjs-wasm/';
+}
+
+let pdfWorkerPrewarmed = false;
+
+/**
+ * Pre-fetches the PDF.js worker script on idle so the very first PDF upload has zero cold-start delay.
+ */
+export function prewarmPdfWorker(): void {
+  if (pdfWorkerPrewarmed || typeof window === 'undefined') return;
+  pdfWorkerPrewarmed = true;
+  try {
+    if (typeof fetch === 'function' && pdfWorkerUrl) {
+      fetch(pdfWorkerUrl, {cache: 'force-cache'}).catch(() => {});
+    }
+  } catch {
+    // Ignore prewarm errors
+  }
+}
+
 interface PhotoBox {
   ymin: number;
   xmin: number;
@@ -694,6 +727,8 @@ async function extractImageCandidatesFromPage(
       results.push({canvas, box, dataUrl: null});
     };
 
+    const pendingNames: Array<{name: string; snapshotCtm: Matrix6}> = [];
+
     for (let i = 0; i < opList.fnArray.length; i++) {
       const fn = opList.fnArray[i];
       const args = opList.argsArray[i];
@@ -718,61 +753,44 @@ async function extractImageCandidatesFromPage(
           fn === pdfjsLib.OPS.paintImageXObjectRepeat) &&
         typeof args?.[0] === 'string'
       ) {
-        const name = args[0];
-        const snapshotCtm: Matrix6 = [...ctm];
-        const obj = await new Promise<unknown>((resolve) => {
-          let settled = false;
-          const finish = (val: unknown) => {
-            if (!settled) {
-              settled = true;
-              resolve(val);
-            }
-          };
-          const timer = window.setTimeout(() => finish(null), 1200);
-          try {
-            if (page.objs.has(name)) {
-              const syncVal = page.objs.get(
-                name,
-                (resolved: unknown) => {
-                  window.clearTimeout(timer);
-                  finish(resolved);
-                },
-                () => {
-                  window.clearTimeout(timer);
-                  finish(null);
-                }
-              );
-              if (syncVal) {
-                window.clearTimeout(timer);
-                finish(syncVal);
+        pendingNames.push({name: args[0], snapshotCtm: [...ctm]});
+      }
+    }
+
+    // Resolve any pending XObject images in parallel with a tight 150ms cap (never sequential 1200ms stalls!)
+    if (pendingNames.length > 0) {
+      await Promise.all(
+        pendingNames.map(async ({name, snapshotCtm}) => {
+          const obj = await new Promise<unknown>((resolve) => {
+            let settled = false;
+            const finish = (val: unknown) => {
+              if (!settled) {
+                settled = true;
+                resolve(val);
               }
-            } else if (page.commonObjs.has(name)) {
-              const syncVal = page.commonObjs.get(
-                name,
-                (resolved: unknown) => {
-                  window.clearTimeout(timer);
-                  finish(resolved);
-                },
-                () => {
-                  window.clearTimeout(timer);
-                  finish(null);
-                }
-              );
-              if (syncVal) {
+            };
+            const timer = window.setTimeout(() => finish(null), 150);
+            try {
+              if (page.objs.has(name)) {
+                const syncVal = page.objs.get(name);
                 window.clearTimeout(timer);
-                finish(syncVal);
+                finish(syncVal || null);
+              } else if (page.commonObjs.has(name)) {
+                const syncVal = page.commonObjs.get(name);
+                window.clearTimeout(timer);
+                finish(syncVal || null);
+              } else {
+                window.clearTimeout(timer);
+                finish(null);
               }
-            } else {
+            } catch {
               window.clearTimeout(timer);
               finish(null);
             }
-          } catch {
-            window.clearTimeout(timer);
-            finish(null);
-          }
-        });
-        if (obj) recordCandidate(obj, snapshotCtm);
-      }
+          });
+          if (obj) recordCandidate(obj, snapshotCtm);
+        })
+      );
     }
 
     return results;
@@ -946,8 +964,8 @@ function detectPhotoCandidateOnRenderedCanvas(
       for (const ar of aspectRatios) {
         const bh = Math.round(bw / ar);
         if (bw < 20 || bh < 22) continue;
-        for (let y1 = zone.minY; y1 + bh <= zone.maxY; y1 += 4) {
-          for (let x1 = zone.minX; x1 + bw <= zone.maxX; x1 += 4) {
+        for (let y1 = zone.minY; y1 + bh <= zone.maxY; y1 += 5) {
+          for (let x1 = zone.minX; x1 + bw <= zone.maxX; x1 += 5) {
             const x2 = x1 + bw;
             const y2 = y1 + bh;
             const area = bw * bh;
@@ -1101,11 +1119,248 @@ export async function extractPdfPhotoOptions(
   return {pageDataUrl, candidates: mapped.slice(0, 12)};
 }
 
+const INVALID_NAME_VALUES = new Set([
+  'nil',
+  'n/a',
+  'na',
+  'none',
+  'not applicable',
+  'not available',
+  'null',
+  'blank',
+  'yes',
+  'no',
+  'male',
+  'female',
+  'other',
+  'transgender',
+  'as in passport',
+  'exactly as in passport',
+  'exactly as in your passport',
+  'in block letters',
+  'block letters',
+  'applicant',
+  'applicant name',
+  'applicants name',
+  'full name',
+  'given name',
+  'given names',
+  'surname',
+  'last name',
+  'first name',
+  'bangladesh',
+  'bangladeshi',
+  'india',
+  'indian',
+  'dhaka',
+  'chittagong',
+  'chattogram',
+  'rajshahi',
+  'khulna',
+  'sylhet',
+  'medical',
+  'tourist',
+  'business',
+  'student',
+  'single',
+  'married',
+  'unmarried',
+  'widowed',
+  'divorced',
+  'hinduism',
+  'christianity',
+  'buddhism',
+  'personal particulars',
+  'applicant details',
+  'details',
+  'particulars',
+  'signature',
+  'photo',
+  'photograph',
+]);
+
+const NAME_STOP_BOUNDARY_RE =
+  /(?:\n|\b(?:Have\s+you|Ever\s+changed|Changed\s+Name|Previous\s+Name|Previous\s+Surname|Surname|Given\s+Name|First\s+Name|Last\s+Name|Family\s+Name|Sex|Gender|Date\s+of\s+Birth|DOB|D\.?\s*O\.?\s*B\.?|Town|City|Place\s+of\s+Birth|Country|Nationality|Citizenship|National\s+ID|NID|Religion|Visible\s+Identification|Identification\s+Marks?|Educational|Marital|Father(?:'s)?|Mother(?:'s)?|Spouse(?:'s)?|Husband(?:'s)?|Wife(?:'s)?|Passport|Web\s*File|Webfile|Application\s*(?:Id|No|Number|Type|Form)|BGDR|Mobile|Phone|Contact\s+No|Email|E-?mail|Present\s+Address|Permanent\s+Address|Indian\s+Mission|Mission\s*(?:Office|Name|:)|IVAC|Visa\s+Type|Type\s+of\s+Visa|Visa\s+Category|Category\s+of\s+Visa|Ref(?:erence)?\s*(?:No|Name|Number|in\s+India)|Personal\s+Particulars|Applicant\s+Details|Registration|Port\s+of\s+Arrival|Expected\s+Date)\b)/i;
+
+const FORBIDDEN_LABEL_PREFIX_RE =
+  /(?:Father|Mother|Spouse|Husband|Wife|Previous|Changed|Old|Reference|Ref|Employer|Company|Hospital|Hotel|Mission|Center|Centre|Contact|Bank|School|College|University|Organi[sz]ation|Sponsor|Host|Port|Airport|Vessel|Flight|Guardian|Relative|Child|File|Emergency|Doctor|Agent|Partner)\s*(?:'s)?\s*$/i;
+
+export function sanitizeExtractedName(raw?: string | null): string {
+  if (!raw) return '';
+  let val = String(raw)
+    .replace(/\([^)]*(?:passport|block\s*letter|if\s*any|applicable|as\s*in)[^)]*\)/gi, ' ')
+    .replace(/^(?:as\s+in\s+passport|exactly\s+as\s+in\s+(?:your\s+)?passport)\s*[:\-]?\s*/i, '');
+
+  val = val.split(NAME_STOP_BOUNDARY_RE)[0] || '';
+  val = val
+    .replace(/^[\s:;\-–—.,/|()\[\]]+/, '')
+    .replace(/[\s:;\-–—,|/()\[\]]+$/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  if (!val || val.length < 2) return '';
+  if (/\d|@/.test(val)) return '';
+  if (!/[A-Za-z]{2,}/.test(val)) return '';
+
+  const normalizedKey = val.toLowerCase().replace(/[^a-z/\s]/g, '').replace(/\s+/g, ' ').trim();
+  if (!normalizedKey || INVALID_NAME_VALUES.has(normalizedKey)) return '';
+  if (/^(?:as\s+in|exactly\s+as|same\s+as|see\s+passport|please\s+write)/i.test(normalizedKey)) {
+    return '';
+  }
+
+  return val;
+}
+
+export function combineGivenAndSurname(givenRaw?: string | null, surnameRaw?: string | null): string {
+  const given = sanitizeExtractedName(givenRaw);
+  const surname = sanitizeExtractedName(surnameRaw);
+  if (given && surname) {
+    const gUp = given.toUpperCase();
+    const sUp = surname.toUpperCase();
+    if (
+      gUp === sUp ||
+      gUp.endsWith(` ${sUp}`) ||
+      gUp.includes(` ${sUp} `) ||
+      gUp.startsWith(`${sUp} `)
+    ) {
+      return given;
+    }
+    if (sUp.startsWith(`${gUp} `)) {
+      return surname;
+    }
+    return `${given} ${surname}`.trim();
+  }
+  return given || surname || '';
+}
+
+const NEXT_LINE_LABEL_GUARD_RE =
+  /^\s*(?:\d+\.?\s*)?(?:Surname|Given\s+Name|First\s+Name|Last\s+Name|Family\s+Name|Applicant(?:'s)?\s+Name|Full\s+Name|Name\s*(?:\(|[:\-–—])|Sex|Gender|Date\s+of\s+Birth|DOB|Passport|Father|Mother|Spouse|Husband|Wife|Nationality|Religion|Have\s+you|Previous|Changed|Place\s+of\s+Birth|Country|Town|City|National\s+ID|Web\s*File|Application\s+(?:Id|No))\b/i;
+
+function readLabeledValue(lines: string[], labelRegex: RegExp, checkForbiddenPrefix = false): string {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const m = labelRegex.exec(line);
+    if (!m) continue;
+
+    if (checkForbiddenPrefix) {
+      const before = line.slice(0, m.index);
+      if (FORBIDDEN_LABEL_PREFIX_RE.test(before)) continue;
+    }
+
+    const afterSameLine = line.slice(m.index + m[0].length);
+    const sameLineClean = sanitizeExtractedName(afterSameLine);
+    if (sameLineClean) return sameLineClean;
+
+    // If label sits on its own row (common in 2-row table headers), inspect the next line
+    const remainingSame = afterSameLine.replace(/[\s:;\-–—|()]+/g, '');
+    if (!remainingSame && i + 1 < lines.length) {
+      const nextLine = lines[i + 1];
+      if (!NEXT_LINE_LABEL_GUARD_RE.test(nextLine)) {
+        const nextLineClean = sanitizeExtractedName(nextLine);
+        if (nextLineClean) return nextLineClean;
+      }
+    }
+  }
+  return '';
+}
+
+function extractTwoColumnHeaderName(rawLines: string[]): string {
+  const surnameLabelRe = /(?:Surname|Last\s*Name|Family\s*Name)(?:\s*\([^)]*\))*/i;
+  const givenLabelRe = /(?:Given\s*Name(?:s|\(s\)|\/s)?|First\s*(?:\/\s*Given\s*)?Name)(?:\s*\([^)]*\))*/i;
+  for (let i = 0; i < rawLines.length - 1; i++) {
+    const line = rawLines[i];
+    const sMatch = surnameLabelRe.exec(line);
+    const gMatch = givenLabelRe.exec(line);
+    if (!sMatch || !gMatch) continue;
+    // Check that neither label has an inline value on this same header line
+    const strippedHeader = line
+      .replace(surnameLabelRe, '')
+      .replace(givenLabelRe, '')
+      .replace(/[\s:;\-–—|()\[\]/]+/g, '');
+    if (strippedHeader.length > 0) continue;
+
+    const valueRow = rawLines[i + 1].trim();
+    if (!valueRow || NEXT_LINE_LABEL_GUARD_RE.test(valueRow)) continue;
+    const cols = valueRow
+      .split(/\t+|\s{2,}/)
+      .map((c) => c.trim())
+      .filter(Boolean);
+    if (cols.length >= 2) {
+      const [firstCol, secondCol] = cols;
+      return sMatch.index < gMatch.index
+        ? combineGivenAndSurname(secondCol, firstCol)
+        : combineGivenAndSurname(firstCol, secondCol);
+    }
+  }
+  return '';
+}
+
+function extractApplicantFullNameFromText(rawText: string): string {
+  const lineNormalized = rawText.replace(/\r/g, '\n');
+  // Restrict primary scan to the applicant personal details section (before Family / Reference sections)
+  const familyCutoff = lineNormalized.search(
+    /\n\s*(?:[A-Z]\.\s*)?(?:Family\s+Details|Father(?:'s)?\s+Details|Mother(?:'s)?\s+Details|Reference\s+in\s+India|Present\s+Address)/i
+  );
+  const applicantSectionRaw =
+    familyCutoff > 40 ? lineNormalized.slice(0, familyCutoff) : lineNormalized;
+
+  const rawLines = applicantSectionRaw
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // 0. Two-column table header row ("Surname (...)   Given Name/s (...)") followed by value row
+  const fromTwoColHeader = extractTwoColumnHeaderName(rawLines);
+  if (fromTwoColHeader) return fromTwoColHeader;
+
+  const lines = rawLines.map((l) => l.replace(/[ \t]+/g, ' '));
+
+  // 1. Standard Indian Visa Online webfile format: Surname + Given Name/s (or First Name + Last Name)
+  const givenName = readLabeledValue(
+    lines,
+    /(?:Applicant(?:'s)?\s*)?(?:Given\s*Name(?:s|\(s\)|\/s)?|First\s*(?:\/\s*Given\s*)?Name)(?:\s*\([^)]*\))*\s*[:\-–—]?\s*/i,
+    true
+  );
+  const surname = readLabeledValue(
+    lines,
+    /(?:Applicant(?:'s)?\s*)?(?:Surname|Last\s*Name|Family\s*Name)(?:\s*\([^)]*\))*\s*[:\-–—]?\s*/i,
+    true
+  );
+  const fromParts = combineGivenAndSurname(givenName, surname);
+
+  // 2. Single-line Full Name formats (IVAC appointment slip / summary / newer webfile header)
+  const explicitFull =
+    readLabeledValue(
+      lines,
+      /(?:Applicant(?:'s)?\s*(?:Full\s*)?Name|Full\s*Name|Name\s*of\s*(?:the\s*)?Applicant)(?:\s*\([^)]*\))*\s*[:\-–—]?\s*/i,
+      true
+    ) ||
+    readLabeledValue(
+      lines,
+      /^(?:\d+\.?\s*)?Name(?:\s*\([^)]*\))*(?:\s*[:\-–—]\s*|\s+(?!(?:of\b|changed\b|in\s+passport\b|as\s+in\b|exactly\s+as\b|should\b|must\b|detail|details)))/i,
+      true
+    );
+
+  // If PDF uses "Name" + "Surname" (without explicit "Given Name"), combine without losing or duplicating surname
+  if (!givenName && surname && explicitFull) {
+    return combineGivenAndSurname(explicitFull, surname);
+  }
+
+  if (fromParts && explicitFull) {
+    const partsWords = fromParts.split(/\s+/).length;
+    const explicitWords = explicitFull.split(/\s+/).length;
+    if (explicitWords > partsWords) return explicitFull;
+    return fromParts;
+  }
+
+  return fromParts || explicitFull || '';
+}
+
 /**
  * Fast regex extraction directly from embedded digital PDF text (~10ms).
  * Provides immediate preview values while server OCR/photo cropping finishes.
  */
-function parseApplicantFromPdfText(
+export function parseApplicantFromPdfText(
   rawText: string,
   fileName: string,
   slotIndex: number
@@ -1148,7 +1403,7 @@ function parseApplicantFromPdfText(
   );
   if (missionLabeled?.[1]) {
     missionName = missionLabeled[1]
-      .split(/\n|Application|Center|Centre|Visa|Date|BGDR|Webfile|Ref/i)[0]
+      .split(/\n|IVAC|Application|Center|Centre|Visa|Date|BGDR|Web\s*File|Webfile|Ref/i)[0]
       .trim();
   }
 
@@ -1158,30 +1413,11 @@ function parseApplicantFromPdfText(
   );
   if (centerLabeled?.[1]) {
     centerName = centerLabeled[1]
-      .split(/\n|Visa|Date|Passport|Mobile|Email|BGDR|Webfile/i)[0]
+      .split(/\n|Visa|Date|Passport|Mobile|Email|BGDR|Web\s*File|Webfile/i)[0]
       .trim();
   }
 
-  // Full name (Surname + Given Name OR single Name line)
-  let fullName = '';
-  const fullNameLabeled = normalized.match(
-    /(?:Applicant(?:'s)?\s*Name|Full\s*Name)\s*[:\-]?\s*([A-Za-z][A-Za-z .'-]{2,50})/i
-  );
-  if (fullNameLabeled?.[1]) {
-    fullName = fullNameLabeled[1]
-      .split(/\n|Surname|Given|Date|DOB|Passport|Gender|Sex|Father|Mother|Mobile|Email/i)[0]
-      .trim();
-  } else {
-    const given = normalized.match(/Given\s*Name(?:\(s\))?\s*[:\-]?\s*([A-Za-z][A-Za-z .'-]{1,40})/i);
-    const surname = normalized.match(/Surname\s*[:\-]?\s*([A-Za-z][A-Za-z .'-]{1,30})/i);
-    if (given?.[1]) {
-      const g = given[1].split(/\n|Surname|Date|DOB|Gender|Sex|Father|Mother/i)[0].trim();
-      const s = surname?.[1]
-        ? surname[1].split(/\n|Given|Date|DOB|Gender|Sex|Father|Mother/i)[0].trim()
-        : '';
-      fullName = `${g} ${s}`.trim();
-    }
-  }
+  const fullName = extractApplicantFullNameFromText(rawText);
 
   const hasAny =
     fullName || bgdrMatch || mobileMatch || emailMatch || passportMatch || dob || visaCategory;
@@ -1206,22 +1442,27 @@ function parseApplicantFromPdfText(
 
 async function renderPdfPageAndText(
   fileOrBlob: Blob,
-  pageNumber = 1
+  pageNumber = 1,
+  onRawTextReady?: (rawText: string) => void
 ): Promise<{
   canvas: HTMLCanvasElement;
   rawText: string;
   imageCandidates: ExtractedImageCandidate[];
 }> {
   const buffer = await fileOrBlob.arrayBuffer();
-  const loadingTask = pdfjsLib.getDocument({data: buffer});
+  const loadingTask = pdfjsLib.getDocument({
+    data: buffer,
+    wasmUrl: resolvePdfWasmUrl(),
+    verbosity: pdfjsLib.VerbosityLevel.ERRORS,
+  });
   try {
     const pdf = await loadingTask.promise;
     const targetPage = Math.min(Math.max(1, pageNumber), pdf.numPages);
     const page = await pdf.getPage(targetPage);
 
-    // Crisp ~1150px render keeps Gemini Vision detection sharp while staying fast (~130KB JPEG)
+    // Compact ~680px render: ~2x faster canvas paint & ~35KB JPEG while keeping passport photos crisp
     const baseViewport = page.getViewport({scale: 1});
-    const targetScale = Math.min(2.0, Math.max(1.1, 1150 / baseViewport.width));
+    const targetScale = Math.min(1.25, Math.max(0.85, 680 / baseViewport.width));
     const viewport = page.getViewport({scale: targetScale});
 
     const canvas = document.createElement('canvas');
@@ -1234,19 +1475,65 @@ async function renderPdfPageAndText(
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    // Run text extraction and canvas render concurrently
+    // Reconstruct visual rows by (y, x) coordinates so multi-column Indian Visa tables stay cleanly aligned
     const textPromise = page
       .getTextContent()
-      .then((tc) =>
-        tc.items
-          .map((item) => {
-            if ('str' in item) {
-              return item.hasEOL ? `${item.str}\n` : `${item.str} `;
+      .then((tc) => {
+        type PlacedItem = {str: string; x: number; y: number; w: number; h: number};
+        const placed: PlacedItem[] = [];
+        for (const item of tc.items) {
+          if (!('str' in item) || typeof item.str !== 'string' || !item.str.trim()) continue;
+          const tr = Array.isArray(item.transform) ? item.transform : null;
+          const x = tr ? Number(tr[4]) || 0 : 0;
+          const y = tr ? Number(tr[5]) || 0 : 0;
+          const h = tr ? Math.max(6, Math.abs(Number(tr[3]) || Number(tr[0]) || 10)) : 10;
+          const w = typeof item.width === 'number' ? item.width : item.str.length * (h * 0.5);
+          placed.push({str: item.str, x, y, w, h});
+        }
+        if (placed.length === 0) return '';
+        placed.sort((a, b) => (Math.abs(a.y - b.y) > 3.5 ? b.y - a.y : a.x - b.x));
+        const rows: PlacedItem[][] = [];
+        for (const seg of placed) {
+          const lastRow = rows[rows.length - 1];
+          if (lastRow && Math.abs(lastRow[0].y - seg.y) <= Math.max(3.5, seg.h * 0.45)) {
+            lastRow.push(seg);
+          } else {
+            rows.push([seg]);
+          }
+        }
+        const joined = rows
+          .map((row) => {
+            row.sort((a, b) => a.x - b.x);
+            let line = '';
+            let prevEnd = -Infinity;
+            for (const seg of row) {
+              if (!line) {
+                line = seg.str.trimStart();
+              } else {
+                const gap = seg.x - prevEnd;
+                if (gap > Math.max(14, seg.h * 1.9)) {
+                  line += `   ${seg.str.trimStart()}`;
+                } else if (gap > Math.max(1.2, seg.h * 0.14) && !line.endsWith(' ') && !seg.str.startsWith(' ')) {
+                  line += ` ${seg.str}`;
+                } else {
+                  line += seg.str;
+                }
+              }
+              prevEnd = seg.x + seg.w;
             }
-            return '';
+            return line.trim();
           })
-          .join('')
-      )
+          .filter(Boolean)
+          .join('\n');
+        if (joined && onRawTextReady) {
+          try {
+            onRawTextReady(joined);
+          } catch {
+            // Ignore preview callback errors
+          }
+        }
+        return joined;
+      })
       .catch(() => '');
 
     const renderTask = page.render({
@@ -1258,18 +1545,21 @@ async function renderPdfPageAndText(
 
     const [rawText] = await Promise.all([textPromise, renderTask.promise]);
 
-    // 1. Primary (most reliable in pdfjs-dist v6): exact rendered image boxes from CanvasImagesTracker
+    // 1. Primary (0ms, most reliable in pdfjs-dist v6): exact rendered image boxes from CanvasImagesTracker
     const recordedCoords = (renderTask.imageCoordinates ||
       page.imageCoordinates ||
       null) as ArrayLike<number> | null;
     const recordedCandidates = extractCandidatesFromRecordedImageCoords(canvas, recordedCoords);
-
-    // 2. Secondary: merge any extra XObject images from operator list that didn't overlap
-    const opListCandidates = await extractImageCandidatesFromPage(page);
     const mergedCandidates: ExtractedImageCandidate[] = [...recordedCandidates];
-    for (const opCand of opListCandidates) {
-      if (!mergedCandidates.some((r) => computeBoxIoU(r.box, opCand.box) > 0.65)) {
-        mergedCandidates.push(opCand);
+
+    // 2. Secondary: ONLY walk operator list if CanvasImagesTracker found no non-full-page image boxes
+    const hasRecordedSmall = mergedCandidates.some((c) => !isFullPageBackgroundBox(c.box));
+    if (!hasRecordedSmall) {
+      const opListCandidates = await extractImageCandidatesFromPage(page);
+      for (const opCand of opListCandidates) {
+        if (!mergedCandidates.some((r) => computeBoxIoU(r.box, opCand.box) > 0.65)) {
+          mergedCandidates.push(opCand);
+        }
       }
     }
 
@@ -1294,151 +1584,202 @@ export async function extractApplicantFromPdf(
   fileOrBlob: Blob,
   fileName: string,
   slotIndex: number,
-  onFastExtract?: (partial: ApplicantPdfDetails) => void
+  onFastExtract?: (partial: ApplicantPdfDetails) => void,
+  options?: {forceServerOcr?: boolean; onEnriched?: (enriched: ApplicantPdfDetails) => void}
 ): Promise<ApplicantPdfDetails> {
-  const {canvas, rawText, imageCandidates} = await renderPdfPageAndText(fileOrBlob, 1);
+  const forceServerOcr = Boolean(options?.forceServerOcr);
+  let emittedTextPreview = false;
 
-  // Determine the best offline portrait photo (zero API quota & zero Chrome flags required):
-  // 1. Offline Chromium FaceDetector on embedded/recorded PDF images (when browser supports it)
-  // 2. Offline Chromium FaceDetector on the full rendered page canvas
-  // 3. Spatial below-top-left-logo + anti-logo scorer across recorded PDF image boxes
-  // 4. Pure-JS scanned-page photo box detector (handles flattened / Print-to-PDF files!)
-  const localFaceCand = await detectFaceCandidateLocally(imageCandidates);
-  const localFaceCandUrl = localFaceCand ? canvasToPortraitDataUrl(localFaceCand.canvas) : null;
-  const fullCanvasFaceUrl = localFaceCandUrl ? null : await detectFaceCropOnFullCanvas(canvas);
-  const fallbackPortrait = pickStrictFallbackPortrait(imageCandidates);
-  const scannedCanvasPortrait =
-    localFaceCandUrl || fullCanvasFaceUrl || fallbackPortrait
-      ? null
-      : (() => {
-          const scanned = detectPhotoCandidateOnRenderedCanvas(canvas);
-          return scanned ? canvasToPortraitDataUrl(scanned.canvas) : null;
-        })();
-  const strictLocalPortrait =
-    localFaceCandUrl || fullCanvasFaceUrl || fallbackPortrait || scannedCanvasPortrait;
-
-  const fastPartial = parseApplicantFromPdfText(rawText, fileName, slotIndex);
-  if ((fastPartial || strictLocalPortrait) && onFastExtract) {
-    onFastExtract({
-      sourceSlotIndex: slotIndex,
-      sourceFileName: fileName,
-      fullName: fastPartial?.fullName || '',
-      bgdrNo: fastPartial?.bgdrNo || '',
-      mobileNo: fastPartial?.mobileNo || '',
-      email: fastPartial?.email || '',
-      passportNo: fastPartial?.passportNo || '',
-      dateOfBirth: fastPartial?.dateOfBirth || '',
-      missionName: fastPartial?.missionName || '',
-      centerName: fastPartial?.centerName || '',
-      visaCategory: fastPartial?.visaCategory || '',
-      photoDataUrl: strictLocalPortrait,
-      extractedAt: new Date().toISOString(),
-    });
-  }
-
-  // Send clear JPEG so Gemini Vision reliably detects the REAL human face (never the logo)
-  const pageJpegDataUrl = canvas.toDataURL('image/jpeg', 0.8);
-
-  try {
-    const response = await fetch('/api/pdf/extract-applicant', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        imageBase64: pageJpegDataUrl,
-        mimeType: 'image/jpeg',
-        fileName,
-        rawText: rawText.slice(0, 6000),
-      }),
-    });
-
-    const payload = (await response.json().catch(() => null)) as {
-      ok?: boolean;
-      error?: string;
-      applicant?: {
-        fullName?: string;
-        bgdrNo?: string;
-        mobileNo?: string;
-        email?: string;
-        passportNo?: string;
-        dateOfBirth?: string;
-        missionName?: string;
-        centerName?: string;
-        visaCategory?: string;
-        photoBox?: PhotoBox | null;
-      };
-    } | null;
-
-    if (!response.ok || !payload?.ok || !payload.applicant) {
-      if (fastPartial || strictLocalPortrait) {
-        return {
+  const {canvas, rawText, imageCandidates} = await renderPdfPageAndText(
+    fileOrBlob,
+    1,
+    (earlyRawText) => {
+      // Emit embedded digital PDF text fields IMMEDIATELY (~20ms) before canvas rendering even finishes!
+      if (!onFastExtract || emittedTextPreview) return;
+      const earlyPartial = parseApplicantFromPdfText(earlyRawText, fileName, slotIndex);
+      if (earlyPartial) {
+        emittedTextPreview = true;
+        onFastExtract({
           sourceSlotIndex: slotIndex,
           sourceFileName: fileName,
-          fullName: fastPartial?.fullName || '',
-          bgdrNo: fastPartial?.bgdrNo || '',
-          mobileNo: fastPartial?.mobileNo || '',
-          email: fastPartial?.email || '',
-          passportNo: fastPartial?.passportNo || '',
-          dateOfBirth: fastPartial?.dateOfBirth || '',
-          missionName: fastPartial?.missionName || '',
-          centerName: fastPartial?.centerName || '',
-          visaCategory: fastPartial?.visaCategory || '',
-          photoDataUrl: strictLocalPortrait,
+          fullName: earlyPartial.fullName || '',
+          bgdrNo: earlyPartial.bgdrNo || '',
+          mobileNo: earlyPartial.mobileNo || '',
+          email: earlyPartial.email || '',
+          passportNo: earlyPartial.passportNo || '',
+          dateOfBirth: earlyPartial.dateOfBirth || '',
+          missionName: earlyPartial.missionName || '',
+          centerName: earlyPartial.centerName || '',
+          visaCategory: earlyPartial.visaCategory || '',
+          photoDataUrl: null,
           extractedAt: new Date().toISOString(),
-        };
+        });
       }
-      throw new Error(payload?.error || 'Could not extract applicant details from PDF.');
     }
+  );
 
-    const info = payload.applicant;
-    // CRITICAL: Gemini human-face photoBox takes priority when server OCR succeeds.
-    // If a native embedded XObject tightly overlaps Gemini's box, use the crystal-clear native pixels;
-    // otherwise crop directly from the rendered page canvas at Gemini's coordinates, or fall back to local portrait.
-    const nativeMatchPhoto = info.photoBox
-      ? pickNativeImageMatchingBox(imageCandidates, info.photoBox)
-      : null;
-    const croppedPhoto = info.photoBox ? cropPhotoFromCanvas(canvas, info.photoBox) : null;
-    const resolvedPhoto = nativeMatchPhoto || croppedPhoto || strictLocalPortrait || null;
-    const resolvedDob =
-      normalizeDateToIso(info.dateOfBirth) ||
-      info.dateOfBirth ||
-      fastPartial?.dateOfBirth ||
-      '';
+  // Determine the best offline portrait photo (fast & zero API quota):
+  // 1. Offline Chromium FaceDetector on embedded/recorded PDF images (when browser supports it)
+  // 2. Spatial below-top-left-logo + anti-logo scorer across recorded PDF image boxes
+  // 3. Offline Chromium FaceDetector on the full rendered page canvas (only if still needed)
+  const localFaceCand = await detectFaceCandidateLocally(imageCandidates);
+  const localFaceCandUrl = localFaceCand ? canvasToPortraitDataUrl(localFaceCand.canvas) : null;
+  const fallbackPortrait = localFaceCandUrl ? null : pickStrictFallbackPortrait(imageCandidates);
+  const fullCanvasFaceUrl =
+    localFaceCandUrl || fallbackPortrait ? null : await detectFaceCropOnFullCanvas(canvas);
+  const strictLocalPortrait = localFaceCandUrl || fallbackPortrait || fullCanvasFaceUrl;
 
-    return {
-      sourceSlotIndex: slotIndex,
-      sourceFileName: fileName,
-      fullName: info.fullName || fastPartial?.fullName || '',
-      bgdrNo: info.bgdrNo || fastPartial?.bgdrNo || '',
-      mobileNo: info.mobileNo || fastPartial?.mobileNo || '',
-      email: info.email || fastPartial?.email || '',
-      passportNo: info.passportNo || fastPartial?.passportNo || '',
-      dateOfBirth: resolvedDob,
-      missionName: info.missionName || fastPartial?.missionName || '',
-      centerName: info.centerName || fastPartial?.centerName || '',
-      visaCategory: info.visaCategory || fastPartial?.visaCategory || '',
-      photoDataUrl: resolvedPhoto,
-      extractedAt: new Date().toISOString(),
-    };
-  } catch (err) {
-    if (fastPartial || strictLocalPortrait) {
+  const fastPartial = parseApplicantFromPdfText(rawText, fileName, slotIndex);
+  const localResult: ApplicantPdfDetails = {
+    sourceSlotIndex: slotIndex,
+    sourceFileName: fileName,
+    fullName: fastPartial?.fullName || '',
+    bgdrNo: fastPartial?.bgdrNo || '',
+    mobileNo: fastPartial?.mobileNo || '',
+    email: fastPartial?.email || '',
+    passportNo: fastPartial?.passportNo || '',
+    dateOfBirth: fastPartial?.dateOfBirth || '',
+    missionName: fastPartial?.missionName || '',
+    centerName: fastPartial?.centerName || '',
+    visaCategory: fastPartial?.visaCategory || '',
+    photoDataUrl: strictLocalPortrait,
+    extractedAt: new Date().toISOString(),
+  };
+
+  if ((fastPartial || strictLocalPortrait) && onFastExtract) {
+    onFastExtract(localResult);
+  }
+
+  // FAST PATH: Standard digital Indian Visa / IVAC PDFs already have exact embedded text + crisp portrait photo locally (~150ms)!
+  const hasCompleteLocalFields = Boolean(
+    rawText.trim().length >= 80 &&
+      localResult.fullName &&
+      (localResult.bgdrNo || localResult.passportNo)
+  );
+  if (!forceServerOcr && hasCompleteLocalFields && Boolean(strictLocalPortrait)) {
+    return localResult;
+  }
+
+  const runServerOcrEnrichment = async (): Promise<ApplicantPdfDetails> => {
+    // Compact JPEG (~35KB) for fast upload when server Vision OCR is needed (scanned/image PDFs or missing fields)
+    const pageJpegDataUrl = canvas.toDataURL('image/jpeg', 0.68);
+    const controller = new AbortController();
+    const abortTimer = window.setTimeout(() => controller.abort(), 6500);
+
+    try {
+      const response = await fetch('/api/pdf/extract-applicant', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        signal: controller.signal,
+        body: JSON.stringify({
+          imageBase64: pageJpegDataUrl,
+          mimeType: 'image/jpeg',
+          fileName,
+          rawText: rawText.slice(0, 6000),
+        }),
+      });
+
+      const payload = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        applicant?: {
+          fullName?: string;
+          bgdrNo?: string;
+          mobileNo?: string;
+          email?: string;
+          passportNo?: string;
+          dateOfBirth?: string;
+          missionName?: string;
+          centerName?: string;
+          visaCategory?: string;
+          photoBox?: PhotoBox | null;
+        };
+      } | null;
+
+      if (!response.ok || !payload?.ok || !payload.applicant) {
+        if (fastPartial || strictLocalPortrait) {
+          return localResult;
+        }
+        throw new Error(payload?.error || 'Could not extract applicant details from PDF.');
+      }
+
+      const info = payload.applicant;
+      const nativeMatchPhoto = info.photoBox
+        ? pickNativeImageMatchingBox(imageCandidates, info.photoBox)
+        : null;
+      const croppedPhoto = info.photoBox ? cropPhotoFromCanvas(canvas, info.photoBox) : null;
+      const resolvedPhoto = nativeMatchPhoto || croppedPhoto || strictLocalPortrait || null;
+      const resolvedDob =
+        normalizeDateToIso(info.dateOfBirth) ||
+        info.dateOfBirth ||
+        fastPartial?.dateOfBirth ||
+        '';
+
+      const cleanServerName = sanitizeExtractedName(info.fullName);
+      const cleanFastName = sanitizeExtractedName(fastPartial?.fullName);
+      let resolvedFullName = cleanServerName || cleanFastName || '';
+      if (cleanServerName && cleanFastName) {
+        const sUp = cleanServerName.toUpperCase();
+        const fUp = cleanFastName.toUpperCase();
+        if (
+          cleanFastName.split(/\s+/).length > cleanServerName.split(/\s+/).length &&
+          (fUp.includes(sUp) || sUp.split(/\s+/).every((tok) => fUp.includes(tok)))
+        ) {
+          resolvedFullName = cleanFastName;
+        }
+      }
+
       return {
         sourceSlotIndex: slotIndex,
         sourceFileName: fileName,
-        fullName: fastPartial?.fullName || '',
-        bgdrNo: fastPartial?.bgdrNo || '',
-        mobileNo: fastPartial?.mobileNo || '',
-        email: fastPartial?.email || '',
-        passportNo: fastPartial?.passportNo || '',
-        dateOfBirth: fastPartial?.dateOfBirth || '',
-        missionName: fastPartial?.missionName || '',
-        centerName: fastPartial?.centerName || '',
-        visaCategory: fastPartial?.visaCategory || '',
-        photoDataUrl: strictLocalPortrait,
+        fullName: resolvedFullName,
+        bgdrNo: info.bgdrNo || fastPartial?.bgdrNo || '',
+        mobileNo: info.mobileNo || fastPartial?.mobileNo || '',
+        email: info.email || fastPartial?.email || '',
+        passportNo: info.passportNo || fastPartial?.passportNo || '',
+        dateOfBirth: resolvedDob,
+        missionName: info.missionName || fastPartial?.missionName || '',
+        centerName: info.centerName || fastPartial?.centerName || '',
+        visaCategory: info.visaCategory || fastPartial?.visaCategory || '',
+        photoDataUrl: resolvedPhoto,
         extractedAt: new Date().toISOString(),
       };
+    } catch (err) {
+      if (fastPartial || strictLocalPortrait) {
+        return localResult;
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(abortTimer);
     }
-    throw err;
+  };
+
+  // NON-BLOCKING INSTANT UPLOAD: On normal upload, return localResult immediately (~0.15-0.25s)
+  // so the upload spinner finishes instantly, while scanned/incomplete PDFs enrich seamlessly in background!
+  if (!forceServerOcr) {
+    if (options?.onEnriched) {
+      runServerOcrEnrichment()
+        .then((enriched) => {
+          const improved =
+            (enriched.fullName && enriched.fullName !== localResult.fullName) ||
+            (enriched.bgdrNo && enriched.bgdrNo !== localResult.bgdrNo) ||
+            (enriched.passportNo && enriched.passportNo !== localResult.passportNo) ||
+            (enriched.mobileNo && enriched.mobileNo !== localResult.mobileNo) ||
+            (enriched.email && enriched.email !== localResult.email) ||
+            (enriched.dateOfBirth && enriched.dateOfBirth !== localResult.dateOfBirth) ||
+            (enriched.photoDataUrl && enriched.photoDataUrl !== localResult.photoDataUrl);
+          if (improved) {
+            options.onEnriched?.(enriched);
+          }
+        })
+        .catch(() => {
+          // Keep instant local result silently if background OCR fails/times out
+        });
+    }
+    return localResult;
   }
+
+  return await runServerOcrEnrichment();
 }
 
 export interface MatchedProfileFields {

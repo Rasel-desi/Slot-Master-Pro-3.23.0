@@ -1,0 +1,367 @@
+// Chrome Extension MV3 runtime bridge for Slot Master Pro 3.26.0.
+// Completely inert on the normal web app; inside chrome-extension:// it seamlessly:
+// 1. Routes relative /api/* fetches to the live relay backend URL
+// 2. Seeds initial profiles & preferences from presets/ on first extension install
+// 3. Prevents Chrome's toolbar popup from closing when opening OS file pickers (<input type="file">)
+// 4. Syncs live automation state (Start/Pause/Stop/Power/Profile/OTP) with background.js & content.js
+
+import type {ActiveTab, ProfileSettings} from '../types';
+import {IVAC_MISSIONS} from '../data/ivacCatalog';
+
+interface ChromeWindowCreateOptions {
+  url: string;
+  type: 'popup' | 'normal';
+  width?: number;
+  height?: number;
+  focused?: boolean;
+}
+
+interface ChromeApi {
+  runtime?: {
+    id?: string;
+    lastError?: {message?: string};
+    getURL?: (path: string) => string;
+    getManifest?: () => {version?: string; name?: string};
+    reload?: () => void;
+    sendMessage?: (msg: Record<string, unknown>, cb?: (resp?: unknown) => void) => void;
+  };
+  storage?: {
+    local?: {
+      set?: (items: Record<string, unknown>, cb?: () => void) => void;
+    };
+  };
+  tabs?: {
+    create?: (options: {url: string; active?: boolean}, cb?: () => void) => void;
+  };
+  windows?: {
+    create?: (options: ChromeWindowCreateOptions, cb?: () => void) => void;
+  };
+}
+
+declare global {
+  interface Window {
+    __SLOT_MASTER_IS_EXT__?: boolean;
+    __SLOT_MASTER_API_BASE__?: string;
+    __SLOT_MASTER_BUILD_ID__?: string;
+    __SLOT_MASTER_BUILT_AT__?: string;
+  }
+}
+
+const DEFAULT_PUBLIC_API_BASE =
+  'https://ais-pre-2dbncrn7wj7ufgxnr5pyhz-984495279464.asia-southeast1.run.app';
+const UI_STATE_KEY = 'ivac_pro_ext_ui_state_v1';
+const STORAGE_PROFILES_KEY = 'ivac_pro_profiles_v1';
+const STORAGE_PREFS_KEY = 'ivac_pro_prefs_v1';
+
+let resolvedApiBase = DEFAULT_PUBLIC_API_BASE;
+let runtimeInitialized = false;
+
+function getChrome(): ChromeApi | undefined {
+  return (globalThis as unknown as {chrome?: ChromeApi}).chrome;
+}
+
+export function isChromeExtension(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.location.protocol === 'chrome-extension:' ||
+    Boolean(window.__SLOT_MASTER_IS_EXT__) ||
+    Boolean(getChrome()?.runtime?.id)
+  );
+}
+
+export function isChromeExtensionToolbarPopup(): boolean {
+  if (!isChromeExtension() || typeof window === 'undefined') return false;
+  const params = new URLSearchParams(window.location.search);
+  const mode = params.get('mode');
+  return mode !== 'window' && mode !== 'tab' && mode !== 'sidepanel';
+}
+
+export function getPublicOrigin(): string {
+  if (typeof window === 'undefined') return DEFAULT_PUBLIC_API_BASE;
+  if (isChromeExtension()) {
+    return (window.__SLOT_MASTER_API_BASE__ || resolvedApiBase || DEFAULT_PUBLIC_API_BASE).replace(
+      /\/+$/,
+      ''
+    );
+  }
+  const origin = window.location.origin.replace(/\/+$/, '');
+  return origin.includes('ais-dev-') ? origin.replace('ais-dev-', 'ais-pre-') : origin;
+}
+
+export function getInstalledExtensionBuildId(): string {
+  if (typeof window === 'undefined') return '';
+  return window.__SLOT_MASTER_BUILD_ID__ || '';
+}
+
+export function getInstalledExtensionBuiltAt(): string {
+  if (typeof window === 'undefined') return '';
+  return window.__SLOT_MASTER_BUILT_AT__ || '';
+}
+
+function isExtContextValid(): boolean {
+  try {
+    const ch = getChrome();
+    return Boolean(ch?.runtime?.id);
+  } catch {
+    return false;
+  }
+}
+
+export function reloadChromeExtension(): boolean {
+  try {
+    const ch = getChrome();
+    if (isChromeExtension() && isExtContextValid() && ch?.runtime?.reload) {
+      ch.runtime.reload();
+      return true;
+    }
+  } catch {
+    // Ignore invalidated context
+  }
+  return false;
+}
+
+export function openChromeExtensionsPage(): boolean {
+  try {
+    const ch = getChrome();
+    if (isChromeExtension() && isExtContextValid() && ch?.tabs?.create) {
+      ch.tabs.create({url: 'chrome://extensions', active: true}, () => {
+        void ch.runtime?.lastError;
+      });
+      return true;
+    }
+  } catch {
+    // Ignore invalidated context
+  }
+  return false;
+}
+
+export function saveExtUiState(activeTab: ActiveTab, activeProfileId: string): void {
+  if (!isChromeExtension()) return;
+  try {
+    localStorage.setItem(
+      UI_STATE_KEY,
+      JSON.stringify({activeTab, activeProfileId, savedAt: Date.now()})
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadExtUiState(): {activeTab?: ActiveTab; activeProfileId?: string} | null {
+  if (!isChromeExtension()) return null;
+  try {
+    const raw = localStorage.getItem(UI_STATE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      activeTab?: ActiveTab;
+      activeProfileId?: string;
+      savedAt?: number;
+    };
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function sendExtMessage(payload: Record<string, unknown>): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  const ch = getChrome();
+  if (!ch?.runtime?.sendMessage) return;
+  try {
+    ch.runtime.sendMessage(payload, () => {
+      try {
+        void ch.runtime?.lastError;
+      } catch {
+        // Ignore
+      }
+    });
+  } catch {
+    // Ignore when service worker is cycling or context invalidated
+  }
+}
+
+export function buildExtProfilePayload(profile: ProfileSettings): Record<string, unknown> {
+  const mission = IVAC_MISSIONS.find((m) => m.id === profile.missionId);
+  const center = mission?.centers.find((c) => c.id === profile.centerId);
+  return {
+    id: profile.id,
+    label: profile.label,
+    missionId: profile.missionId,
+    missionName: mission?.nameEn || profile.missionId,
+    centerId: profile.centerId,
+    centerName: center?.nameEn || profile.centerId,
+    visaCategory: profile.visaCategory,
+    bgdrNo: profile.extractedApplicant?.bgdrNo || '',
+    passportNo: profile.extractedApplicant?.passportNo || '',
+    applicantName: profile.applicantName,
+    dateOfBirth: profile.dateOfBirth || profile.extractedApplicant?.dateOfBirth || '',
+    email: profile.email,
+    phone: profile.phone,
+    preferredDates: profile.preferredDates,
+    retryIntervalSec: profile.retryIntervalSec,
+    androidPairingCode: profile.androidPairingCode,
+  };
+}
+
+export function syncExtActiveProfile(
+  profile: ProfileSettings,
+  allProfiles?: ProfileSettings[]
+): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  const payload = buildExtProfilePayload(profile);
+  const ch = getChrome();
+  try {
+    ch?.storage?.local?.set?.({
+      activeProfileId: profile.id,
+      activeProfile: payload,
+      pairingCode: profile.androidPairingCode || '',
+      ...(allProfiles ? {profiles: allProfiles.map(buildExtProfilePayload)} : {}),
+    });
+  } catch {
+    // Ignore invalidated context
+  }
+  sendExtMessage({type: 'SYNC_PROFILE_TO_TABS', profile: payload});
+}
+
+export function openPersistentExtensionWindow(extraQuery = ''): void {
+  if (!isExtContextValid()) return;
+  try {
+    const ch = getChrome();
+    const suffix = extraQuery ? `&${extraQuery.replace(/^&+/, '')}` : '';
+    const targetUrl = ch?.runtime?.getURL
+      ? ch.runtime.getURL(`popup.html?mode=window${suffix}`)
+      : `popup.html?mode=window${suffix}`;
+    if (ch?.windows?.create) {
+      ch.windows.create(
+        {
+          url: targetUrl,
+          type: 'popup',
+          width: 520,
+          height: 740,
+          focused: true,
+        },
+        () => {
+          try {
+            void ch.runtime?.lastError;
+          } catch {
+            // Ignore
+          }
+          window.close();
+        }
+      );
+    }
+  } catch {
+    // Ignore invalidated context
+  }
+}
+
+function patchExtensionFetch(): void {
+  if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+    try {
+      const apiBase = (
+        window.__SLOT_MASTER_API_BASE__ ||
+        resolvedApiBase ||
+        DEFAULT_PUBLIC_API_BASE
+      ).replace(/\/+$/, '');
+
+      if (typeof input === 'string' && input.startsWith('/api/')) {
+        return nativeFetch(`${apiBase}${input}`, init);
+      }
+      if (input instanceof URL && input.protocol === 'chrome-extension:' && input.pathname.startsWith('/api/')) {
+        return nativeFetch(`${apiBase}${input.pathname}${input.search}`, init);
+      }
+    } catch {
+      // Fall through to native fetch
+    }
+    return nativeFetch(input, init);
+  };
+}
+
+function installPopupFilePickerGuard(): void {
+  if (!isChromeExtensionToolbarPopup()) return;
+  // In Chrome's toolbar popup, native OS file dialogs close the popup before onChange fires.
+  // Opening the exact same UI in a persistent extension window keeps file uploads working 100%.
+  document.addEventListener(
+    'click',
+    (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (target instanceof HTMLInputElement && target.type === 'file') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openPersistentExtensionWindow();
+      }
+    },
+    true
+  );
+}
+
+export function initExtensionRuntimeSync(): boolean {
+  if (runtimeInitialized || !isChromeExtension()) return false;
+  runtimeInitialized = true;
+
+  if (window.__SLOT_MASTER_API_BASE__ && /^https?:\/\//i.test(window.__SLOT_MASTER_API_BASE__)) {
+    resolvedApiBase = window.__SLOT_MASTER_API_BASE__.replace(/\/+$/, '');
+  }
+
+  // Apply standard 460px popup frame ONLY in Chrome's toolbar popup
+  if (isChromeExtensionToolbarPopup()) {
+    document.documentElement.classList.add('ext-popup-mode');
+  } else {
+    document.documentElement.classList.remove('ext-popup-mode');
+  }
+
+  // Patch relative /api/* fetches immediately (0ms synchronous)
+  patchExtensionFetch();
+
+  // Protect file uploads from Chrome's ephemeral toolbar popup focus-loss bug
+  installPopupFilePickerGuard();
+
+  // Only need async preset hydration on very first install when localStorage is empty
+  try {
+    return !localStorage.getItem(STORAGE_PROFILES_KEY);
+  } catch {
+    return false;
+  }
+}
+
+export async function seedExtensionPresetsOnce(): Promise<void> {
+  if (!isChromeExtension()) return;
+  const ch = getChrome();
+  const getExtAssetUrl = (rel: string) =>
+    ch?.runtime?.getURL ? ch.runtime.getURL(rel) : `./${rel}`;
+
+  await Promise.all([
+    (async () => {
+      try {
+        if (!localStorage.getItem(STORAGE_PROFILES_KEY)) {
+          const profRes = await fetch(getExtAssetUrl('presets/profiles.json'));
+          if (profRes.ok) {
+            const seeded = await profRes.json();
+            if (Array.isArray(seeded) && seeded.length > 0) {
+              localStorage.setItem(STORAGE_PROFILES_KEY, JSON.stringify(seeded));
+            }
+          }
+        }
+      } catch {
+        // Ignore preset read errors
+      }
+    })(),
+    (async () => {
+      try {
+        if (!localStorage.getItem(STORAGE_PREFS_KEY)) {
+          const prefsRes = await fetch(getExtAssetUrl('presets/prefs.json'));
+          if (prefsRes.ok) {
+            const seededPrefs = await prefsRes.json();
+            if (seededPrefs && typeof seededPrefs === 'object') {
+              localStorage.setItem(STORAGE_PREFS_KEY, JSON.stringify(seededPrefs));
+            }
+          }
+        }
+      } catch {
+        // Ignore preset read errors
+      }
+    })(),
+  ]);
+}

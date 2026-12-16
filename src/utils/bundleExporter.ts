@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import {IVAC_MISSIONS, PAYMENT_PROVIDERS, VISA_CATEGORIES} from '../data/ivacCatalog';
 import type {ProfileSettings} from '../types';
 
 function triggerDownload(blob: Blob, filename: string) {
@@ -12,32 +13,129 @@ function triggerDownload(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
-async function fetchAssetBlob(path: string): Promise<Blob | null> {
+async function fetchImageBlob(path: string, expectPng = false): Promise<Blob | null> {
   try {
-    const res = await fetch(path);
+    const res = await fetch(path, {cache: 'no-store'});
     if (!res.ok) return null;
-    return await res.blob();
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html')) return null;
+    const blob = await res.blob();
+    if (blob.size < 32) return null;
+    if (expectPng) {
+      const header = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+      // PNG magic bytes: 89 50 4E 47
+      if (header[0] !== 0x89 || header[1] !== 0x50 || header[2] !== 0x4e || header[3] !== 0x47) {
+        return null;
+      }
+    }
+    return blob;
   } catch {
     return null;
   }
+}
+
+async function createFallbackPngIcon(size: number): Promise<Blob | null> {
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    const grad = ctx.createLinearGradient(0, 0, size, size);
+    grad.addColorStop(0, '#059669');
+    grad.addColorStop(1, '#0891b2');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `bold ${Math.round(size * 0.48)}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('SM', size / 2, size / 2 + size * 0.03);
+    return await new Promise((resolve) => canvas.toBlob((b) => resolve(b), 'image/png'));
+  } catch {
+    return null;
+  }
+}
+
+function resolvePublicRelayOrigin(overrideUrl?: string): {
+  relayOrigin: string;
+  rawOrigin: string;
+} {
+  const rawOrigin = (
+    overrideUrl ||
+    (typeof window !== 'undefined' ? window.location.origin : 'https://example.com')
+  ).replace(/\/+$/, '');
+  // AI Studio dev preview URLs (ais-dev-*) require Google auth; external extensions & Android phones
+  // should talk to the public shared URL (ais-pre-*) by default.
+  const relayOrigin = rawOrigin.includes('ais-dev-')
+    ? rawOrigin.replace('ais-dev-', 'ais-pre-')
+    : rawOrigin;
+  return {relayOrigin, rawOrigin};
 }
 
 export async function exportChromeExtensionZip(
   profiles: ProfileSettings[],
   bannerAssetUrl: string
 ): Promise<void> {
+  const {relayOrigin, rawOrigin} = resolvePublicRelayOrigin();
+
+  // Primary path: package the exact compiled React app (1:1 identical to the AI Studio preview panel)
+  try {
+    let prefsPayload: unknown = null;
+    try {
+      const rawPrefs =
+        typeof localStorage !== 'undefined' ? localStorage.getItem('ivac_pro_prefs_v1') : null;
+      if (rawPrefs) prefsPayload = JSON.parse(rawPrefs);
+    } catch {
+      prefsPayload = null;
+    }
+
+    const res = await fetch(`/api/extension/build-zip?t=${Date.now()}`, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        profiles,
+        prefs: prefsPayload,
+        relayOrigin,
+        rawOrigin,
+      }),
+    });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (res.ok && (ct.includes('application/zip') || ct.includes('application/octet-stream'))) {
+      const serverZipBlob = await res.blob();
+      if (serverZipBlob.size > 10_000) {
+        const buildId = res.headers.get('X-Extension-Build-Id') || '3.26.0';
+        triggerDownload(serverZipBlob, `Slot-Master-Pro-${buildId}-Chrome-Extension.zip`);
+        return;
+      }
+    }
+  } catch {
+    // Fallback to client-side bundle below if server endpoint is unavailable
+  }
+
   const zip = new JSZip();
 
-  const bridgeOrigin =
-    typeof window !== 'undefined' ? window.location.origin : 'https://example.com';
+  const portalMatches = [
+    'https://*.ivacbd.com/*',
+    'https://ivacbd.com/*',
+    'https://*.indianvisa-bangladesh.nic.in/*',
+    'https://*.bka.sh/*',
+    'https://*.bkash.com/*',
+    'https://*.mynagad.com/*',
+    'https://*.nagad.com.bd/*',
+    'https://*.sslcommerz.com/*',
+    'https://*.upaybd.com/*',
+    'https://*.dutchbanglabank.com/*',
+  ];
 
   const hostPermissions = Array.from(
     new Set([
-      'https://*.ivacbd.com/*',
-      'https://*.bkash.com/*',
-      'https://*.mynagad.com/*',
-      'https://*.sslcommerz.com/*',
-      `${bridgeOrigin}/*`,
+      ...portalMatches,
+      'https://*.run.app/*',
+      'https://api.telegram.org/*',
+      `${relayOrigin}/*`,
+      `${rawOrigin}/*`,
     ])
   );
 
@@ -47,8 +145,16 @@ export async function exportChromeExtensionZip(
     version: '3.26.0',
     author: 'মোঃ মনিরুজ্জামান রাসেল (017rasel@gmail.com | WhatsApp: 01740610375)',
     description:
-      'Multi-profile Indian Visa appointment assistant with mission/center auto-select, 4-PDF webfile auto-retry, 2-second Android OTP sync, per-profile pairing code, audio alerts, cookie copy/paste, and EN/BN dark-light UI.',
-    permissions: ['storage', 'alarms', 'notifications', 'cookies', 'activeTab', 'scripting'],
+      'Complete multi-profile Indian Visa appointment assistant with 5-tab menu (Run, Profiles, Vault & Cookies, Android OTP, Settings), auto-fill, floating IVAC HUD, and EN/BN dark-light UI.',
+    permissions: [
+      'storage',
+      'alarms',
+      'notifications',
+      'cookies',
+      'tabs',
+      'activeTab',
+      'scripting',
+    ],
     host_permissions: hostPermissions,
     icons: {
       '16': 'icons/icon-16.png',
@@ -69,14 +175,21 @@ export async function exportChromeExtensionZip(
     },
     content_scripts: [
       {
-        matches: [
-          'https://*.ivacbd.com/*',
-          'https://*.bkash.com/*',
-          'https://*.mynagad.com/*',
-          'https://*.sslcommerz.com/*',
-        ],
+        matches: portalMatches,
         js: ['content.js'],
         run_at: 'document_idle',
+        all_frames: true,
+      },
+    ],
+    web_accessible_resources: [
+      {
+        resources: [
+          'presets/profiles.json',
+          'presets/bridge.json',
+          'presets/catalog.json',
+          'icons/*.png',
+        ],
+        matches: ['<all_urls>'],
       },
     ],
     options_page: 'options.html',
@@ -84,34 +197,553 @@ export async function exportChromeExtensionZip(
 
   zip.file('manifest.json', JSON.stringify(manifest, null, 2));
 
-  // Add real PNG icons from public/
-  const icon16 = await fetchAssetBlob('/icon-16.png');
-  const icon48 = await fetchAssetBlob('/icon-48.png');
-  const icon128 = await fetchAssetBlob('/icon-128.png');
+  // Add guaranteed-valid PNG icons (falls back to generated PNG if static fetch ever fails)
+  const icon16 = (await fetchImageBlob('/icon-16.png', true)) || (await createFallbackPngIcon(16));
+  const icon48 = (await fetchImageBlob('/icon-48.png', true)) || (await createFallbackPngIcon(48));
+  const icon128 =
+    (await fetchImageBlob('/icon-128.png', true)) || (await createFallbackPngIcon(128));
   if (icon16) zip.file('icons/icon-16.png', icon16);
   if (icon48) zip.file('icons/icon-48.png', icon48);
   if (icon128) zip.file('icons/icon-128.png', icon128);
 
-  const bannerBlob = await fetchAssetBlob(bannerAssetUrl);
+  const bannerBlob = await fetchImageBlob(bannerAssetUrl, false);
   if (bannerBlob) {
     zip.file('promo/promotional-banner-1280x720.jpg', bannerBlob);
   }
 
-  // Export sanitized profile presets (no raw PINs or raw cookies exported in zip)
-  const sanitizedProfiles = profiles.map((p) => ({
-    id: p.id,
-    label: p.label,
-    applicantName: p.applicantName,
-    missionId: p.missionId,
-    centerId: p.centerId,
-    visaCategory: p.visaCategory,
-    preferredDates: p.preferredDates,
-    retryIntervalSec: p.retryIntervalSec,
-    maxPdfRetries: p.maxPdfRetries,
-    paymentProvider: p.paymentProvider,
-    androidPairingCode: p.androidPairingCode,
-  }));
+  // Export rich sanitized profile presets
+  const sanitizedProfiles = profiles.map((p) => {
+    const mission = IVAC_MISSIONS.find((m) => m.id === p.missionId);
+    const center = mission?.centers.find((c) => c.id === p.centerId);
+    const webfiles = Array.isArray(p.webfiles)
+      ? [0, 1, 2, 3].map((idx) => {
+          const w = p.webfiles.find((slot) => slot.slotIndex === idx);
+          return {
+            slotIndex: idx,
+            fileId: null,
+            fileName: w?.fileName || null,
+            fileSize: w?.fileSize || 0,
+            fileHash: w?.fileHash || null,
+            extractedName: w?.extractedApplicant?.fullName || '',
+            extractedBgdr: w?.extractedApplicant?.bgdrNo || '',
+          };
+        })
+      : [0, 1, 2, 3].map((idx) => ({
+          slotIndex: idx,
+          fileId: null,
+          fileName: null,
+          fileSize: 0,
+          fileHash: null,
+          extractedName: '',
+          extractedBgdr: '',
+        }));
+    return {
+      id: p.id,
+      label: p.label,
+      applicantName: p.extractedApplicant?.fullName || p.applicantName || '',
+      dateOfBirth: p.dateOfBirth || p.extractedApplicant?.dateOfBirth || '',
+      email: p.extractedApplicant?.email || p.email || '',
+      phone: p.extractedApplicant?.mobileNo || p.phone || '',
+      bgdrNo: p.extractedApplicant?.bgdrNo || '',
+      passportNo: p.extractedApplicant?.passportNo || '',
+      missionId: p.missionId,
+      missionName: mission?.nameEn || p.missionId,
+      centerId: p.centerId,
+      centerName: center?.nameEn || p.centerId,
+      visaCategory: p.visaCategory,
+      preferredDates: Array.isArray(p.preferredDates) ? p.preferredDates : [],
+      retryIntervalSec: Math.max(1, Math.min(60, Number(p.retryIntervalSec) || 2)),
+      maxPdfRetries: p.maxPdfRetries || 3,
+      paymentProvider: p.paymentProvider || 'bkash',
+      androidPairingCode: p.androidPairingCode || '',
+      webfiles,
+    };
+  });
   zip.file('presets/profiles.json', JSON.stringify(sanitizedProfiles, null, 2));
+
+  zip.file(
+    'presets/catalog.json',
+    JSON.stringify(
+      {
+        missions: IVAC_MISSIONS,
+        visaCategories: VISA_CATEGORIES,
+        paymentProviders: PAYMENT_PROVIDERS,
+      },
+      null,
+      2
+    )
+  );
+
+  zip.file(
+    'presets/bridge.json',
+    JSON.stringify(
+      {
+        relayBaseUrl: relayOrigin,
+        defaultPairingCode: profiles[0]?.androidPairingCode || '',
+        pollIntervalMs: 2000,
+        profilePairingCodes: Object.fromEntries(
+          profiles.map((p) => [p.id, p.androidPairingCode || ''])
+        ),
+      },
+      null,
+      2
+    )
+  );
+
+  // Pure-JS offline PDF text extractor & Indian Visa field parser (100% MV3 CSP compliant)
+  zip.file(
+    'pdfParser.js',
+    `// Slot Master Pro 3.26.0 — Offline PDF Text & Indian Visa Field Parser
+(function (global) {
+  const MONTH_MAP = {
+    jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+    may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
+    sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+  };
+
+  function isValidDate(y, m, d) {
+    if (y < 1900 || y > 2035 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  }
+
+  function fmtIso(y, m, d) {
+    if (!isValidDate(y, m, d)) return '';
+    return String(y).padStart(4, '0') + '-' + String(m).padStart(2, '0') + '-' + String(d).padStart(2, '0');
+  }
+
+  function normalizeDateToIso(raw) {
+    if (!raw) return '';
+    const clean = String(raw)
+      .replace(/^(?:dob|date\\s*of\\s*birth|birth\\s*date|born)\\s*[:\\-]?\\s*/i, '')
+      .replace(/,/g, ' ')
+      .replace(/\\s+/g, ' ')
+      .trim();
+    if (!clean) return '';
+    let m = /^(\\d{4})[/.\\-\\s](\\d{1,2})[/.\\-\\s](\\d{1,2})\\b/.exec(clean);
+    if (m) return fmtIso(Number(m[1]), Number(m[2]), Number(m[3]));
+    m = /^(\\d{1,2})[/.\\-\\s](\\d{1,2})[/.\\-\\s](\\d{4})\\b/.exec(clean);
+    if (m) {
+      const a = Number(m[1]), b = Number(m[2]), y = Number(m[3]);
+      if (b > 12 && a <= 12) return fmtIso(y, a, b);
+      return fmtIso(y, b, a);
+    }
+    m = /^(\\d{1,2})[/.\\-\\s]+([a-zA-Z]{3,9})[/.\\-\\s]+(\\d{4})\\b/.exec(clean);
+    if (m && MONTH_MAP[m[2].toLowerCase()]) {
+      return fmtIso(Number(m[3]), MONTH_MAP[m[2].toLowerCase()], Number(m[1]));
+    }
+    m = /^([a-zA-Z]{3,9})[/.\\-\\s]+(\\d{1,2})[/.\\-\\s]+(\\d{4})\\b/.exec(clean);
+    if (m && MONTH_MAP[m[1].toLowerCase()]) {
+      return fmtIso(Number(m[3]), MONTH_MAP[m[1].toLowerCase()], Number(m[2]));
+    }
+    return '';
+  }
+
+  async function computeSha256(blob) {
+    const buf = await blob.arrayBuffer();
+    const digest = await crypto.subtle.digest('SHA-256', buf);
+    return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function inflateBytes(u8) {
+    if (typeof DecompressionStream === 'undefined') return null;
+    for (const fmt of ['deflate', 'deflate-raw']) {
+      try {
+        const ds = new DecompressionStream(fmt);
+        const writer = ds.writable.getWriter();
+        writer.write(u8);
+        writer.close();
+        const reader = ds.readable.getReader();
+        const chunks = [];
+        let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            total += value.length;
+            if (total > 4 * 1024 * 1024) break;
+          }
+        }
+        const out = new Uint8Array(total);
+        let offset = 0;
+        for (const c of chunks) {
+          out.set(c, offset);
+          offset += c.length;
+        }
+        if (out.length > 0) return out;
+      } catch (_e) {}
+    }
+    return null;
+  }
+
+  function bytesToLatin1(u8) {
+    let out = '';
+    const step = 16384;
+    for (let i = 0; i < u8.length; i += step) {
+      out += String.fromCharCode.apply(null, u8.subarray(i, i + step));
+    }
+    return out;
+  }
+
+  function decodePdfLiteral(str) {
+    let out = '';
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === '\\\\' && i + 1 < str.length) {
+        const n = str[++i];
+        if (n === 'n') out += '\\n';
+        else if (n === 'r') out += '\\r';
+        else if (n === 't') out += '\\t';
+        else if (n === 'b' || n === 'f') out += ' ';
+        else if (n === '(' || n === ')' || n === '\\\\') out += n;
+        else if (n >= '0' && n <= '7') {
+          let oct = n;
+          if (i + 1 < str.length && str[i + 1] >= '0' && str[i + 1] <= '7') oct += str[++i];
+          if (i + 1 < str.length && str[i + 1] >= '0' && str[i + 1] <= '7') oct += str[++i];
+          const code = parseInt(oct, 8);
+          if (code >= 32 && code < 127) out += String.fromCharCode(code);
+        } else if (n === '\\r' || n === '\\n') {
+          // line continuation
+        } else {
+          out += n;
+        }
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  }
+
+  function decodePdfHex(hex) {
+    const clean = hex.replace(/[^0-9A-Fa-f]/g, '');
+    if (clean.length < 2) return '';
+    if (clean.toUpperCase().startsWith('FEFF') && clean.length >= 8) {
+      let out = '';
+      for (let i = 4; i + 3 < clean.length; i += 4) {
+        const code = parseInt(clean.slice(i, i + 4), 16);
+        if (code >= 32 && code < 65535) out += String.fromCharCode(code);
+      }
+      return out;
+    }
+    // Heuristic: UTF-16BE without BOM (00XX00YY...)
+    if (clean.length >= 8 && clean.length % 4 === 0 && clean.slice(0, 2) === '00' && clean.slice(4, 6) === '00') {
+      let out = '';
+      for (let i = 0; i + 3 < clean.length; i += 4) {
+        const code = parseInt(clean.slice(i, i + 4), 16);
+        if (code >= 32 && code < 65535) out += String.fromCharCode(code);
+      }
+      return out;
+    }
+    let out = '';
+    for (let i = 0; i + 1 < clean.length; i += 2) {
+      const code = parseInt(clean.slice(i, i + 2), 16);
+      if (code >= 32 && code < 127) out += String.fromCharCode(code);
+    }
+    return out;
+  }
+
+  function extractTextFromContentStream(streamText) {
+    const parts = [];
+    let i = 0;
+    const len = streamText.length;
+    while (i < len) {
+      const ch = streamText[i];
+      if (ch === '(') {
+        let depth = 1;
+        let j = i + 1;
+        let raw = '';
+        while (j < len && depth > 0) {
+          const c = streamText[j];
+          if (c === '\\\\' && j + 1 < len) {
+            raw += c + streamText[j + 1];
+            j += 2;
+            continue;
+          }
+          if (c === '(') depth++;
+          else if (c === ')') {
+            depth--;
+            if (depth === 0) break;
+          }
+          raw += c;
+          j++;
+        }
+        const decoded = decodePdfLiteral(raw);
+        if (decoded && /[A-Za-z0-9@.:/\\-]/.test(decoded)) parts.push(decoded);
+        i = j + 1;
+      } else if (ch === '<' && streamText[i + 1] !== '<') {
+        const end = streamText.indexOf('>', i + 1);
+        if (end > i + 1 && end - i < 2048) {
+          const hex = streamText.slice(i + 1, end);
+          if (/^[0-9A-Fa-f\\s]+$/.test(hex)) {
+            const decoded = decodePdfHex(hex);
+            if (decoded && /[A-Za-z0-9@.:/\\-]/.test(decoded)) parts.push(decoded);
+          }
+          i = end + 1;
+        } else {
+          i++;
+        }
+      } else if (
+        (ch === 'T' && (streamText[i + 1] === '*' || streamText[i + 1] === 'd' || streamText[i + 1] === 'D' || streamText[i + 1] === 'm')) ||
+        (ch === 'E' && streamText[i + 1] === 'T')
+      ) {
+        parts.push('\\n');
+        i += 2;
+      } else {
+        i++;
+      }
+    }
+    return parts.join(' ').replace(/ *\\n */g, '\\n').replace(/\\n{2,}/g, '\\n');
+  }
+
+  function indexOfBytes(haystack, needle, start) {
+    outer: for (let i = start; i <= haystack.length - needle.length; i++) {
+      for (let j = 0; j < needle.length; j++) {
+        if (haystack[i + j] !== needle[j]) continue outer;
+      }
+      return i;
+    }
+    return -1;
+  }
+
+  async function extractRawTextFromPdf(blob) {
+    const ab = await blob.arrayBuffer();
+    const u8 = new Uint8Array(ab);
+    const enc = new TextEncoder();
+    const streamTok = enc.encode('stream');
+    const endStreamTok = enc.encode('endstream');
+
+    const extractedChunks = [];
+    let pos = 0;
+    let streamCount = 0;
+
+    while (pos < u8.length && streamCount < 160) {
+      const sIdx = indexOfBytes(u8, streamTok, pos);
+      if (sIdx < 0) break;
+
+      // Ensure not 'endstream'
+      if (sIdx >= 3 && u8[sIdx - 3] === 101 && u8[sIdx - 2] === 110 && u8[sIdx - 1] === 100) {
+        pos = sIdx + 6;
+        continue;
+      }
+
+      let dataStart = sIdx + 6;
+      if (u8[dataStart] === 13 && u8[dataStart + 1] === 10) dataStart += 2;
+      else if (u8[dataStart] === 10 || u8[dataStart] === 13) dataStart += 1;
+      else {
+        pos = sIdx + 6;
+        continue;
+      }
+
+      const eIdx = indexOfBytes(u8, endStreamTok, dataStart);
+      if (eIdx < 0) break;
+
+      let dataEnd = eIdx;
+      while (dataEnd > dataStart && (u8[dataEnd - 1] === 10 || u8[dataEnd - 1] === 13)) {
+        dataEnd--;
+      }
+
+      const headerStart = Math.max(0, sIdx - 320);
+      const headerStr = bytesToLatin1(u8.subarray(headerStart, sIdx));
+      const isImage = /\\/Subtype\\s*\\/Image\\b/i.test(headerStr);
+      const isFlate = /\\/FlateDecode\\b/i.test(headerStr);
+      const sliceLen = dataEnd - dataStart;
+
+      if (!isImage && sliceLen > 0 && sliceLen < 2 * 1024 * 1024) {
+        streamCount++;
+        const rawSlice = u8.subarray(dataStart, dataEnd);
+        let decodedBytes = rawSlice;
+        if (isFlate) {
+          const inflated = await inflateBytes(rawSlice);
+          if (inflated) decodedBytes = inflated;
+          else decodedBytes = null;
+        }
+        if (decodedBytes && decodedBytes.length > 0) {
+          const textCandidate = bytesToLatin1(decodedBytes);
+          if (textCandidate.includes('BT') || textCandidate.includes('Tj') || textCandidate.includes('TJ')) {
+            const parsed = extractTextFromContentStream(textCandidate);
+            if (parsed.trim().length > 2) extractedChunks.push(parsed);
+          } else if (/[A-Za-z]{4,}/.test(textCandidate) && !textCandidate.includes('\\u0000\\u0000\\u0000')) {
+            const readable = textCandidate.replace(/[^\\x20-\\x7E\\n]/g, ' ').replace(/ {2,}/g, ' ');
+            if (readable.trim().length > 10) extractedChunks.push(readable);
+          }
+        }
+      }
+
+      pos = eIdx + 9;
+    }
+
+    // Fallback scan on full file for uncompressed ASCII strings (e.g. BGDR / email / phone)
+    if (extractedChunks.join('\\n').length < 40) {
+      const latin = bytesToLatin1(u8.subarray(0, Math.min(u8.length, 512 * 1024)));
+      const fallback = extractTextFromContentStream(latin);
+      if (fallback.trim().length > 10) extractedChunks.push(fallback);
+    }
+
+    return extractedChunks.join('\\n');
+  }
+
+  function matchCatalogFields(info, catalog) {
+    const result = { missionId: '', centerId: '', visaCategory: '' };
+    const missions = catalog?.missions || [];
+    const visas = catalog?.visaCategories || [];
+    const combinedLocation = ((info.missionName || '') + ' ' + (info.centerName || '') + ' ' + (info.rawSnippet || '')).toLowerCase();
+
+    for (const m of missions) {
+      for (const c of m.centers || []) {
+        const cName = (c.nameEn || '').toLowerCase().replace(/ivac\\s*/i, '').trim();
+        if (cName.length >= 4 && combinedLocation.includes(cName)) {
+          result.missionId = m.id;
+          result.centerId = c.id;
+          break;
+        }
+      }
+      if (result.centerId) break;
+    }
+
+    if (!result.missionId) {
+      for (const m of missions) {
+        const mKey = (m.id || '').toLowerCase();
+        const mName = (m.nameEn || '').toLowerCase();
+        if ((mKey.length >= 4 && combinedLocation.includes(mKey)) || (mName.length >= 4 && combinedLocation.includes(mName))) {
+          result.missionId = m.id;
+          result.centerId = m.centers?.[0]?.id || '';
+          break;
+        }
+      }
+    }
+
+    const vStr = (info.visaCategory || '').toLowerCase();
+    if (vStr) {
+      if (vStr.includes('medical') && vStr.includes('attendant')) {
+        const found = visas.find((v) => v.id.includes('attendant'));
+        if (found) result.visaCategory = found.id;
+      }
+      if (!result.visaCategory) {
+        for (const v of visas) {
+          const vn = (v.nameEn || '').toLowerCase();
+          if (vStr.includes(v.id.toLowerCase()) || vStr.includes(vn.split(' ')[0])) {
+            result.visaCategory = v.id;
+            break;
+          }
+        }
+      }
+    }
+
+    return result;
+  }
+
+  async function extractApplicantFromPdfBlob(blob, fileName, catalog) {
+    const rawText = await extractRawTextFromPdf(blob);
+    const normalized = rawText.replace(/\\r/g, '\\n').replace(/[ \\t]+/g, ' ').trim();
+
+    const bgdrMatch = normalized.match(/\\b(BGD[A-Z0-9]{6,14})\\b/i) || String(fileName || '').match(/\\b(BGD[A-Z0-9]{6,14})\\b/i);
+    const emailMatch = normalized.match(/\\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,})\\b/);
+    const mobileMatch = normalized.match(/(?:\\+?880|0)(1[3-9]\\d{8})\\b/);
+    const passportMatch =
+      normalized.match(/(?:Passport\\s*(?:No|Number|#)?\\s*[:\\-]?\\s*)([A-Z]{1,2}\\d{6,8})\\b/i) ||
+      normalized.match(/\\b([AE]\\d{8})\\b/);
+
+    let dob = '';
+    const dobLabeled = normalized.match(
+      /(?:Date\\s*of\\s*Birth|D\\.?\\s*O\\.?\\s*B\\.?)\\s*[:\\-]?\\s*(\\d{1,2}[/.\\-\\s](?:\\d{1,2}|[A-Za-z]{3,9})[/.\\-\\s]\\d{4}|\\d{4}[/.\\-\\s]\\d{1,2}[/.\\-\\s]\\d{1,2}|[A-Za-z]{3,9}\\s+\\d{1,2},?\\s+\\d{4})/i
+    );
+    if (dobLabeled && dobLabeled[1]) {
+      dob = normalizeDateToIso(dobLabeled[1]) || '';
+    }
+
+    let visaCategory = '';
+    const visaLabeled = normalized.match(
+      /(?:Visa\\s*Type|Type\\s*of\\s*Visa|Visa\\s*Category|Category\\s*of\\s*Visa)\\s*[:\\-]?\\s*([A-Za-z][A-Za-z\\s/\\-()]{2,40})/i
+    );
+    if (visaLabeled && visaLabeled[1]) {
+      visaCategory = visaLabeled[1]
+        .split(/\\n|No\\.?\\s*of\\s*Entries|Duration|Purpose|Entries|Period|Valid|Mission|Place|Sex|Gender/i)[0]
+        .trim();
+    }
+
+    let missionName = '';
+    const missionLabeled = normalized.match(
+      /(?:Indian\\s*Mission|Mission(?:\\s*Office)?)\\s*[:\\-]?\\s*([A-Za-z][A-Za-z\\s()/\\-]{2,36})/i
+    );
+    if (missionLabeled && missionLabeled[1]) {
+      missionName = missionLabeled[1]
+        .split(/\\n|IVAC|Application|Center|Centre|Visa|Date|BGDR|Web\\s*File|Webfile|Ref/i)[0]
+        .trim();
+    }
+
+    let centerName = '';
+    const centerLabeled = normalized.match(
+      /(?:IVAC\\s*(?:Center|Centre)?|Application\\s*(?:Center|Centre))\\s*[:\\-]?\\s*([A-Za-z][A-Za-z\\s()/\\-]{2,45})/i
+    );
+    if (centerLabeled && centerLabeled[1]) {
+      centerName = centerLabeled[1]
+        .split(/\\n|Visa|Date|Passport|Mobile|Email|BGDR|Web\\s*File|Webfile/i)[0]
+        .trim();
+    }
+
+    let fullName = '';
+    const fullNameLabeled = normalized.match(
+      /(?:Applicant(?:'s)?\\s*Name|Full\\s*Name)\\s*[:\\-]?\\s*([A-Za-z][A-Za-z .'-]{2,50})/i
+    );
+    if (fullNameLabeled && fullNameLabeled[1]) {
+      fullName = fullNameLabeled[1]
+        .split(/\\n|Web\\s*File|Webfile|Application|BGDR|Nationality|Indian\\s*Mission|IVAC|Surname|Given|Date|DOB|Passport|Gender|Sex|Father|Mother|Mobile|Email/i)[0]
+        .trim();
+    } else {
+      const given = normalized.match(/Given\\s*Name(?:\\(s\\))?\\s*[:\\-]?\\s*([A-Za-z][A-Za-z .'-]{1,40})/i);
+      const surname = normalized.match(/Surname\\s*[:\\-]?\\s*([A-Za-z][A-Za-z .'-]{1,30})/i);
+      if (given && given[1]) {
+        const g = given[1].split(/\\n|Web\\s*File|Webfile|Application|BGDR|Surname|Date|DOB|Gender|Sex|Father|Mother/i)[0].trim();
+        const s = surname && surname[1]
+          ? surname[1].split(/\\n|Web\\s*File|Webfile|Application|BGDR|Given|Date|DOB|Gender|Sex|Father|Mother/i)[0].trim()
+          : '';
+        fullName = (g + ' ' + s).trim();
+      }
+    }
+
+    const baseInfo = {
+      fullName,
+      bgdrNo: bgdrMatch ? bgdrMatch[1].toUpperCase() : '',
+      mobileNo: mobileMatch ? '0' + mobileMatch[1] : '',
+      email: emailMatch ? emailMatch[1].toLowerCase() : '',
+      passportNo: passportMatch ? passportMatch[1].toUpperCase() : '',
+      dateOfBirth: dob,
+      missionName,
+      centerName,
+      visaCategory,
+      rawSnippet: normalized.slice(0, 600),
+    };
+
+    const matched = matchCatalogFields(baseInfo, catalog);
+    const extractedCount = [
+      baseInfo.fullName,
+      baseInfo.bgdrNo,
+      baseInfo.mobileNo,
+      baseInfo.email,
+      baseInfo.passportNo,
+      baseInfo.dateOfBirth,
+      matched.missionId,
+      matched.visaCategory,
+    ].filter(Boolean).length;
+
+    return {
+      ...baseInfo,
+      matchedMissionId: matched.missionId,
+      matchedCenterId: matched.centerId,
+      matchedVisaCategory: matched.visaCategory,
+      extractedCount,
+    };
+  }
+
+  global.SlotPdfParser = {
+    computeSha256,
+    normalizeDateToIso,
+    extractApplicantFromPdfBlob,
+  };
+})(window);
+`
+  );
 
   zip.file(
     'popup.html',
@@ -123,88 +755,396 @@ export async function exportChromeExtensionZip(
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
-  <div class="app" id="app">
-    <header class="hdr">
+  <div class="shell" id="app">
+    <header class="topbar">
       <div class="brand">
-        <img src="icons/icon-48.png" alt="Icon" class="logo" />
-        <div>
+        <img src="icons/icon-48.png" alt="Logo" class="logo" />
+        <div class="brand-text">
           <h1>Slot Master Pro</h1>
-          <span class="ver">v3.26.0 · Live 2s OTP</span>
+          <span class="ver">v3.26.0</span>
         </div>
       </div>
-      <div class="toggles">
-        <button id="langBtn" class="chip">EN / বাং</button>
-        <button id="themeBtn" class="chip">Light</button>
+      <div class="top-actions">
+        <button id="popoutBtn" type="button" class="chip" title="Open Full Window (Stays open during PDF upload)">↗</button>
+        <button id="powerBtn" type="button" class="chip chip-power on" title="Master ON/OFF">ON</button>
+        <button id="langBtn" type="button" class="chip">EN/বাং</button>
+        <button id="themeBtn" type="button" class="chip">Light</button>
       </div>
     </header>
 
-    <section class="card">
-      <label class="lbl" id="lblProfile">Profile</label>
-      <select id="profileSelect"></select>
-    </section>
+    <nav class="nav-rail" role="tablist" aria-label="Main Menu">
+      <button type="button" class="nav-tab active" data-tab="run" id="tabRun">▶ Run</button>
+      <button type="button" class="nav-tab" data-tab="profiles" id="tabProfiles">👥 Profiles</button>
+      <button type="button" class="nav-tab" data-tab="vault" id="tabVault">🛡 Vault</button>
+      <button type="button" class="nav-tab" data-tab="android" id="tabAndroid">📱 OTP</button>
+      <button type="button" class="nav-tab" data-tab="settings" id="tabSettings">⚙ Settings</button>
+    </nav>
 
-    <section class="card otp-card">
-      <div class="row">
-        <span class="lbl" id="lblPairing">Android OTP Pairing (2s Live)</span>
-        <label class="sync-toggle">
-          <input type="checkbox" id="autoOtpToggle" checked />
-          <span id="lblAutoOtp">Auto</span>
-        </label>
-      </div>
-      <div class="pair-row">
-        <input id="pairingInput" type="text" placeholder="PAIR-XXXX" autocomplete="off" />
-        <button id="savePairingBtn" class="chip chip-emerald">Save</button>
-        <button id="syncNowBtn" class="chip">Sync</button>
-      </div>
-      <div class="otp-live" id="otpLiveBox">
-        <div class="otp-meta">
-          <span class="dot" id="otpDot"></span>
-          <span id="otpStatusText">Listening every 2s...</span>
+    <div id="powerBanner" class="power-banner hidden">
+      <span id="powerBannerText">Extension is OFF. Turn ON to run automation & OTP sync.</span>
+      <button id="powerResumeBtn" type="button" class="chip chip-emerald">Turn ON</button>
+    </div>
+
+    <div id="windowGuideBanner" class="guide-banner hidden">
+      <span id="windowGuideText">Full Window Mode active — click the highlighted button to choose your file without closing.</span>
+      <button id="dismissGuideBtn" type="button" class="chip">✕</button>
+    </div>
+
+    <main class="content" id="mainScroll">
+      <!-- TAB 1: RUN -->
+      <section class="panel active" id="panel-run">
+        <div class="card">
+          <div class="row">
+            <label class="lbl" id="lblActiveProfile" for="profileSelect">Active Profile</label>
+            <div class="btn-group">
+              <button id="openIvacBtn" type="button" class="chip">Open IVAC</button>
+              <button id="fillPageBtn" type="button" class="chip chip-emerald">Fill Form</button>
+            </div>
+          </div>
+          <select id="profileSelect"></select>
+          <div class="meta-line" id="profileMeta">Ready</div>
         </div>
-        <div class="otp-code-row" id="otpCodeRow" style="display:none;">
-          <strong id="otpCodeVal">------</strong>
-          <div class="otp-actions">
-            <button id="copyOtpBtn" class="chip">Copy</button>
-            <button id="fillOtpBtn" class="chip chip-emerald">Fill Tab</button>
+
+        <div class="card">
+          <div class="row">
+            <span class="lbl" id="lblPortalConn">IVAC Portal Tab</span>
+            <span class="status-pill" id="portalConnBadge">Checking...</span>
+          </div>
+          <div class="row mt-6">
+            <span class="lbl" id="lblStage">Status</span>
+            <strong id="stageText" class="stage-val">Idle · Ready</strong>
+          </div>
+          <div class="bar" id="segBar"></div>
+          <div class="controls mt-8">
+            <button id="startBtn" type="button" class="btn btn-run">START</button>
+            <button id="pauseBtn" type="button" class="btn btn-pause">PAUSE</button>
+            <button id="stopBtn" type="button" class="btn btn-stop">STOP</button>
           </div>
         </div>
-      </div>
-    </section>
 
-    <section class="card stage-box">
-      <div class="row">
-        <span class="lbl" id="lblStage">Stage</span>
-        <strong id="stageText">Slot round-robin</strong>
-      </div>
-      <div class="bar" id="segBar"></div>
-    </section>
+        <div class="metrics">
+          <div class="kpi"><span id="mAttempts">0</span><small id="lblAtt">Attempts</small></div>
+          <div class="kpi"><span id="mCycle">1</span><small id="lblCyc">Cycle</small></div>
+          <div class="kpi"><span id="mDates">0</span><small id="lblDat">Dates</small></div>
+          <div class="kpi"><span id="mNext">2s</span><small id="lblNxt">Interval</small></div>
+        </div>
 
-    <div class="controls">
-      <button id="startBtn" class="btn btn-run">START</button>
-      <button id="pauseBtn" class="btn btn-pause">PAUSE</button>
-      <button id="stopBtn" class="btn btn-stop">STOP</button>
-    </div>
+        <div class="card otp-mini">
+          <div class="row">
+            <div class="otp-meta">
+              <span class="dot" id="runOtpDot"></span>
+              <span id="runOtpStatus">Android OTP Sync active</span>
+            </div>
+            <button id="runSyncOtpBtn" type="button" class="chip">Sync</button>
+          </div>
+          <div class="otp-code-row hidden" id="runOtpRow">
+            <strong id="runOtpVal">------</strong>
+            <div class="btn-group">
+              <button id="runCopyOtpBtn" type="button" class="chip">Copy</button>
+              <button id="runFillOtpBtn" type="button" class="chip chip-emerald">Fill Tab</button>
+            </div>
+          </div>
+        </div>
 
-    <div class="metrics">
-      <div class="kpi"><span id="mAttempts">0</span><small id="lblAtt">Attempts</small></div>
-      <div class="kpi"><span id="mCycle">1</span><small id="lblCyc">Cycle</small></div>
-      <div class="kpi"><span id="mDates">9</span><small id="lblDat">Dates</small></div>
-      <div class="kpi"><span id="mNext">2s</span><small id="lblNxt">Next</small></div>
-    </div>
+        <div class="card">
+          <div class="row">
+            <span class="lbl" id="lblLog">Activity Log</span>
+            <button id="clearLogBtn" type="button" class="chip">Clear</button>
+          </div>
+          <pre id="logBox"></pre>
+        </div>
+      </section>
 
-    <section class="card sound-row">
-      <label><input type="checkbox" id="soundToggle" checked /> <span id="lblSound">Sound</span></label>
-      <input type="range" id="volRange" min="0" max="1" step="0.05" value="0.7" />
-    </section>
+      <!-- TAB 2: PROFILES -->
+      <section class="panel" id="panel-profiles">
+        <div class="row">
+          <span class="section-title" id="lblProfilesHeading">Saved Profiles</span>
+          <button id="addProfileBtn" type="button" class="chip chip-emerald">+ New Profile</button>
+        </div>
 
-    <section class="card">
-      <div class="row">
-        <span class="lbl" id="lblLog">Activity Log</span>
-        <button id="copyCookieBtn" class="chip">Copy Cookies</button>
-      </div>
-      <pre id="logBox"></pre>
-    </section>
+        <div class="search-row">
+          <input type="text" id="profileSearch" placeholder="Search profile, name, BGDR, phone..." autocomplete="off" />
+        </div>
+
+        <!-- Profile Editor (opens right at top so it is always immediately visible) -->
+        <div id="profileEditor" class="card editor-card hidden">
+          <div class="row mb-6">
+            <strong id="editorTitle">Edit Profile</strong>
+            <button id="closeEditorBtn" type="button" class="chip">Close</button>
+          </div>
+          <input type="hidden" id="editId" />
+
+          <!-- Full-width Main Applicant Full Name + Inline PDF #1 Upload (matches Web App) -->
+          <div class="mb-6">
+            <label class="field-lbl" id="lblEdName" for="edName">Main Applicant Full Name</label>
+            <div class="name-pdf-group" id="mainPdfGroup">
+              <input type="text" id="edName" placeholder="Enter name or upload PDF #1" />
+              <button type="button" id="uploadMainPdfBtn" class="inline-pdf-btn" title="Upload Main Person PDF #1 to auto-fill">
+                📄 <span id="lblUploadMainPdf">Upload PDF #1</span>
+              </button>
+              <input type="file" id="mainPdfFileInput" accept=".pdf,application/pdf" class="hidden" />
+            </div>
+            <div class="pdf-feedback hidden" id="mainPdfFeedback"></div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label class="field-lbl" id="lblEdLabel" for="edLabel">Profile Label</label>
+              <input type="text" id="edLabel" placeholder="Person 1" />
+            </div>
+            <div>
+              <label class="field-lbl" id="lblEdDob" for="edDob">Date of Birth</label>
+              <input type="date" id="edDob" />
+            </div>
+            <div>
+              <label class="field-lbl" id="lblEdBgdr" for="edBgdr">Webfile / BGDR No</label>
+              <input type="text" id="edBgdr" placeholder="BGDR01234567" />
+            </div>
+            <div>
+              <label class="field-lbl" id="lblEdPassport" for="edPassport">Passport No</label>
+              <input type="text" id="edPassport" placeholder="A01234567" />
+            </div>
+            <div>
+              <label class="field-lbl" id="lblEdEmail" for="edEmail">Email</label>
+              <input type="email" id="edEmail" placeholder="name@gmail.com" />
+            </div>
+            <div>
+              <label class="field-lbl" id="lblEdPhone" for="edPhone">Mobile No (OTP)</label>
+              <input type="tel" id="edPhone" placeholder="017XXXXXXXX" />
+            </div>
+            <div>
+              <label class="field-lbl" id="lblEdMission" for="edMission">Indian Mission</label>
+              <select id="edMission"></select>
+            </div>
+            <div>
+              <label class="field-lbl" id="lblEdCenter" for="edCenter">IVAC Center</label>
+              <select id="edCenter"></select>
+            </div>
+            <div>
+              <label class="field-lbl" id="lblEdVisa" for="edVisa">Visa Category</label>
+              <select id="edVisa"></select>
+            </div>
+            <div>
+              <label class="field-lbl" id="lblEdPayment" for="edPayment">Payment Method</label>
+              <select id="edPayment"></select>
+            </div>
+            <div>
+              <label class="field-lbl" id="lblEdInterval" for="edInterval">Retry Interval (sec)</label>
+              <input type="number" id="edInterval" min="1" max="60" value="2" />
+            </div>
+            <div>
+              <label class="field-lbl" id="lblEdPairing" for="edPairing">Android Pairing Code</label>
+              <input type="text" id="edPairing" placeholder="ABC-123" />
+            </div>
+          </div>
+
+          <div class="mt-6">
+            <label class="field-lbl" id="lblEdDates" for="edDates">Preferred Dates (YYYY-MM-DD)</label>
+            <div class="pair-row mb-4">
+              <input type="date" id="edDatePick" />
+              <button type="button" id="addDatePickBtn" class="chip chip-emerald">+ Add</button>
+            </div>
+            <input type="text" id="edDates" placeholder="2026-12-16, 2026-12-17, 2026-12-20" />
+          </div>
+
+          <!-- 4 Webfile PDF Slots (#1 Main + #2, #3, #4) -->
+          <div class="pdf-section mt-8">
+            <div class="row mb-4">
+              <span class="field-lbl" style="margin:0;" id="lblPdfSection">Webfile PDFs (4 Total: #1 Main + #2, #3, #4)</span>
+              <span class="hint-tag" id="pdfCountBadge">0/4 PDF</span>
+            </div>
+            <div id="pdfNoticeBox" class="pdf-feedback hidden mb-4"></div>
+            <div id="pdfSlotsList" class="stack-xs"></div>
+            <input type="file" id="slotPdfFileInput" accept=".pdf,application/pdf" class="hidden" />
+          </div>
+
+          <div class="row mt-8">
+            <button id="cancelEditorBtn" type="button" class="chip">Cancel</button>
+            <button id="saveProfileBtn" type="button" class="btn btn-run btn-sm">Save Profile</button>
+          </div>
+        </div>
+
+        <div id="profileList" class="stack"></div>
+      </section>
+
+      <!-- TAB 3: VAULT & COOKIES -->
+      <section class="panel" id="panel-vault">
+        <div class="card">
+          <div class="row mb-6">
+            <span class="section-title" id="lblVaultTitle">Payment PIN Vault (Local)</span>
+            <span class="hint-tag" id="vaultCountBadge">0 saved</span>
+          </div>
+          <div class="grid-2">
+            <div>
+              <label class="field-lbl" id="lblVaultProvider" for="vaultProvider">Provider</label>
+              <select id="vaultProvider">
+                <option value="bkash">bKash</option>
+                <option value="nagad">Nagad</option>
+                <option value="rocket">Rocket</option>
+                <option value="upay">Upay</option>
+                <option value="card">Card (Visa/MC)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-lbl" id="lblVaultLabel" for="vaultLabel">Label</label>
+              <input type="text" id="vaultLabel" placeholder="Personal bKash" />
+            </div>
+            <div>
+              <label class="field-lbl" id="lblVaultAcc" for="vaultAccount">Wallet / Mobile / Card No</label>
+              <input type="text" id="vaultAccount" placeholder="017XXXXXXXX" />
+            </div>
+            <div>
+              <label class="field-lbl" id="lblVaultPin" for="vaultPin">PIN / Password</label>
+              <input type="password" id="vaultPin" placeholder="•••••" />
+            </div>
+          </div>
+          <div class="grid-2 mt-6 hidden" id="vaultCardExtras">
+            <div>
+              <label class="field-lbl" id="lblVaultExpiry" for="vaultExpiry">Expiry (MM/YY)</label>
+              <input type="text" id="vaultExpiry" placeholder="12/28" maxlength="7" />
+            </div>
+            <div>
+              <label class="field-lbl" id="lblVaultCvv" for="vaultCvv">CVV / CVC</label>
+              <input type="password" id="vaultCvv" placeholder="•••" maxlength="4" />
+            </div>
+          </div>
+          <div class="row mt-6">
+            <span class="hint" id="lblVaultHint">Stored locally inside Chrome extension storage.</span>
+            <button id="saveVaultBtn" type="button" class="chip chip-emerald">+ Save</button>
+          </div>
+          <div class="meta-line hidden" id="vaultStatusMsg"></div>
+          <div id="vaultList" class="stack mt-8"></div>
+        </div>
+
+        <div class="card">
+          <div class="row mb-6">
+            <span class="section-title" id="lblCookiesTitle">IVAC Session Cookies</span>
+            <span class="hint-tag" id="cookieCountBadge">0 cookies</span>
+          </div>
+          <div class="btn-group wrap">
+            <button id="fetchCookiesBtn" type="button" class="chip">Fetch IVAC</button>
+            <button id="copyCookieBtn" type="button" class="chip chip-emerald">Copy JSON</button>
+            <button id="importCookieBtn" type="button" class="chip">Import Below</button>
+            <button id="clearCookieBtn" type="button" class="chip chip-danger">Clear IVAC</button>
+          </div>
+          <textarea id="cookieTextarea" rows="5" placeholder='Paste JSON cookies here or click "Fetch IVAC" to inspect...'></textarea>
+          <div class="meta-line" id="cookieStatusMsg">Ready</div>
+        </div>
+      </section>
+
+      <!-- TAB 4: ANDROID OTP -->
+      <section class="panel" id="panel-android">
+        <div class="card">
+          <div class="row">
+            <span class="section-title" id="lblPairing">Android OTP Pairing (2s Live)</span>
+            <label class="sync-toggle">
+              <input type="checkbox" id="autoOtpToggle" checked />
+              <span id="lblAutoOtp">Auto Sync</span>
+            </label>
+          </div>
+          <div class="pair-row mt-6">
+            <input id="pairingInput" type="text" placeholder="ABC-123" autocomplete="off" />
+            <button id="genPairBtn" type="button" class="chip">Random</button>
+            <button id="savePairingBtn" type="button" class="chip chip-emerald">Save</button>
+            <button id="syncNowBtn" type="button" class="chip">Sync</button>
+          </div>
+          <div class="otp-live">
+            <div class="otp-meta">
+              <span class="dot" id="otpDot"></span>
+              <span id="otpStatusText">Listening every 2s...</span>
+            </div>
+            <div class="otp-code-row hidden" id="otpCodeRow">
+              <strong id="otpCodeVal">------</strong>
+              <div class="btn-group">
+                <button id="copyOtpBtn" type="button" class="chip">Copy</button>
+                <button id="fillOtpBtn" type="button" class="chip chip-emerald">Fill Tab</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="row">
+            <span class="lbl" id="lblServerToggle">Relay Server URL (Custom SMS App)</span>
+            <button id="testRelayBtn" type="button" class="chip chip-emerald">Test</button>
+          </div>
+          <div class="pair-row mt-6">
+            <input id="relayUrlInput" type="text" placeholder="https://..." autocomplete="off" />
+            <button id="copyPushApiBtn" type="button" class="chip">Copy API</button>
+          </div>
+          <div class="meta-line mono" id="pushEndpointPreview">POST /api/otp/push</div>
+        </div>
+
+        <div class="card">
+          <div class="row">
+            <span class="lbl" id="lblManualOtp">Quick Manual OTP Fill (Test / Direct)</span>
+          </div>
+          <div class="pair-row mt-6">
+            <input id="manualOtpInput" type="text" placeholder="Enter 4–8 digit OTP" maxlength="8" />
+            <button id="manualFillOtpBtn" type="button" class="chip chip-emerald">Fill Active Tab</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="row">
+            <span class="lbl" id="lblOtpHist">Recent OTP History</span>
+            <button id="clearOtpHistBtn" type="button" class="chip">Clear</button>
+          </div>
+          <div id="otpHistoryList" class="stack mt-6"></div>
+        </div>
+      </section>
+
+      <!-- TAB 5: SETTINGS -->
+      <section class="panel" id="panel-settings">
+        <div class="card stack-sm">
+          <span class="section-title" id="lblAudioNotif">Audio & Automation Preferences</span>
+          <div class="row">
+            <label class="check-lbl"><input type="checkbox" id="soundToggle" checked /> <span id="lblSound">Alert Sound</span></label>
+            <button id="testSoundBtn" type="button" class="chip">Test Beep</button>
+          </div>
+          <div class="row">
+            <span class="lbl" id="lblVol">Volume</span>
+            <input type="range" id="volRange" min="0" max="1" step="0.05" value="0.7" style="flex:1;max-width:220px;" />
+            <span class="hint-tag" id="volPercent">70%</span>
+          </div>
+          <label class="check-lbl"><input type="checkbox" id="notifToggle" checked /> <span id="lblNotif">Desktop Browser Notifications</span></label>
+          <label class="check-lbl"><input type="checkbox" id="autoFillLoadToggle" /> <span id="lblAutoFillLoad">Auto-Fill Profile when IVAC Page Opens</span></label>
+          <label class="check-lbl"><input type="checkbox" id="hudToggle" checked /> <span id="lblHudToggle">Show Floating Assistant HUD on IVAC Page</span></label>
+        </div>
+
+        <div class="card stack-sm">
+          <div class="row">
+            <span class="section-title" id="lblTgTitle">Telegram Slot Alert Webhook</span>
+            <label class="sync-toggle"><input type="checkbox" id="tgEnabledToggle" /> <span id="lblTgEnable">Enable</span></label>
+          </div>
+          <input type="text" id="tgTokenInput" placeholder="Bot Token (123456:ABC...)" autocomplete="off" />
+          <div class="pair-row">
+            <input type="text" id="tgChatInput" placeholder="Chat ID (e.g. 987654321)" autocomplete="off" />
+            <button id="saveTgBtn" type="button" class="chip">Save</button>
+            <button id="testTgBtn" type="button" class="chip chip-emerald">Test</button>
+          </div>
+          <div class="meta-line" id="tgStatusMsg">Optional instant Telegram alert when slot opens.</div>
+        </div>
+
+        <div class="card stack-sm">
+          <span class="section-title" id="lblBackupTitle">Backup & Restore (JSON)</span>
+          <div class="btn-group wrap">
+            <button id="exportJsonBtn" type="button" class="chip chip-emerald">Export JSON Backup</button>
+            <button id="importJsonBtn" type="button" class="chip">Restore JSON</button>
+            <button id="openOptionsBtn" type="button" class="chip">Full Options</button>
+          </div>
+          <input type="file" id="importJsonFile" accept="application/json,.json" class="hidden" />
+          <div class="meta-line" id="backupStatusMsg">Includes all profiles, pairing code & settings.</div>
+        </div>
+
+        <div class="card dev-card">
+          <div class="dev-name">Developer: মোঃ মনিরুজ্জামান রাসেল</div>
+          <div class="dev-meta">Email: 017rasel@gmail.com · WhatsApp: 01740610375</div>
+        </div>
+      </section>
+    </main>
   </div>
+  <script src="pdfParser.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>
@@ -213,180 +1153,1784 @@ export async function exportChromeExtensionZip(
 
   zip.file(
     'popup.css',
-    `* { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
-body { margin: 0; width: 392px; background: #070e17; color: #f1f5f9; }
+    `* { box-sizing: border-box; font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+body { margin: 0; width: 455px; height: 590px; overflow: hidden; background: #070e17; color: #f1f5f9; }
 html.light body { background: #f8fafc; color: #0f172a; }
-.app { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
-.hdr { display: flex; justify-content: space-between; align-items: center; }
-.brand { display: flex; align-items: center; gap: 8px; }
-.logo { width: 32px; height: 32px; border-radius: 8px; }
-h1 { margin: 0; font-size: 14px; font-weight: 700; }
-.ver { font-size: 11px; color: #34d399; }
-html.light .ver { color: #059669; }
-.toggles { display: flex; gap: 6px; }
-.chip { background: #111c2b; color: #cbd5e1; border: 1px solid #1e293b; border-radius: 999px; padding: 4px 9px; font-size: 11px; font-weight: 600; cursor: pointer; }
-.chip:hover { border-color: #38bdf8; color: #fff; }
+html.standalone-mode body { width: 100%; height: 100vh; }
+.hidden { display: none !important; }
+.shell { display: flex; flex-direction: column; height: 590px; width: 455px; }
+html.standalone-mode .shell { width: 100%; max-width: 680px; height: 100vh; margin: 0 auto; }
+
+.topbar { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px 8px; background: #0a1423; border-bottom: 1px solid #1e293b; flex-shrink: 0; }
+html.light .topbar { background: #ffffff; border-color: #e2e8f0; }
+.brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.logo { width: 28px; height: 28px; border-radius: 7px; flex-shrink: 0; }
+.brand-text { display: flex; align-items: baseline; gap: 6px; }
+h1 { margin: 0; font-size: 14px; font-weight: 800; letter-spacing: -0.2px; }
+.ver { font-size: 10px; font-weight: 700; color: #34d399; background: rgba(16,185,129,.12); padding: 1px 6px; border-radius: 999px; }
+html.light .ver { color: #059669; background: #ecfdf5; }
+.top-actions { display: flex; align-items: center; gap: 5px; }
+
+.nav-rail { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; padding: 7px 10px; background: #091220; border-bottom: 1px solid #1e293b; flex-shrink: 0; }
+html.light .nav-rail { background: #f1f5f9; border-color: #e2e8f0; }
+.nav-tab { border: 1px solid transparent; background: transparent; color: #94a3b8; border-radius: 8px; padding: 6px 3px; font-size: 11px; font-weight: 700; cursor: pointer; white-space: nowrap; text-align: center; transition: all .15s ease; }
+.nav-tab:hover { background: rgba(148,163,184,.12); color: #f8fafc; }
+html.light .nav-tab { color: #475569; }
+html.light .nav-tab:hover { background: #e2e8f0; color: #0f172a; }
+.nav-tab.active { background: linear-gradient(90deg, #059669, #0891b2); color: #ffffff; border-color: #34d399; box-shadow: 0 2px 8px rgba(16,185,129,.25); }
+
+.power-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; background: rgba(244,63,94,.16); border-bottom: 1px solid rgba(244,63,94,.4); font-size: 11px; color: #fda4af; flex-shrink: 0; }
+html.light .power-banner { background: #fff1f2; color: #be123c; }
+.guide-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; background: rgba(16,185,129,.16); border-bottom: 1px solid rgba(16,185,129,.45); font-size: 11px; color: #a7f3d0; flex-shrink: 0; }
+html.light .guide-banner { background: #ecfdf5; color: #047857; }
+
+.content { flex: 1; overflow-y: auto; padding: 10px 12px 14px; }
+.panel { display: none; flex-direction: column; gap: 9px; }
+.panel.active { display: flex; }
+
+.card { background: #0d1726; border: 1px solid #1e293b; border-radius: 10px; padding: 10px; }
+html.light .card { background: #ffffff; border-color: #e2e8f0; }
+.editor-card { border-color: #10b981; }
+.section-title { font-size: 12px; font-weight: 700; color: #e2e8f0; }
+html.light .section-title { color: #0f172a; }
+.lbl { font-size: 11px; color: #94a3b8; font-weight: 600; }
+html.light .lbl { color: #475569; }
+.field-lbl { display: block; font-size: 10px; color: #94a3b8; font-weight: 600; margin-bottom: 3px; }
+html.light .field-lbl { color: #475569; }
+.meta-line { margin-top: 5px; font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html.light .meta-line { color: #475569; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; }
+.hint { font-size: 10px; color: #64748b; }
+.hint-tag { font-size: 10px; font-weight: 700; color: #38bdf8; background: rgba(56,189,248,.12); padding: 2px 7px; border-radius: 999px; }
+html.light .hint-tag { color: #0369a1; background: #e0f2fe; }
+.stage-val { font-size: 12px; color: #34d399; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html.light .stage-val { color: #059669; }
+
+.row { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.btn-group { display: flex; align-items: center; gap: 5px; }
+.wrap { flex-wrap: wrap; }
+.stack { display: flex; flex-direction: column; gap: 7px; }
+.stack-sm { display: flex; flex-direction: column; gap: 7px; }
+.stack-xs { display: flex; flex-direction: column; gap: 5px; }
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.mt-6 { margin-top: 6px; }
+.mt-8 { margin-top: 8px; }
+.mb-4 { margin-bottom: 4px; }
+.mb-6 { margin-bottom: 6px; }
+
+select, input[type="text"], input[type="email"], input[type="tel"], input[type="date"], input[type="password"], input[type="number"], textarea {
+  width: 100%; padding: 6px 8px; border-radius: 7px;
+  background: #070e17; color: #f8fafc; border: 1px solid #334155; font-size: 12px;
+  color-scheme: dark;
+}
+textarea { font-family: ui-monospace, monospace; font-size: 10px; margin-top: 7px; resize: vertical; }
+html.light select, html.light input[type="text"], html.light input[type="email"], html.light input[type="tel"], html.light input[type="date"], html.light input[type="password"], html.light input[type="number"], html.light textarea {
+  background: #f8fafc; color: #0f172a; border-color: #cbd5e1; color-scheme: light;
+}
+#profileSelect { margin-top: 5px; }
+.pair-row { display: flex; align-items: center; gap: 5px; }
+.pair-row input { flex: 1; font-family: ui-monospace, monospace; font-weight: 700; }
+
+/* Inline Name + PDF #1 Upload Input Group (Matches Web App) */
+.name-pdf-group {
+  display: flex; align-items: stretch; border-radius: 8px;
+  border: 1px solid #334155; background: #070e17; overflow: hidden;
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.name-pdf-group:focus-within { border-color: #10b981; box-shadow: 0 0 0 2px rgba(16,185,129,.2); }
+html.light .name-pdf-group { background: #f8fafc; border-color: #cbd5e1; }
+.name-pdf-group input[type="text"] {
+  flex: 1; min-width: 0; border: none !important; border-radius: 0 !important;
+  background: transparent !important; padding: 7px 9px; outline: none;
+}
+.inline-pdf-btn {
+  flex-shrink: 0; display: inline-flex; align-items: center; gap: 5px;
+  border: none; border-left: 1px solid #334155; padding: 0 10px;
+  background: rgba(16,185,129,.16); color: #34d399;
+  font-size: 11px; font-weight: 700; cursor: pointer; white-space: nowrap;
+  transition: background .15s ease, color .15s ease;
+}
+.inline-pdf-btn:hover { background: #10b981; color: #04130e; }
+html.light .inline-pdf-btn { border-left-color: #cbd5e1; background: #ecfdf5; color: #047857; }
+html.light .inline-pdf-btn:hover { background: #059669; color: #ffffff; }
+.pulse-highlight {
+  animation: pulseGlow 1.2s ease-in-out infinite;
+  box-shadow: 0 0 0 2px #10b981;
+}
+@keyframes pulseGlow {
+  0%, 100% { box-shadow: 0 0 0 2px rgba(16,185,129,.85); }
+  50% { box-shadow: 0 0 0 5px rgba(16,185,129,.25); }
+}
+
+.pdf-feedback {
+  margin-top: 4px; font-size: 10px; font-weight: 600; padding: 4px 8px;
+  border-radius: 6px; border: 1px solid rgba(16,185,129,.35);
+  background: rgba(16,185,129,.1); color: #34d399;
+}
+.pdf-feedback.warn { border-color: rgba(245,158,11,.4); background: rgba(245,158,11,.12); color: #fbbf24; }
+.pdf-feedback.err { border-color: rgba(244,63,94,.4); background: rgba(244,63,94,.12); color: #fb7185; }
+html.light .pdf-feedback { background: #ecfdf5; color: #047857; }
+html.light .pdf-feedback.warn { background: #fef3c7; color: #b45309; }
+html.light .pdf-feedback.err { background: #fff1f2; color: #be123c; }
+
+.pdf-section {
+  border-top: 1px solid #1e293b; padding-top: 8px;
+}
+html.light .pdf-section { border-top-color: #e2e8f0; }
+.pdf-slot {
+  background: #070e17; border: 1px solid #1e293b; border-radius: 8px;
+  padding: 7px 8px; display: flex; flex-direction: column; gap: 4px;
+}
+.pdf-slot.main-slot { border-color: rgba(16,185,129,.45); }
+html.light .pdf-slot { background: #f8fafc; border-color: #e2e8f0; }
+.pdf-slot-name { font-size: 11px; font-weight: 700; }
+.pdf-slot-meta { font-size: 10px; color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html.light .pdf-slot-meta { color: #475569; }
+
+.chip { background: #111c2b; color: #cbd5e1; border: 1px solid #263448; border-radius: 999px; padding: 4px 9px; font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.chip-xs { padding: 2px 7px; font-size: 10px; }
+.chip:hover { border-color: #38bdf8; color: #ffffff; }
 .chip-emerald { background: rgba(16,185,129,.18); border-color: rgba(16,185,129,.55); color: #34d399; }
 .chip-emerald:hover { background: #10b981; color: #04130e; }
-html.light .chip { background: #fff; color: #334155; border-color: #cbd5e1; }
+.chip-danger { background: rgba(244,63,94,.14); border-color: rgba(244,63,94,.45); color: #fb7185; }
+.chip-danger:hover { background: #f43f5e; color: #fff; }
+.chip-power.on { background: rgba(16,185,129,.2); border-color: #10b981; color: #34d399; }
+.chip-power.off { background: rgba(244,63,94,.2); border-color: #f43f5e; color: #fb7185; }
+html.light .chip { background: #ffffff; color: #334155; border-color: #cbd5e1; }
+html.light .chip:hover { border-color: #0284c7; color: #0f172a; }
 html.light .chip-emerald { background: #ecfdf5; border-color: #10b981; color: #047857; }
-.card { background: #0d1624; border: 1px solid #1e293b; border-radius: 10px; padding: 10px; }
-html.light .card { background: #fff; border-color: #e2e8f0; }
-.lbl { font-size: 11px; color: #94a3b8; font-weight: 600; }
-select, input[type="text"] { width: 100%; margin-top: 4px; padding: 6px 8px; border-radius: 7px; background: #070e17; color: inherit; border: 1px solid #334155; font-size: 12px; }
-html.light select, html.light input[type="text"] { background: #f8fafc; border-color: #cbd5e1; }
-.pair-row { display: flex; align-items: center; gap: 6px; margin-top: 5px; }
-.pair-row input[type="text"] { margin-top: 0; font-family: monospace; font-weight: 700; letter-spacing: 0.4px; }
-.sync-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: #34d399; font-weight: 600; cursor: pointer; }
-html.light .sync-toggle { color: #059669; }
-.otp-live { margin-top: 8px; padding: 8px; border-radius: 8px; background: rgba(16,185,129,.08); border: 1px solid rgba(16,185,129,.28); }
-html.light .otp-live { background: #f0fdf4; border-color: #86efac; }
-.otp-meta { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #94a3b8; }
-html.light .otp-meta { color: #475569; }
-.dot { width: 8px; height: 8px; border-radius: 999px; background: #22c55e; flex-shrink: 0; }
-.dot.off { background: #64748b; }
-.otp-code-row { margin-top: 6px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.otp-code-row strong { font-family: monospace; font-size: 18px; letter-spacing: 3px; color: #4ade80; }
-html.light .otp-code-row strong { color: #15803d; }
-.otp-actions { display: flex; gap: 5px; }
-.row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.bar { display: grid; grid-template-columns: repeat(10, 1fr); gap: 4px; margin-top: 8px; }
-.bar div { height: 6px; border-radius: 4px; background: #1e293b; }
-.bar div.on { background: linear-gradient(90deg, #10b981, #06b6d4); }
-.controls { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
-.btn { border-radius: 999px; padding: 9px 6px; font-size: 11px; font-weight: 700; cursor: pointer; border: 1.5px solid transparent; }
+html.light .chip-danger { background: #fff1f2; border-color: #fb7185; color: #be123c; }
+
+.controls { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 7px; }
+.btn { border-radius: 999px; padding: 8px 6px; font-size: 11px; font-weight: 800; cursor: pointer; border: 1.5px solid transparent; }
+.btn-sm { padding: 6px 14px; }
+.btn:active { transform: scale(0.97); }
 .btn-run { background: linear-gradient(90deg, #059669, #0d9488); color: #fff; border-color: #34d399; }
 .btn-pause { background: rgba(245,158,11,.15); color: #fbbf24; border-color: #f59e0b; }
 .btn-stop { background: rgba(244,63,94,.16); color: #fb7185; border-color: #f43f5e; }
+html.light .btn-pause { color: #b45309; }
+html.light .btn-stop { color: #be123c; }
+
+.status-pill { font-size: 10px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: #1e293b; color: #94a3b8; }
+.status-pill.ok { background: rgba(16,185,129,.18); color: #34d399; }
+.status-pill.warn { background: rgba(245,158,11,.18); color: #fbbf24; }
+html.light .status-pill.ok { background: #dcfce7; color: #15803d; }
+html.light .status-pill.warn { background: #fef3c7; color: #b45309; }
+
+.bar { display: grid; grid-template-columns: repeat(10, 1fr); gap: 4px; margin-top: 7px; }
+.bar div { height: 6px; border-radius: 4px; background: #1e293b; }
+html.light .bar div { background: #e2e8f0; }
+.bar div.on { background: linear-gradient(90deg, #10b981, #06b6d4); }
+.bar div.paused { background: #f59e0b; }
+.bar div.stopped { background: #f43f5e; }
+
 .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-.kpi { background: #0d1624; border: 1px solid #1e293b; border-radius: 8px; padding: 8px 4px; text-align: center; }
-html.light .kpi { background: #fff; border-color: #e2e8f0; }
-.kpi span { display: block; font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.kpi { background: #0d1726; border: 1px solid #1e293b; border-radius: 8px; padding: 7px 4px; text-align: center; }
+html.light .kpi { background: #ffffff; border-color: #e2e8f0; }
+.kpi span { display: block; font-size: 15px; font-weight: 800; font-variant-numeric: tabular-nums; }
 .kpi small { font-size: 10px; color: #94a3b8; }
-.sound-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 12px; }
-pre { margin: 8px 0 0; max-height: 96px; overflow: auto; font-size: 10px; font-family: monospace; color: #94a3b8; white-space: pre-wrap; }
+
+.otp-mini { border-color: rgba(16,185,129,.35); }
+.otp-live { margin-top: 8px; padding: 8px; border-radius: 8px; background: rgba(16,185,129,.08); border: 1px solid rgba(16,185,129,.3); }
+html.light .otp-live { background: #f0fdf4; border-color: #86efac; }
+.otp-meta { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #cbd5e1; min-width: 0; }
+html.light .otp-meta { color: #334155; }
+.dot { width: 8px; height: 8px; border-radius: 999px; background: #22c55e; flex-shrink: 0; }
+.dot.warn { background: #f59e0b; }
+.dot.err { background: #f43f5e; }
+.dot.off { background: #64748b; }
+.otp-code-row { margin-top: 6px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.otp-code-row strong { font-family: ui-monospace, monospace; font-size: 18px; letter-spacing: 3px; color: #4ade80; }
+html.light .otp-code-row strong { color: #15803d; }
+
+pre { margin: 6px 0 0; max-height: 92px; overflow: auto; font-size: 10px; font-family: ui-monospace, monospace; color: #94a3b8; white-space: pre-wrap; line-height: 1.45; }
+html.light pre { color: #475569; }
+
+.item-card { background: #0d1726; border: 1px solid #1e293b; border-radius: 9px; padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; }
+.item-card.active-card { border-color: #10b981; box-shadow: 0 0 0 1px rgba(16,185,129,.35); }
+html.light .item-card { background: #ffffff; border-color: #e2e8f0; }
+.item-title { font-size: 12px; font-weight: 700; }
+.item-sub { font-size: 10px; color: #94a3b8; }
+html.light .item-sub { color: #475569; }
+
+.sync-toggle, .check-lbl { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 600; cursor: pointer; }
+.dev-card { text-align: center; }
+.dev-name { font-size: 12px; font-weight: 700; color: #34d399; }
+html.light .dev-name { color: #059669; }
+.dev-meta { font-size: 10px; color: #94a3b8; margin-top: 3px; }
 `
   );
 
   zip.file(
     'popup.js',
-    `let lang = 'en';
-let status = 'idle';
-let attempts = 0;
-let cycle = 1;
-let soundEnabled = true;
-let volume = 0.7;
-let loadedProfiles = [];
-let latestOtpRecord = null;
-let popupPollTimer = null;
-
-const segBar = document.getElementById('segBar');
-for (let i = 0; i < 10; i++) {
-  const d = document.createElement('div');
-  if (i < 3) d.className = 'on';
-  segBar.appendChild(d);
+    `// Slot Master Pro 3.26.0 — Complete 5-Tab Extension Popup Controller
+const urlParams = new URLSearchParams(window.location.search);
+const isStandaloneWindow = urlParams.get('mode') === 'window' || urlParams.get('mode') === 'tab';
+if (isStandaloneWindow) {
+  document.documentElement.classList.add('standalone-mode');
 }
 
-function log(msg) {
-  const box = document.getElementById('logBox');
-  const t = new Date().toLocaleTimeString();
-  box.textContent = \`[\${t}] \${msg}\\n\` + box.textContent;
+let activeTab = 'run';
+let lang = 'en';
+let appEnabled = true;
+let ivacState = 'idle';
+let attempts = 0;
+let cycle = 1;
+let stageLabel = 'Idle · Ready';
+let soundEnabled = true;
+let volume = 0.7;
+let notifEnabled = true;
+let autoFillOnLoad = false;
+let showFloatingHud = true;
+
+let catalog = { missions: [], visaCategories: [], paymentProviders: [] };
+let profiles = [];
+let activeProfileId = '';
+let vaultItems = [];
+let otpHistory = [];
+let latestOtpRecord = null;
+let relayStatus = 'idle';
+let relayError = '';
+let relayBaseUrl = '';
+let popupPollTimer = null;
+let revealedVaultIds = new Set();
+let editorWebfiles = [];
+let pendingPdfSlotIndex = 0;
+let profileSearchTerm = '';
+
+function $(id) {
+  return document.getElementById(id);
+}
+
+function sendMsg(payload) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage(payload, (resp) => {
+        if (chrome.runtime.lastError) {
+          resolve({ ok: false, error: chrome.runtime.lastError.message });
+          return;
+        }
+        resolve(resp || { ok: true });
+      });
+    } catch (err) {
+      resolve({ ok: false, error: String(err) });
+    }
+  });
+}
+
+function genPairingCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < 6; i++) out += chars[Math.floor(Math.random() * chars.length)];
+  return out.slice(0, 3) + '-' + out.slice(3);
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+function createEmptyWebfiles() {
+  return [0, 1, 2, 3].map((idx) => ({
+    slotIndex: idx,
+    fileId: null,
+    fileName: null,
+    fileSize: 0,
+    fileHash: null,
+    extractedName: '',
+    extractedBgdr: '',
+  }));
+}
+
+function normalizeWebfiles(list) {
+  const base = createEmptyWebfiles();
+  if (!Array.isArray(list)) return base;
+  return base.map((slot) => {
+    const found = list.find((x) => x && Number(x.slotIndex) === slot.slotIndex);
+    return found
+      ? {
+          slotIndex: slot.slotIndex,
+          fileId: found.fileId || null,
+          fileName: found.fileName || null,
+          fileSize: Number(found.fileSize || 0),
+          fileHash: found.fileHash || null,
+          extractedName: found.extractedName || '',
+          extractedBgdr: found.extractedBgdr || '',
+        }
+      : slot;
+  });
+}
+
+// ---- IndexedDB Local PDF Binary Store ----
+const PDF_DB_NAME = 'slot_master_ext_pdfs';
+const PDF_STORE_NAME = 'pdfs';
+
+function openPdfDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(PDF_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(PDF_STORE_NAME)) {
+        db.createObjectStore(PDF_STORE_NAME, { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function savePdfBlob(id, file) {
+  const db = await openPdfDb();
+  const ab = await file.arrayBuffer();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(PDF_STORE_NAME, 'readwrite');
+    tx.objectStore(PDF_STORE_NAME).put({
+      id,
+      name: file.name || 'webfile.pdf',
+      type: file.type || 'application/pdf',
+      size: file.size || ab.byteLength,
+      buffer: ab,
+      savedAt: Date.now(),
+    });
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function getPdfRecord(id) {
+  if (!id) return null;
+  const db = await openPdfDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(PDF_STORE_NAME, 'readonly');
+    const req = tx.objectStore(PDF_STORE_NAME).get(id);
+    req.onsuccess = () => {
+      const rec = req.result;
+      if (!rec || !rec.buffer) {
+        resolve(null);
+        return;
+      }
+      resolve({
+        ...rec,
+        blob: new Blob([rec.buffer], { type: rec.type || 'application/pdf' }),
+      });
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function deletePdfRecord(id) {
+  if (!id) return;
+  try {
+    const db = await openPdfDb();
+    await new Promise((resolve) => {
+      const tx = db.transaction(PDF_STORE_NAME, 'readwrite');
+      tx.objectStore(PDF_STORE_NAME).delete(id);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    });
+  } catch (_e) {}
+}
+
+function arrayBufferToBase64(ab) {
+  const bytes = new Uint8Array(ab);
+  let binary = '';
+  const chunk = 8192;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+// ---- Persistent Popout Window Helper (prevents Chrome from closing popup during OS File Picker) ----
+function collectEditorDraft() {
+  const editorOpen = !$('profileEditor').classList.contains('hidden');
+  if (!editorOpen) return null;
+  return {
+    id: $('editId').value.trim(),
+    label: $('edLabel').value,
+    applicantName: $('edName').value,
+    dateOfBirth: $('edDob').value,
+    bgdrNo: $('edBgdr').value,
+    passportNo: $('edPassport').value,
+    email: $('edEmail').value,
+    phone: $('edPhone').value,
+    missionId: $('edMission').value,
+    centerId: $('edCenter').value,
+    visaCategory: $('edVisa').value,
+    paymentProvider: $('edPayment').value,
+    retryIntervalSec: $('edInterval').value,
+    androidPairingCode: $('edPairing').value,
+    preferredDatesText: $('edDates').value,
+    webfiles: editorWebfiles,
+  };
+}
+
+async function openStandaloneWindow(opts) {
+  const draft = collectEditorDraft();
+  if (draft) {
+    await chrome.storage.local.set({ pendingEditorDraft: draft });
+  }
+  const params = new URLSearchParams();
+  params.set('mode', 'window');
+  params.set('tab', opts?.tab || activeTab || 'run');
+  if (opts?.wantPdf !== undefined && opts?.wantPdf !== null) {
+    params.set('wantPdf', String(opts.wantPdf));
+  }
+  if (opts?.wantRestore) {
+    params.set('wantRestore', '1');
+  }
+  const targetUrl = chrome.runtime.getURL('popup.html?' + params.toString());
+  if (chrome.windows && chrome.windows.create) {
+    chrome.windows.create({ url: targetUrl, type: 'popup', width: 510, height: 730 });
+  } else {
+    chrome.tabs.create({ url: targetUrl });
+  }
+  if (!isStandaloneWindow) {
+    window.close();
+  }
+}
+
+const segBar = $('segBar');
+for (let i = 0; i < 10; i++) segBar.appendChild(document.createElement('div'));
+
+function updateProgressBar() {
+  const cells = segBar.children;
+  const filled =
+    ivacState === 'running'
+      ? Math.max(2, (attempts % 10) + 1)
+      : ivacState === 'paused'
+      ? 5
+      : ivacState === 'stopped'
+      ? 2
+      : 1;
+  for (let i = 0; i < cells.length; i++) {
+    cells[i].className =
+      i < filled
+        ? ivacState === 'paused'
+          ? 'paused'
+          : ivacState === 'stopped'
+          ? 'stopped'
+          : 'on'
+        : '';
+  }
 }
 
 let sharedAudioCtx = null;
 function beep(count) {
   if (!soundEnabled) return;
-  if (!sharedAudioCtx) {
-    sharedAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  try {
+    if (!sharedAudioCtx) {
+      sharedAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    if (sharedAudioCtx.state === 'suspended') sharedAudioCtx.resume().catch(() => {});
+    const notes = [784, 988, 1175, 1568];
+    const total = Math.max(1, Math.min(notes.length, count));
+    for (let i = 0; i < total; i++) {
+      const start = sharedAudioCtx.currentTime + i * 0.1;
+      const osc = sharedAudioCtx.createOscillator();
+      const g = sharedAudioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(notes[i], start);
+      g.gain.setValueAtTime(0.001, start);
+      g.gain.linearRampToValueAtTime(Math.max(0.01, volume * 0.35), start + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, start + 0.25);
+      osc.connect(g);
+      g.connect(sharedAudioCtx.destination);
+      osc.start(start);
+      osc.stop(start + 0.27);
+    }
+  } catch (_e) {}
+}
+
+function renderLogs(logs) {
+  const box = $('logBox');
+  if (!Array.isArray(logs) || logs.length === 0) {
+    box.textContent =
+      lang === 'en'
+        ? 'Ready. Open payment.ivacbd.com and click START or Fill Form.'
+        : 'প্রস্তুত। payment.ivacbd.com খুলে START অথবা ফর্ম ফিলাপ ক্লিক করুন।';
+    return;
   }
-  if (sharedAudioCtx.state === 'suspended') sharedAudioCtx.resume().catch(() => {});
-  const notes = [784, 988, 1175, 1568];
-  const total = Math.max(1, Math.min(notes.length, count));
-  for (let i = 0; i < total; i++) {
-    const start = sharedAudioCtx.currentTime + i * 0.11;
-    const osc = sharedAudioCtx.createOscillator();
-    const g = sharedAudioCtx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(notes[i], start);
-    g.gain.setValueAtTime(0.001, start);
-    g.gain.linearRampToValueAtTime(Math.max(0.01, volume * 0.35), start + 0.015);
-    g.gain.exponentialRampToValueAtTime(0.001, start + 0.28);
-    osc.connect(g); g.connect(sharedAudioCtx.destination);
-    osc.start(start);
-    osc.stop(start + 0.3);
+  box.textContent = logs.slice(0, 35).join('\\n');
+}
+
+async function appendLog(msg) {
+  const line = \`[\${new Date().toLocaleTimeString()}] \${msg}\`;
+  const store = await chrome.storage.local.get(['activityLogs']);
+  const next = [line, ...(Array.isArray(store.activityLogs) ? store.activityLogs : [])].slice(0, 45);
+  await chrome.storage.local.set({ activityLogs: next });
+  renderLogs(next);
+}
+
+function switchTab(tabId) {
+  activeTab = tabId;
+  document.querySelectorAll('.nav-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === tabId);
+  });
+  document.querySelectorAll('.panel').forEach((panel) => {
+    panel.classList.toggle('active', panel.id === 'panel-' + tabId);
+  });
+  chrome.storage.local.set({ lastPopupTab: tabId });
+  if (tabId === 'vault') refreshCookieCount();
+  if (tabId === 'run') refreshPortalStatus();
+}
+
+document.querySelectorAll('.nav-tab').forEach((btn) => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+});
+
+function getActiveProfile() {
+  return profiles.find((p) => p.id === activeProfileId) || profiles[0] || null;
+}
+
+function getMissionObj(missionId) {
+  return (catalog.missions || []).find((m) => m.id === missionId) || (catalog.missions || [])[0] || null;
+}
+
+function getCenterName(missionId, centerId) {
+  const m = getMissionObj(missionId);
+  const c = m?.centers?.find((x) => x.id === centerId);
+  return c ? (lang === 'bn' ? c.nameBn : c.nameEn) : centerId || '';
+}
+
+function countAttachedPdfs(webfiles) {
+  if (!Array.isArray(webfiles)) return 0;
+  return webfiles.filter((w) => w && (w.fileId || w.fileName)).length;
+}
+
+function showMainPdfFeedback(text, kind) {
+  const box = $('mainPdfFeedback');
+  if (!text) {
+    box.classList.add('hidden');
+    return;
+  }
+  box.textContent = text;
+  box.className = 'pdf-feedback' + (kind === 'err' ? ' err' : kind === 'warn' ? ' warn' : '');
+}
+
+function showPdfNotice(text, kind) {
+  const box = $('pdfNoticeBox');
+  if (!text) {
+    box.classList.add('hidden');
+    return;
+  }
+  box.textContent = text;
+  box.className = 'pdf-feedback mb-4' + (kind === 'err' ? ' err' : kind === 'warn' ? ' warn' : '');
+}
+
+function renderProfileDropdown() {
+  const sel = $('profileSelect');
+  sel.innerHTML = '';
+  profiles.forEach((p) => {
+    const opt = document.createElement('option');
+    opt.value = p.id;
+    opt.textContent = p.applicantName ? \`\${p.label} · \${p.applicantName}\` : p.label;
+    sel.appendChild(opt);
+  });
+  const active = getActiveProfile();
+  if (active) {
+    sel.value = active.id;
+    activeProfileId = active.id;
+    const datesCount = Array.isArray(active.preferredDates) ? active.preferredDates.length : 0;
+    const pdfCount = countAttachedPdfs(active.webfiles);
+    $('mDates').textContent = String(datesCount);
+    $('mNext').textContent = \`\${active.retryIntervalSec || 2}s\`;
+    $('profileMeta').textContent = \`\${getCenterName(active.missionId, active.centerId) || active.centerName || active.missionId} · \${active.visaCategory || 'medical'} · \${(active.paymentProvider || 'bkash').toUpperCase()} · \${pdfCount}/4 PDF\${active.bgdrNo ? ' · ' + active.bgdrNo : ''}\`;
+  } else {
+    $('profileMeta').textContent = lang === 'en' ? 'No profile yet — create one in Profiles tab' : 'কোনো প্রোফাইল নেই — প্রোফাইল ট্যাবে তৈরি করুন';
   }
 }
 
-function renderOtpCard(rec, autoOn) {
-  const dot = document.getElementById('otpDot');
-  const txt = document.getElementById('otpStatusText');
-  const row = document.getElementById('otpCodeRow');
-  const val = document.getElementById('otpCodeVal');
-  dot.className = autoOn ? 'dot' : 'dot off';
+function renderProfileList() {
+  const wrap = $('profileList');
+  wrap.innerHTML = '';
+  const q = profileSearchTerm.trim().toLowerCase();
+  const visible = q
+    ? profiles.filter((p) => {
+        const hay = [
+          p.label,
+          p.applicantName,
+          p.bgdrNo,
+          p.passportNo,
+          p.phone,
+          p.email,
+          p.missionName,
+          p.centerName,
+        ]
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(q);
+      })
+    : profiles;
+
+  if (visible.length === 0) {
+    wrap.innerHTML = \`<div class="card meta-line">\${lang === 'en' ? 'No matching profiles found.' : 'কোনো প্রোফাইল পাওয়া যায়নি।'}</div>\`;
+    return;
+  }
+
+  visible.forEach((p) => {
+    const isAct = p.id === activeProfileId;
+    const pdfCount = countAttachedPdfs(p.webfiles);
+    const card = document.createElement('div');
+    card.className = 'item-card' + (isAct ? ' active-card' : '');
+    const titleRow = document.createElement('div');
+    titleRow.className = 'row';
+    const titleSpan = document.createElement('div');
+    titleSpan.className = 'item-title';
+    titleSpan.textContent = \`\${p.label}\${p.applicantName ? ' — ' + p.applicantName : ''}\`;
+    const badge = document.createElement('span');
+    badge.className = 'status-pill ' + (isAct ? 'ok' : '');
+    badge.textContent = isAct ? (lang === 'en' ? 'ACTIVE' : 'সক্রিয়') : (p.paymentProvider || 'bkash').toUpperCase();
+    titleRow.appendChild(titleSpan);
+    titleRow.appendChild(badge);
+
+    const sub = document.createElement('div');
+    sub.className = 'item-sub';
+    sub.textContent = \`\${getCenterName(p.missionId, p.centerId) || p.centerName || p.missionId} · \${p.visaCategory || 'medical'} · \${pdfCount}/4 PDF · \${p.bgdrNo || p.phone || (lang === 'en' ? 'No BGDR' : 'BGDR নেই')}\`;
+
+    const actions = document.createElement('div');
+    actions.className = 'btn-group wrap';
+
+    const btnUse = document.createElement('button');
+    btnUse.type = 'button';
+    btnUse.className = 'chip chip-emerald';
+    btnUse.textContent = lang === 'en' ? 'Use' : 'সিলেক্ট';
+    btnUse.addEventListener('click', async () => {
+      activeProfileId = p.id;
+      await chrome.storage.local.set({ activeProfileId: p.id, activeProfile: p });
+      renderProfileDropdown();
+      renderProfileList();
+      if (p.androidPairingCode) await applyPairingCode(p.androidPairingCode, true);
+      await sendMsg({ type: 'SYNC_PROFILE_TO_TABS', profile: p });
+      switchTab('run');
+    });
+
+    const btnEdit = document.createElement('button');
+    btnEdit.type = 'button';
+    btnEdit.className = 'chip';
+    btnEdit.textContent = lang === 'en' ? 'Edit' : 'এডিট';
+    btnEdit.addEventListener('click', () => openProfileEditor(p));
+
+    const btnClone = document.createElement('button');
+    btnClone.type = 'button';
+    btnClone.className = 'chip';
+    btnClone.textContent = lang === 'en' ? 'Clone' : 'কপি';
+    btnClone.addEventListener('click', async () => {
+      const copy = {
+        ...p,
+        id: 'profile-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+        label: p.label + ' (Copy)',
+        androidPairingCode: genPairingCode(),
+        webfiles: createEmptyWebfiles(),
+      };
+      profiles.push(copy);
+      await persistProfiles();
+      renderProfileDropdown();
+      renderProfileList();
+      await appendLog(\`Cloned profile: \${copy.label}\`);
+    });
+
+    const btnDel = document.createElement('button');
+    btnDel.type = 'button';
+    btnDel.className = 'chip chip-danger';
+    btnDel.textContent = lang === 'en' ? 'Del' : 'মুছুন';
+    btnDel.addEventListener('click', async () => {
+      if (profiles.length <= 1) return;
+      for (const w of p.webfiles || []) {
+        if (w?.fileId) await deletePdfRecord(w.fileId);
+      }
+      profiles = profiles.filter((x) => x.id !== p.id);
+      if (activeProfileId === p.id) activeProfileId = profiles[0]?.id || '';
+      await persistProfiles();
+      renderProfileDropdown();
+      renderProfileList();
+    });
+
+    actions.append(btnUse, btnEdit, btnClone, btnDel);
+    card.append(titleRow, sub, actions);
+    wrap.appendChild(card);
+  });
+}
+
+async function persistProfiles() {
+  const act = getActiveProfile();
+  await chrome.storage.local.set({
+    savedProfiles: profiles,
+    activeProfileId: act?.id || '',
+    activeProfile: act || null,
+  });
+  if (act) await sendMsg({ type: 'SYNC_PROFILE_TO_TABS', profile: act });
+}
+
+function populateEditorCatalogSelects(selectedMissionId, selectedCenterId) {
+  const mSel = $('edMission');
+  mSel.innerHTML = '';
+  (catalog.missions || []).forEach((m) => {
+    const o = document.createElement('option');
+    o.value = m.id;
+    o.textContent = lang === 'bn' ? m.nameBn : m.nameEn;
+    mSel.appendChild(o);
+  });
+  const mId = selectedMissionId || catalog.missions?.[0]?.id || 'dhaka';
+  mSel.value = mId;
+
+  const cSel = $('edCenter');
+  cSel.innerHTML = '';
+  const mObj = getMissionObj(mId);
+  (mObj?.centers || []).forEach((c) => {
+    const o = document.createElement('option');
+    o.value = c.id;
+    o.textContent = lang === 'bn' ? c.nameBn : c.nameEn;
+    cSel.appendChild(o);
+  });
+  if (selectedCenterId) cSel.value = selectedCenterId;
+
+  const vSel = $('edVisa');
+  vSel.innerHTML = '';
+  (catalog.visaCategories || []).forEach((v) => {
+    const o = document.createElement('option');
+    o.value = v.id;
+    o.textContent = lang === 'bn' ? v.nameBn : v.nameEn;
+    vSel.appendChild(o);
+  });
+
+  const pSel = $('edPayment');
+  pSel.innerHTML = '';
+  (catalog.paymentProviders || []).forEach((pp) => {
+    const o = document.createElement('option');
+    o.value = pp.id;
+    o.textContent = lang === 'bn' ? pp.nameBn : pp.nameEn;
+    pSel.appendChild(o);
+  });
+}
+
+function renderPdfSlots() {
+  const wrap = $('pdfSlotsList');
+  wrap.innerHTML = '';
+  const total = countAttachedPdfs(editorWebfiles);
+  $('pdfCountBadge').textContent = \`\${total}/4 PDF\`;
+  const isBn = lang === 'bn';
+
+  editorWebfiles.forEach((slot) => {
+    const num = slot.slotIndex + 1;
+    const isMain = slot.slotIndex === 0;
+    const hasFile = Boolean(slot.fileName);
+    const hasStoredBlob = Boolean(slot.fileId);
+
+    const card = document.createElement('div');
+    card.className = 'pdf-slot' + (isMain ? ' main-slot' : '');
+
+    const head = document.createElement('div');
+    head.className = 'row';
+    const title = document.createElement('span');
+    title.className = 'pdf-slot-name';
+    title.textContent = isMain
+      ? (isBn ? \`PDF #1 (মেইন পারসন)\` : \`PDF #1 (Main Person)\`)
+      : (isBn ? \`PDF #\${num} (অতিরিক্ত আবেদনকারী)\` : \`PDF #\${num} (Additional)\`);
+
+    const upBtn = document.createElement('button');
+    upBtn.type = 'button';
+    upBtn.id = 'uploadSlotPdfBtn_' + slot.slotIndex;
+    upBtn.className = 'chip chip-xs chip-emerald';
+    upBtn.textContent = hasFile
+      ? (isBn ? 'পরিবর্তন' : 'Replace')
+      : (isBn ? '📄 আপলোড' : '📄 Upload');
+    upBtn.addEventListener('click', () => triggerPdfPickForSlot(slot.slotIndex));
+
+    head.append(title, upBtn);
+
+    const meta = document.createElement('div');
+    meta.className = 'pdf-slot-meta mono';
+    if (hasFile) {
+      const sizeStr = slot.fileSize > 0 ? ' · ' + formatBytes(slot.fileSize) : '';
+      const infoStr = slot.extractedName || slot.extractedBgdr
+        ? \` · \${[slot.extractedName, slot.extractedBgdr].filter(Boolean).join(' / ')}\`
+        : '';
+      meta.textContent = slot.fileName + sizeStr + infoStr;
+    } else {
+      meta.textContent = isMain
+        ? (isBn ? 'উপরের নামের পাশের PDF #1 বাটন বা এখানে ক্লিক করুন' : 'Upload via Main Name button above or here')
+        : (isBn ? 'খালি স্লট' : 'Empty slot');
+    }
+
+    card.append(head, meta);
+
+    if (hasFile) {
+      const btns = document.createElement('div');
+      btns.className = 'btn-group wrap';
+
+      if (hasStoredBlob) {
+        const viewBtn = document.createElement('button');
+        viewBtn.type = 'button';
+        viewBtn.className = 'chip chip-xs';
+        viewBtn.textContent = isBn ? 'দেখুন' : 'View';
+        viewBtn.addEventListener('click', async () => {
+          const rec = await getPdfRecord(slot.fileId).catch(() => null);
+          if (!rec?.blob) {
+            showPdfNotice(isBn ? 'PDF পাওয়া যায়নি — আবার আপলোড করুন।' : 'PDF not found — please re-upload.', 'err');
+            return;
+          }
+          const url = URL.createObjectURL(rec.blob);
+          chrome.tabs.create({ url });
+        });
+
+        const dlBtn = document.createElement('button');
+        dlBtn.type = 'button';
+        dlBtn.className = 'chip chip-xs';
+        dlBtn.textContent = isBn ? 'ডাউনলোড' : 'Download';
+        dlBtn.addEventListener('click', async () => {
+          const rec = await getPdfRecord(slot.fileId).catch(() => null);
+          if (!rec?.blob) return;
+          const url = URL.createObjectURL(rec.blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = slot.fileName || \`webfile_\${num}.pdf\`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1200);
+        });
+
+        const rescanBtn = document.createElement('button');
+        rescanBtn.type = 'button';
+        rescanBtn.className = 'chip chip-xs';
+        rescanBtn.textContent = isBn ? 'রিস্ক্যান' : 'Rescan';
+        rescanBtn.addEventListener('click', async () => {
+          const rec = await getPdfRecord(slot.fileId).catch(() => null);
+          if (!rec?.blob) return;
+          await parseAndApplyPdf(slot.slotIndex, rec.blob, slot.fileName || \`webfile_\${num}.pdf\`);
+        });
+
+        const attachBtn = document.createElement('button');
+        attachBtn.type = 'button';
+        attachBtn.className = 'chip chip-xs chip-emerald';
+        attachBtn.textContent = isBn ? 'IVAC-এ যুক্ত' : 'Attach IVAC';
+        attachBtn.addEventListener('click', async () => {
+          const rec = await getPdfRecord(slot.fileId).catch(() => null);
+          if (!rec?.buffer) return;
+          const b64 = arrayBufferToBase64(rec.buffer);
+          const resp = await sendMsg({
+            type: 'ATTACH_PDF_ACTIVE_TAB',
+            slotIndex: slot.slotIndex,
+            fileName: slot.fileName || \`webfile_\${num}.pdf\`,
+            base64: b64,
+          });
+          showPdfNotice(
+            resp.ok
+              ? (isBn ? \`PDF #\${num} অ্যাক্টিভ IVAC ট্যাবে যুক্ত হয়েছে!\` : \`PDF #\${num} attached to active IVAC tab!\`)
+              : (resp.error || (isBn ? 'আগে IVAC ফাইল আপলোড পেজ খুলুন।' : 'Open IVAC upload page first.')),
+            resp.ok ? 'ok' : 'warn'
+          );
+        });
+
+        btns.append(viewBtn, dlBtn, rescanBtn, attachBtn);
+      }
+
+      const remBtn = document.createElement('button');
+      remBtn.type = 'button';
+      remBtn.className = 'chip chip-xs chip-danger';
+      remBtn.textContent = isBn ? 'মুছুন' : 'Remove';
+      remBtn.addEventListener('click', async () => {
+        if (slot.fileId) await deletePdfRecord(slot.fileId);
+        editorWebfiles[slot.slotIndex] = {
+          slotIndex: slot.slotIndex,
+          fileId: null,
+          fileName: null,
+          fileSize: 0,
+          fileHash: null,
+          extractedName: '',
+          extractedBgdr: '',
+        };
+        if (slot.slotIndex === 0) showMainPdfFeedback('', 'ok');
+        renderPdfSlots();
+      });
+
+      btns.appendChild(remBtn);
+      card.appendChild(btns);
+    }
+
+    wrap.appendChild(card);
+  });
+}
+
+async function parseAndApplyPdf(slotIndex, blob, fileName) {
+  const isBn = lang === 'bn';
+  const num = slotIndex + 1;
+  if (!window.SlotPdfParser) return;
+  try {
+    const info = await window.SlotPdfParser.extractApplicantFromPdfBlob(blob, fileName, catalog);
+    editorWebfiles[slotIndex].extractedName = info.fullName || '';
+    editorWebfiles[slotIndex].extractedBgdr = info.bgdrNo || '';
+
+    if (slotIndex === 0) {
+      if (info.fullName) $('edName').value = info.fullName;
+      if (info.bgdrNo) $('edBgdr').value = info.bgdrNo;
+      if (info.passportNo) $('edPassport').value = info.passportNo;
+      if (info.dateOfBirth) $('edDob').value = info.dateOfBirth;
+      if (info.email) $('edEmail').value = info.email;
+      if (info.mobileNo) $('edPhone').value = info.mobileNo;
+      if (info.matchedMissionId) {
+        const prevVisa = $('edVisa').value;
+        const prevPay = $('edPayment').value;
+        populateEditorCatalogSelects(info.matchedMissionId, info.matchedCenterId || '');
+        if (prevVisa) $('edVisa').value = prevVisa;
+        if (prevPay) $('edPayment').value = prevPay;
+      }
+      if (info.matchedVisaCategory) {
+        $('edVisa').value = info.matchedVisaCategory;
+      }
+
+      if (info.extractedCount > 0) {
+        beep(2);
+        const msg = isBn
+          ? \`✓ PDF #1 থেকে \${info.extractedCount}টি তথ্য অটো-ফিলাপ হয়েছে\${info.bgdrNo ? ' (' + info.bgdrNo + ')' : ''}\`
+          : \`✓ Auto-filled \${info.extractedCount} field(s) from PDF #1\${info.bgdrNo ? ' (' + info.bgdrNo + ')' : ''}\`;
+        showMainPdfFeedback(msg, 'ok');
+        showPdfNotice(msg, 'ok');
+      } else {
+        const msg = isBn
+          ? \`PDF #1 (\${fileName}) সেভ হয়েছে। স্ক্যানড PDF হলে নাম/BGDR ম্যানুয়ালি লিখুন।\`
+          : \`PDF #1 (\${fileName}) saved. If scanned PDF, fill name/BGDR manually.\`;
+        showMainPdfFeedback(msg, 'warn');
+        showPdfNotice(msg, 'warn');
+      }
+    } else {
+      const summary = [info.fullName, info.bgdrNo].filter(Boolean).join(' · ');
+      showPdfNotice(
+        summary
+          ? (isBn ? \`✓ PDF #\${num} সেভ ও স্ক্যান সম্পন্ন: \${summary}\` : \`✓ PDF #\${num} saved & parsed: \${summary}\`)
+          : (isBn ? \`✓ PDF #\${num} (\${fileName}) সেভ হয়েছে।\` : \`✓ PDF #\${num} (\${fileName}) saved.\`),
+        'ok'
+      );
+    }
+    renderPdfSlots();
+    await appendLog(\`PDF #\${num} saved: \${fileName}\`);
+  } catch (_err) {
+    showPdfNotice(isBn ? \`PDF #\${num} সেভ হয়েছে (টেক্সট পড়া যায়নি)।\` : \`PDF #\${num} saved (text unreadable).\`, 'warn');
+    renderPdfSlots();
+  }
+}
+
+async function handlePdfFileSelected(slotIndex, file) {
+  if (!file) return;
+  const isBn = lang === 'bn';
+  showPdfNotice('', 'ok');
+
+  if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
+    const errText = isBn ? \`শুধুমাত্র PDF ফাইল আপলোড করা যাবে: \${file.name}\` : \`Only PDF files are allowed: \${file.name}\`;
+    if (slotIndex === 0) showMainPdfFeedback(errText, 'err');
+    showPdfNotice(errText, 'err');
+    return;
+  }
+
+  try {
+    const fileHash = window.SlotPdfParser ? await window.SlotPdfParser.computeSha256(file) : null;
+    const dup = editorWebfiles.find((w) => {
+      if (!w || (!w.fileId && !w.fileName)) return false;
+      if (fileHash && w.fileHash && w.fileHash === fileHash) return true;
+      if (!w.fileHash && w.fileName && w.fileName.toLowerCase() === file.name.toLowerCase() && w.fileSize === file.size) return true;
+      return false;
+    });
+    if (dup) {
+      const dupNum = dup.slotIndex + 1;
+      const warnText = isBn
+        ? \`একই PDF ২ বার দেওয়া যাবে না! "\${file.name}" ইতিমধ্যে PDF #\${dupNum}-এ আছে।\`
+        : \`Duplicate blocked: "\${file.name}" is already in PDF #\${dupNum}.\`;
+      if (slotIndex === 0) showMainPdfFeedback(warnText, 'warn');
+      showPdfNotice(warnText, 'warn');
+      return;
+    }
+
+    const oldId = editorWebfiles[slotIndex]?.fileId;
+    const profileKey = $('editId').value.trim() || 'draft';
+    const fileId = \`ext-pdf-\${profileKey}-\${slotIndex}-\${Date.now()}\`;
+    await savePdfBlob(fileId, file);
+    if (oldId) await deletePdfRecord(oldId);
+
+    editorWebfiles[slotIndex] = {
+      slotIndex,
+      fileId,
+      fileName: file.name,
+      fileSize: file.size,
+      fileHash,
+      extractedName: '',
+      extractedBgdr: '',
+    };
+
+    if (slotIndex === 0) {
+      showMainPdfFeedback(isBn ? 'PDF #1 পড়া হচ্ছে...' : 'Reading PDF #1...', 'ok');
+    }
+    renderPdfSlots();
+    await parseAndApplyPdf(slotIndex, file, file.name);
+
+    // Auto-persist if editing an existing saved profile so PDF is never lost
+    const existingId = $('editId').value.trim();
+    if (existingId) {
+      const idx = profiles.findIndex((p) => p.id === existingId);
+      if (idx >= 0) {
+        profiles[idx] = { ...profiles[idx], webfiles: normalizeWebfiles(editorWebfiles) };
+        await persistProfiles();
+        renderProfileDropdown();
+        renderProfileList();
+      }
+    }
+  } catch (_err) {
+    const errText = isBn ? 'ব্রাউজার স্টোরেজে PDF সেভ করা যায়নি।' : 'Could not save PDF locally.';
+    if (slotIndex === 0) showMainPdfFeedback(errText, 'err');
+    showPdfNotice(errText, 'err');
+  }
+}
+
+function triggerPdfPickForSlot(slotIndex) {
+  if (!isStandaloneWindow) {
+    openStandaloneWindow({ tab: 'profiles', wantPdf: slotIndex });
+    return;
+  }
+  $('uploadMainPdfBtn').classList.remove('pulse-highlight');
+  const slotBtn = $('uploadSlotPdfBtn_' + slotIndex);
+  if (slotBtn) slotBtn.classList.remove('pulse-highlight');
+
+  if (slotIndex === 0) {
+    $('mainPdfFileInput').click();
+  } else {
+    pendingPdfSlotIndex = slotIndex;
+    $('slotPdfFileInput').click();
+  }
+}
+
+$('uploadMainPdfBtn').addEventListener('click', () => triggerPdfPickForSlot(0));
+$('mainPdfFileInput').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0] || null;
+  e.target.value = '';
+  if (file) await handlePdfFileSelected(0, file);
+});
+$('slotPdfFileInput').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0] || null;
+  e.target.value = '';
+  if (file) await handlePdfFileSelected(pendingPdfSlotIndex, file);
+});
+
+function openProfileEditor(profile, draftOverride) {
+  const isNew = !profile && !draftOverride?.id;
+  $('editorTitle').textContent = isNew
+    ? (lang === 'en' ? 'New Profile' : 'নতুন প্রোফাইল')
+    : (lang === 'en' ? 'Edit Profile' : 'প্রোফাইল এডিট');
+
+  const src = draftOverride || profile || {};
+  $('editId').value = src.id || '';
+  $('edLabel').value = src.label || \`Person \${profiles.length + 1}\`;
+  $('edName').value = src.applicantName || '';
+  $('edDob').value = src.dateOfBirth || '';
+  $('edBgdr').value = src.bgdrNo || '';
+  $('edPassport').value = src.passportNo || '';
+  $('edEmail').value = src.email || '';
+  $('edPhone').value = src.phone || '';
+  populateEditorCatalogSelects(src.missionId || 'dhaka', src.centerId || 'dhaka-jfp');
+  $('edVisa').value = src.visaCategory || 'medical';
+  $('edPayment').value = src.paymentProvider || 'bkash';
+  $('edInterval').value = String(src.retryIntervalSec || 2);
+  $('edPairing').value = src.androidPairingCode || genPairingCode();
+  $('edDates').value =
+    typeof src.preferredDatesText === 'string'
+      ? src.preferredDatesText
+      : Array.isArray(src.preferredDates)
+      ? src.preferredDates.join(', ')
+      : '';
+
+  editorWebfiles = normalizeWebfiles(src.webfiles);
+  showMainPdfFeedback(
+    editorWebfiles[0]?.fileName
+      ? (lang === 'bn'
+          ? \`সংযুক্ত PDF #1: \${editorWebfiles[0].fileName}\`
+          : \`Attached PDF #1: \${editorWebfiles[0].fileName}\`)
+      : '',
+    'ok'
+  );
+  showPdfNotice('', 'ok');
+  renderPdfSlots();
+
+  $('profileEditor').classList.remove('hidden');
+  $('mainScroll').scrollTop = 0;
+}
+
+$('edMission').addEventListener('change', (e) => {
+  const mObj = getMissionObj(e.target.value);
+  const prevVisa = $('edVisa').value;
+  const prevPay = $('edPayment').value;
+  populateEditorCatalogSelects(e.target.value, mObj?.centers?.[0]?.id || '');
+  if (prevVisa) $('edVisa').value = prevVisa;
+  if (prevPay) $('edPayment').value = prevPay;
+});
+
+$('addDatePickBtn').addEventListener('click', () => {
+  const val = $('edDatePick').value.trim();
+  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(val)) return;
+  const existing = $('edDates')
+    .value.split(/[,\\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!existing.includes(val)) existing.push(val);
+  existing.sort();
+  $('edDates').value = existing.join(', ');
+  $('edDatePick').value = '';
+});
+
+$('profileSearch').addEventListener('input', (e) => {
+  profileSearchTerm = e.target.value || '';
+  renderProfileList();
+});
+
+$('addProfileBtn').addEventListener('click', () => openProfileEditor(null));
+$('closeEditorBtn').addEventListener('click', () => $('profileEditor').classList.add('hidden'));
+$('cancelEditorBtn').addEventListener('click', () => $('profileEditor').classList.add('hidden'));
+
+$('saveProfileBtn').addEventListener('click', async () => {
+  const existingId = $('editId').value.trim();
+  const missionId = $('edMission').value || 'dhaka';
+  const centerId = $('edCenter').value || '';
+  const mObj = getMissionObj(missionId);
+  const cObj = mObj?.centers?.find((c) => c.id === centerId);
+  const dates = $('edDates')
+    .value.split(/[,\\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const item = {
+    id: existingId || 'profile-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+    label: $('edLabel').value.trim() || 'Profile',
+    applicantName: $('edName').value.trim(),
+    dateOfBirth: $('edDob').value.trim(),
+    bgdrNo: $('edBgdr').value.trim().toUpperCase(),
+    passportNo: $('edPassport').value.trim().toUpperCase(),
+    email: $('edEmail').value.trim(),
+    phone: $('edPhone').value.trim(),
+    missionId,
+    missionName: mObj?.nameEn || missionId,
+    centerId,
+    centerName: cObj?.nameEn || centerId,
+    visaCategory: $('edVisa').value || 'medical',
+    paymentProvider: $('edPayment').value || 'bkash',
+    retryIntervalSec: Math.max(1, Math.min(60, Number($('edInterval').value) || 2)),
+    androidPairingCode: $('edPairing').value.trim().toUpperCase() || genPairingCode(),
+    preferredDates: dates,
+    webfiles: normalizeWebfiles(editorWebfiles),
+  };
+
+  if (existingId) {
+    profiles = profiles.map((p) => (p.id === existingId ? item : p));
+  } else {
+    profiles.push(item);
+    activeProfileId = item.id;
+  }
+
+  await persistProfiles();
+  $('profileEditor').classList.add('hidden');
+  renderProfileDropdown();
+  renderProfileList();
+  beep(1);
+  await appendLog(\`Saved profile: \${item.label}\`);
+});
+
+// ---- Vault Tab (Mobile Banking + Card Extras) ----
+function updateVaultProviderExtras() {
+  const isCard = $('vaultProvider').value === 'card';
+  $('vaultCardExtras').classList.toggle('hidden', !isCard);
+}
+$('vaultProvider').addEventListener('change', updateVaultProviderExtras);
+
+function showVaultMsg(text) {
+  const el = $('vaultStatusMsg');
+  if (!text) {
+    el.classList.add('hidden');
+    return;
+  }
+  el.textContent = text;
+  el.classList.remove('hidden');
+}
+
+function renderVaultList() {
+  const wrap = $('vaultList');
+  $('vaultCountBadge').textContent = \`\${vaultItems.length} \${lang === 'en' ? 'saved' : 'টি সেভ'}\`;
+  wrap.innerHTML = '';
+  if (vaultItems.length === 0) {
+    wrap.innerHTML = \`<div class="meta-line">\${lang === 'en' ? 'No payment credentials saved yet.' : 'এখনো কোনো পেমেন্ট পিন সেভ করা হয়নি।'}</div>\`;
+    return;
+  }
+  vaultItems.forEach((v) => {
+    const revealed = revealedVaultIds.has(v.id);
+    const card = document.createElement('div');
+    card.className = 'item-card';
+    const top = document.createElement('div');
+    top.className = 'row';
+    const t = document.createElement('div');
+    t.className = 'item-title';
+    t.textContent = \`\${v.label} (\${(v.provider || 'bkash').toUpperCase()})\`;
+    const sub = document.createElement('div');
+    sub.className = 'item-sub mono';
+    const cardInfo = v.provider === 'card' && (v.expiry || v.cvv)
+      ? \` · Exp: \${v.expiry || '—'} · CVV: \${revealed ? (v.cvv || '—') : '•••'}\`
+      : '';
+    sub.textContent = \`Acc: \${v.account || '—'} · PIN: \${revealed ? (v.pin || '—') : '•••••'}\${cardInfo}\`;
+
+    const acts = document.createElement('div');
+    acts.className = 'btn-group wrap';
+
+    const btnFill = document.createElement('button');
+    btnFill.type = 'button';
+    btnFill.className = 'chip chip-emerald';
+    btnFill.textContent = lang === 'en' ? 'Fill Payment' : 'পেমেন্ট ফিলাপ';
+    btnFill.addEventListener('click', async () => {
+      const resp = await sendMsg({
+        type: 'FILL_PIN_ACTIVE_TAB',
+        account: v.account,
+        pin: v.pin,
+        expiry: v.expiry || '',
+        cvv: v.cvv || '',
+      });
+      showVaultMsg(
+        resp.ok
+          ? (lang === 'bn' ? \`\${v.label} পেমেন্ট ট্যাবে ফিলাপ হয়েছে।\` : \`Filled \${v.label} on active payment tab.\`)
+          : (resp.error || (lang === 'bn' ? 'আগে পেমেন্ট পেজ খুলুন।' : 'Open payment page first.'))
+      );
+      await appendLog(resp.ok ? \`Filled \${v.label} on active payment tab.\` : \`Fill failed: \${resp.error || 'open payment page'}\`);
+    });
+
+    const btnShow = document.createElement('button');
+    btnShow.type = 'button';
+    btnShow.className = 'chip';
+    btnShow.textContent = revealed ? (lang === 'en' ? 'Hide' : 'লুকান') : (lang === 'en' ? 'Show' : 'দেখুন');
+    btnShow.addEventListener('click', () => {
+      if (revealedVaultIds.has(v.id)) revealedVaultIds.delete(v.id);
+      else revealedVaultIds.add(v.id);
+      renderVaultList();
+    });
+
+    const btnDel = document.createElement('button');
+    btnDel.type = 'button';
+    btnDel.className = 'chip chip-danger';
+    btnDel.textContent = lang === 'en' ? 'Del' : 'মুছুন';
+    btnDel.addEventListener('click', async () => {
+      vaultItems = vaultItems.filter((x) => x.id !== v.id);
+      await chrome.storage.local.set({ vaultItems });
+      renderVaultList();
+    });
+
+    top.appendChild(t);
+    acts.append(btnFill, btnShow, btnDel);
+    card.append(top, sub, acts);
+    wrap.appendChild(card);
+  });
+}
+
+$('saveVaultBtn').addEventListener('click', async () => {
+  const provider = $('vaultProvider').value;
+  const label = $('vaultLabel').value.trim() || provider.toUpperCase();
+  const account = $('vaultAccount').value.trim();
+  const pin = $('vaultPin').value.trim();
+  const expiry = $('vaultExpiry').value.trim();
+  const cvv = $('vaultCvv').value.trim();
+  if (!account && !pin) {
+    showVaultMsg(lang === 'bn' ? 'আগে অ্যাকাউন্ট নম্বর বা পিন লিখুন।' : 'Enter wallet/card number or PIN first.');
+    return;
+  }
+  vaultItems.unshift({ id: 'v-' + Date.now(), provider, label, account, pin, expiry, cvv });
+  await chrome.storage.local.set({ vaultItems });
+  $('vaultLabel').value = '';
+  $('vaultAccount').value = '';
+  $('vaultPin').value = '';
+  $('vaultExpiry').value = '';
+  $('vaultCvv').value = '';
+  renderVaultList();
+  showVaultMsg(lang === 'bn' ? \`\${label} সেভ হয়েছে!\` : \`Saved \${label}!\`);
+  await appendLog(\`Saved vault credential: \${label}\`);
+});
+
+async function fetchIvacCookies() {
+  let cookies = await chrome.cookies.getAll({ domain: 'ivacbd.com' });
+  if (!cookies || cookies.length === 0) {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tabs[0]?.url && tabs[0].url.startsWith('http')) {
+      cookies = await chrome.cookies.getAll({ url: tabs[0].url });
+    }
+  }
+  return cookies || [];
+}
+
+async function refreshCookieCount() {
+  try {
+    const list = await fetchIvacCookies();
+    $('cookieCountBadge').textContent = \`\${list.length} \${lang === 'en' ? 'cookies' : 'টি কুকি'}\`;
+  } catch (_e) {}
+}
+
+$('fetchCookiesBtn').addEventListener('click', async () => {
+  try {
+    const list = await fetchIvacCookies();
+    $('cookieCountBadge').textContent = \`\${list.length} \${lang === 'en' ? 'cookies' : 'টি কুকি'}\`;
+    $('cookieTextarea').value = JSON.stringify(list, null, 2);
+    $('cookieStatusMsg').textContent =
+      list.length > 0
+        ? lang === 'en' ? \`Fetched \${list.length} cookie(s).\` : \`\${list.length}টি কুকি লোড হয়েছে।\`
+        : lang === 'en' ? 'No cookies found. Open payment.ivacbd.com first.' : 'কোনো কুকি পাওয়া যায়নি। আগে payment.ivacbd.com খুলুন।';
+  } catch (err) {
+    $('cookieStatusMsg').textContent = 'Error: ' + (err?.message || 'failed');
+  }
+});
+
+$('copyCookieBtn').addEventListener('click', async () => {
+  try {
+    let text = $('cookieTextarea').value.trim();
+    if (!text) {
+      const list = await fetchIvacCookies();
+      text = JSON.stringify(list, null, 2);
+      $('cookieTextarea').value = text;
+      $('cookieCountBadge').textContent = \`\${list.length} \${lang === 'en' ? 'cookies' : 'টি কুকি'}\`;
+    }
+    await navigator.clipboard.writeText(text);
+    $('cookieStatusMsg').textContent = lang === 'en' ? 'Copied cookie JSON to clipboard!' : 'কুকি JSON ক্লিপবোর্ডে কপি হয়েছে!';
+    await appendLog('Copied IVAC session cookies JSON.');
+  } catch (_err) {
+    $('cookieStatusMsg').textContent = lang === 'en' ? 'Copy blocked — select text in box and press Ctrl+C.' : 'কপি ব্লক হয়েছে — বক্স থেকে সিলেক্ট করে Ctrl+C দিন।';
+  }
+});
+
+$('importCookieBtn').addEventListener('click', async () => {
+  try {
+    const raw = $('cookieTextarea').value.trim();
+    if (!raw) {
+      $('cookieStatusMsg').textContent = lang === 'en' ? 'Paste JSON cookie array into the box first.' : 'আগে নিচের বক্সে JSON কুকি পেস্ট করুন।';
+      return;
+    }
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) throw new Error('Expected JSON array');
+    let imported = 0;
+    for (const c of parsed) {
+      if (!c || !c.name || !c.domain) continue;
+      const cleanDomain = String(c.domain).replace(/^\\./, '');
+      const url = \`https://\${cleanDomain}\${c.path || '/'}\`;
+      await chrome.cookies
+        .set({
+          url,
+          name: c.name,
+          value: String(c.value ?? ''),
+          domain: c.domain,
+          path: c.path || '/',
+          secure: c.secure !== false,
+          httpOnly: Boolean(c.httpOnly),
+          expirationDate: c.expirationDate || Math.floor(Date.now() / 1000) + 86400 * 7,
+        })
+        .then(() => { imported += 1; })
+        .catch(() => {});
+    }
+    $('cookieStatusMsg').textContent =
+      lang === 'en' ? \`Imported \${imported} cookie(s). Reload IVAC tab.\` : \`\${imported}টি কুকি ইমপোর্ট হয়েছে। IVAC ট্যাব রিলোড দিন।\`;
+    await appendLog(\`Imported \${imported} cookies.\`);
+    refreshCookieCount();
+  } catch (_e) {
+    $('cookieStatusMsg').textContent = lang === 'en' ? 'Invalid JSON format.' : 'ভুল JSON ফরম্যাট।';
+  }
+});
+
+$('clearCookieBtn').addEventListener('click', async () => {
+  try {
+    const list = await chrome.cookies.getAll({ domain: 'ivacbd.com' });
+    let removed = 0;
+    for (const c of list) {
+      const cleanDomain = String(c.domain).replace(/^\\./, '');
+      await chrome.cookies.remove({ url: \`https://\${cleanDomain}\${c.path || '/'}\`, name: c.name }).then(() => { removed++; }).catch(() => {});
+    }
+    $('cookieTextarea').value = '';
+    $('cookieStatusMsg').textContent =
+      lang === 'en' ? \`Cleared \${removed} IVAC cookie(s).\` : \`\${removed}টি IVAC কুকি মুছে ফেলা হয়েছে।\`;
+    refreshCookieCount();
+  } catch (err) {
+    $('cookieStatusMsg').textContent = 'Clear error: ' + (err?.message || '');
+  }
+});
+
+function renderOtpUI(rec, autoOn) {
+  const dotClass = !appEnabled || !autoOn
+    ? 'dot off'
+    : relayStatus === 'error'
+    ? 'dot err'
+    : relayStatus === 'connected'
+    ? 'dot'
+    : 'dot warn';
+
+  $('otpDot').className = dotClass;
+  $('runOtpDot').className = dotClass;
+
   if (rec && rec.otpCode) {
     latestOtpRecord = rec;
     const kindLbl = rec.kind === 'payment'
       ? (lang === 'en' ? 'Payment OTP' : 'পেমেন্ট OTP')
       : (lang === 'en' ? 'Login OTP' : 'লগইন OTP');
     const timeStr = rec.receivedAt ? new Date(rec.receivedAt).toLocaleTimeString() : '';
-    txt.textContent = \`\${kindLbl} · \${rec.sender || 'SMS'} · \${timeStr}\`;
-    val.textContent = rec.otpCode;
-    row.style.display = 'flex';
+    const line = \`\${kindLbl} · \${rec.sender || 'SMS'} · \${timeStr}\`;
+    $('otpStatusText').textContent = line;
+    $('runOtpStatus').textContent = line;
+    $('otpCodeVal').textContent = rec.otpCode;
+    $('runOtpVal').textContent = rec.otpCode;
+    $('otpCodeRow').classList.remove('hidden');
+    $('runOtpRow').classList.remove('hidden');
   } else {
-    txt.textContent = autoOn
-      ? (lang === 'en' ? 'Listening every 2s for Android OTP...' : 'প্রতি ২ সেকেন্ডে Android OTP চেক চলছে...')
-      : (lang === 'en' ? 'Auto-OTP paused' : 'অটো-OTP বন্ধ আছে');
-    row.style.display = 'none';
+    let statusMsg;
+    if (!appEnabled) statusMsg = lang === 'en' ? 'Extension is OFF' : 'এক্সটেনশন বন্ধ আছে';
+    else if (!autoOn) statusMsg = lang === 'en' ? 'Auto-OTP paused' : 'অটো-OTP বন্ধ আছে';
+    else if (relayStatus === 'error') statusMsg = relayError || (lang === 'en' ? 'Relay unreachable — check URL' : 'রিলে সার্ভার সংযোগ বিচ্ছিন্ন');
+    else if (relayStatus === 'connected') statusMsg = lang === 'en' ? 'Connected · Listening every 2s' : 'সংযুক্ত · প্রতি ২ সেকেন্ডে চেক চলছে';
+    else statusMsg = lang === 'en' ? 'Connecting to OTP relay...' : 'OTP সার্ভারের সাথে সংযোগ হচ্ছে...';
+
+    $('otpStatusText').textContent = statusMsg;
+    $('runOtpStatus').textContent = statusMsg;
+    $('otpCodeRow').classList.add('hidden');
+    $('runOtpRow').classList.add('hidden');
   }
+}
+
+function renderOtpHistory() {
+  const wrap = $('otpHistoryList');
+  wrap.innerHTML = '';
+  if (!Array.isArray(otpHistory) || otpHistory.length === 0) {
+    wrap.innerHTML = \`<div class="meta-line">\${lang === 'en' ? 'No OTP received yet.' : 'এখনো কোনো OTP আসেনি।'}</div>\`;
+    return;
+  }
+  otpHistory.slice(0, 8).forEach((item) => {
+    const row = document.createElement('div');
+    row.className = 'item-card';
+    const top = document.createElement('div');
+    top.className = 'row';
+    const code = document.createElement('strong');
+    code.className = 'mono';
+    code.style.fontSize = '14px';
+    code.style.color = '#34d399';
+    code.textContent = item.otpCode;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chip chip-emerald';
+    btn.textContent = lang === 'en' ? 'Fill' : 'ফিল';
+    btn.addEventListener('click', () => sendMsg({ type: 'FILL_OTP_ACTIVE_TAB', otpCode: item.otpCode }));
+    top.append(code, btn);
+
+    const meta = document.createElement('div');
+    meta.className = 'item-sub';
+    meta.textContent = \`\${item.sender || 'Android'} · \${item.kind || 'login'} · \${item.receivedAt ? new Date(item.receivedAt).toLocaleTimeString() : ''}\`;
+    row.append(top, meta);
+    wrap.appendChild(row);
+  });
+}
+
+async function refreshPortalStatus() {
+  const res = await sendMsg({ type: 'GET_PORTAL_STATUS' });
+  const badge = $('portalConnBadge');
+  if (res && res.connected) {
+    badge.className = 'status-pill ok';
+    badge.textContent = lang === 'en' ? \`Connected (\${res.count} tab)\` : \`সংযুক্ত (\${res.count} ট্যাব)\`;
+  } else {
+    badge.className = 'status-pill warn';
+    badge.textContent = lang === 'en' ? 'Not Open' : 'খোলা নেই';
+  }
+}
+
+function updatePushPreview() {
+  const clean = ($('relayUrlInput').value.trim() || relayBaseUrl || '').replace(/\\/+$/, '');
+  $('pushEndpointPreview').textContent = clean ? \`POST \${clean}/api/otp/push\` : 'POST /api/otp/push';
+}
+
+function applyLanguageUI() {
+  const isBn = lang === 'bn';
+  const isLight = document.documentElement.classList.contains('light');
+  $('themeBtn').textContent = isLight ? (isBn ? 'ডার্ক' : 'Dark') : (isBn ? 'লাইট' : 'Light');
+  $('popoutBtn').title = isBn ? 'বড় উইন্ডোতে খুলুন (PDF আপলোডের জন্য)' : 'Open Full Window (Stays open during PDF upload)';
+  $('popoutBtn').classList.toggle('hidden', isStandaloneWindow);
+
+  $('tabRun').textContent = isBn ? '▶ রান' : '▶ Run';
+  $('tabProfiles').textContent = isBn ? '👥 প্রোফাইল' : '👥 Profiles';
+  $('tabVault').textContent = isBn ? '🛡 ভল্ট' : '🛡 Vault';
+  $('tabAndroid').textContent = isBn ? '📱 OTP' : '📱 OTP';
+  $('tabSettings').textContent = isBn ? '⚙ সেটিংস' : '⚙ Settings';
+
+  $('powerBtn').textContent = appEnabled ? (isBn ? 'চালু' : 'ON') : (isBn ? 'বন্ধ' : 'OFF');
+  $('powerBtn').className = 'chip chip-power ' + (appEnabled ? 'on' : 'off');
+  $('powerBanner').classList.toggle('hidden', appEnabled);
+  $('powerBannerText').textContent = isBn
+    ? 'এক্সটেনশন বন্ধ আছে। চালু করতে ডানপাশের বাটনে ক্লিক করুন।'
+    : 'Extension is OFF. Turn ON to run automation & OTP sync.';
+  $('powerResumeBtn').textContent = isBn ? 'চালু করুন' : 'Turn ON';
+
+  // Run Tab
+  $('lblActiveProfile').textContent = isBn ? 'সক্রিয় প্রোফাইল' : 'Active Profile';
+  $('openIvacBtn').textContent = isBn ? 'IVAC খুলুন' : 'Open IVAC';
+  $('fillPageBtn').textContent = isBn ? 'ফর্ম ফিলাপ' : 'Fill Form';
+  $('lblPortalConn').textContent = isBn ? 'IVAC পোর্টাল ট্যাব' : 'IVAC Portal Tab';
+  $('lblStage').textContent = isBn ? 'অবস্থা' : 'Status';
+  $('lblAtt').textContent = isBn ? 'চেষ্টা' : 'Attempts';
+  $('lblCyc').textContent = isBn ? 'সাইকেল' : 'Cycle';
+  $('lblDat').textContent = isBn ? 'তারিখ' : 'Dates';
+  $('lblNxt').textContent = isBn ? 'বিরতি' : 'Interval';
+  $('lblLog').textContent = isBn ? 'কার্যক্রমের লগ' : 'Activity Log';
+  $('clearLogBtn').textContent = isBn ? 'ক্লিয়ার' : 'Clear';
+  $('runSyncOtpBtn').textContent = isBn ? 'সিঙ্ক' : 'Sync';
+  $('runCopyOtpBtn').textContent = isBn ? 'কপি' : 'Copy';
+  $('runFillOtpBtn').textContent = isBn ? 'ফিল ট্যাব' : 'Fill Tab';
+  $('startBtn').textContent = ivacState === 'running' ? (isBn ? 'চলছে' : 'RUNNING') : (isBn ? 'স্টার্ট' : 'START');
+  $('pauseBtn').textContent = isBn ? 'পজ' : 'PAUSE';
+  $('stopBtn').textContent = isBn ? 'স্টপ' : 'STOP';
+  $('stageText').textContent = stageLabel;
+
+  // Profiles Tab & Editor
+  $('lblProfilesHeading').textContent = isBn ? 'সেভ করা প্রোফাইলসমূহ' : 'Saved Profiles';
+  $('addProfileBtn').textContent = isBn ? '+ নতুন প্রোফাইল' : '+ New Profile';
+  $('profileSearch').placeholder = isBn ? 'প্রোফাইল, নাম, BGDR বা ফোন খুঁজুন...' : 'Search profile, name, BGDR, phone...';
+  $('closeEditorBtn').textContent = isBn ? 'বন্ধ' : 'Close';
+  $('lblEdName').textContent = isBn ? 'মেইন আবেদনকারীর পূর্ণ নাম' : 'Main Applicant Full Name';
+  $('edName').placeholder = isBn ? 'নাম লিখুন বা PDF #1 আপলোড দিন' : 'Enter name or upload PDF #1';
+  $('lblUploadMainPdf').textContent = isBn ? 'PDF #1 আপলোড' : 'Upload PDF #1';
+  $('lblEdLabel').textContent = isBn ? 'প্রোফাইল লেবেল' : 'Profile Label';
+  $('lblEdDob').textContent = isBn ? 'জন্মতারিখ' : 'Date of Birth';
+  $('lblEdBgdr').textContent = isBn ? 'ওয়েবফাইল / BGDR নং' : 'Webfile / BGDR No';
+  $('lblEdPassport').textContent = isBn ? 'পাসপোর্ট নং' : 'Passport No';
+  $('lblEdEmail').textContent = isBn ? 'ইমেইল ঠিকানা' : 'Email';
+  $('lblEdPhone').textContent = isBn ? 'মোবাইল নম্বর (OTP)' : 'Mobile No (OTP)';
+  $('lblEdMission').textContent = isBn ? 'ইন্ডিয়ান মিশন' : 'Indian Mission';
+  $('lblEdCenter').textContent = isBn ? 'আবেদন সেন্টার (আইভ্যাক)' : 'IVAC Center';
+  $('lblEdVisa').textContent = isBn ? 'ভিসা ক্যাটাগরি' : 'Visa Category';
+  $('lblEdPayment').textContent = isBn ? 'পেমেন্ট মাধ্যম' : 'Payment Method';
+  $('lblEdInterval').textContent = isBn ? 'রিট্রাই বিরতি (সেকেন্ড)' : 'Retry Interval (sec)';
+  $('lblEdPairing').textContent = isBn ? 'এন্ড্রোয়েড পিয়ারিং কোড' : 'Android Pairing Code';
+  $('lblEdDates').textContent = isBn ? 'পছন্দের তারিখসমূহ (YYYY-MM-DD)' : 'Preferred Dates (YYYY-MM-DD)';
+  $('addDatePickBtn').textContent = isBn ? '+ যুক্ত' : '+ Add';
+  $('lblPdfSection').textContent = isBn ? 'ওয়েবফাইল PDF (মেইন #1 + #2, #3, #4)' : 'Webfile PDFs (4 Total: #1 Main + #2, #3, #4)';
+  $('cancelEditorBtn').textContent = isBn ? 'বাতিল' : 'Cancel';
+  $('saveProfileBtn').textContent = isBn ? 'প্রোফাইল সেভ করুন' : 'Save Profile';
+
+  // Vault Tab
+  $('lblVaultTitle').textContent = isBn ? 'পেমেন্ট পিন ভল্ট (লোকাল)' : 'Payment PIN Vault (Local)';
+  $('lblVaultProvider').textContent = isBn ? 'মাধ্যম' : 'Provider';
+  $('lblVaultLabel').textContent = isBn ? 'লেবেল' : 'Label';
+  $('lblVaultAcc').textContent = isBn ? 'ওয়ালেট / মোবাইল / কার্ড নং' : 'Wallet / Mobile / Card No';
+  $('lblVaultPin').textContent = isBn ? 'পিন / পাসওয়ার্ড' : 'PIN / Password';
+  $('lblVaultExpiry').textContent = isBn ? 'মেয়াদ (MM/YY)' : 'Expiry (MM/YY)';
+  $('lblVaultCvv').textContent = isBn ? 'CVV / CVC' : 'CVV / CVC';
+  $('lblVaultHint').textContent = isBn ? 'শুধুমাত্র আপনার ব্রাউজারে লোকালি সংরক্ষিত।' : 'Stored locally inside Chrome extension storage.';
+  $('saveVaultBtn').textContent = isBn ? '+ সেভ' : '+ Save';
+  $('lblCookiesTitle').textContent = isBn ? 'IVAC সেশন কুকি' : 'IVAC Session Cookies';
+  $('fetchCookiesBtn').textContent = isBn ? 'IVAC থেকে আনুন' : 'Fetch IVAC';
+  $('copyCookieBtn').textContent = isBn ? 'JSON কপি' : 'Copy JSON';
+  $('importCookieBtn').textContent = isBn ? 'নিচেরটি ইমপোর্ট' : 'Import Below';
+  $('clearCookieBtn').textContent = isBn ? 'কুকি মুছুন' : 'Clear IVAC';
+
+  // OTP Tab
+  $('lblPairing').textContent = isBn ? 'এন্ড্রোয়েড OTP পিয়ারিং (২ সেকেন্ড)' : 'Android OTP Pairing (2s Live)';
+  $('lblAutoOtp').textContent = isBn ? 'অটো সিঙ্ক' : 'Auto Sync';
+  $('genPairBtn').textContent = isBn ? 'নতুন কোড' : 'Random';
+  $('savePairingBtn').textContent = isBn ? 'সেভ' : 'Save';
+  $('syncNowBtn').textContent = isBn ? 'সিঙ্ক' : 'Sync';
+  $('copyOtpBtn').textContent = isBn ? 'কপি' : 'Copy';
+  $('fillOtpBtn').textContent = isBn ? 'ফিল ট্যাব' : 'Fill Tab';
+  $('lblServerToggle').textContent = isBn ? 'রিলে সার্ভার URL (SMS অ্যাপ)' : 'Relay Server URL (Custom SMS App)';
+  $('testRelayBtn').textContent = isBn ? 'টেস্ট' : 'Test';
+  $('copyPushApiBtn').textContent = isBn ? 'API কপি' : 'Copy API';
+  $('lblManualOtp').textContent = isBn ? 'ম্যানুয়াল OTP অটো-ফিল (টেস্ট)' : 'Quick Manual OTP Fill (Test / Direct)';
+  $('manualFillOtpBtn').textContent = isBn ? 'অ্যাক্টিভ ট্যাবে ফিল' : 'Fill Active Tab';
+  $('lblOtpHist').textContent = isBn ? 'সর্বশেষ OTP হিস্ট্রি' : 'Recent OTP History';
+  $('clearOtpHistBtn').textContent = isBn ? 'ক্লিয়ার' : 'Clear';
+
+  // Settings Tab
+  $('lblAudioNotif').textContent = isBn ? 'সাউন্ড ও অটোমেশন সেটিংস' : 'Audio & Automation Preferences';
+  $('lblSound').textContent = isBn ? 'অ্যালার্ট সাউন্ড' : 'Alert Sound';
+  $('testSoundBtn').textContent = isBn ? 'টেস্ট সাউন্ড' : 'Test Beep';
+  $('lblVol').textContent = isBn ? 'ভলিউম' : 'Volume';
+  $('lblNotif').textContent = isBn ? 'ডেস্কটপ ব্রাউজার নোটিফিকেশন' : 'Desktop Browser Notifications';
+  $('lblAutoFillLoad').textContent = isBn ? 'IVAC পেজ খুললেই অটো ফর্ম ফিলাপ' : 'Auto-Fill Profile when IVAC Page Opens';
+  $('lblHudToggle').textContent = isBn ? 'IVAC পেজে ফ্লোটিং অ্যাসিস্ট্যান্ট দেখাও' : 'Show Floating Assistant HUD on IVAC Page';
+  $('lblTgTitle').textContent = isBn ? 'টেলিগ্রাম অ্যালার্ট ওয়েবহুক' : 'Telegram Slot Alert Webhook';
+  $('lblTgEnable').textContent = isBn ? 'চালু' : 'Enable';
+  $('saveTgBtn').textContent = isBn ? 'সেভ' : 'Save';
+  $('testTgBtn').textContent = isBn ? 'টেস্ট' : 'Test';
+  $('lblBackupTitle').textContent = isBn ? 'ব্যাকআপ ও রিস্টোর (JSON)' : 'Backup & Restore (JSON)';
+  $('exportJsonBtn').textContent = isBn ? 'JSON ব্যাকআপ এক্সপোর্ট' : 'Export JSON Backup';
+  $('importJsonBtn').textContent = isBn ? 'JSON রিস্টোর' : 'Restore JSON';
+  $('openOptionsBtn').textContent = isBn ? 'ফুল অপশন' : 'Full Options';
+
+  if (!$('profileEditor').classList.contains('hidden')) {
+    const curM = $('edMission').value;
+    const curC = $('edCenter').value;
+    const curV = $('edVisa').value;
+    const curP = $('edPayment').value;
+    populateEditorCatalogSelects(curM, curC);
+    if (curV) $('edVisa').value = curV;
+    if (curP) $('edPayment').value = curP;
+    renderPdfSlots();
+  }
+
+  renderProfileDropdown();
+  renderProfileList();
+  renderVaultList();
+  renderOtpUI(latestOtpRecord, $('autoOtpToggle').checked);
+  renderOtpHistory();
 }
 
 async function applyPairingCode(code, silent) {
   const cleaned = String(code || '').trim().toUpperCase();
   if (!cleaned) return;
-  document.getElementById('pairingInput').value = cleaned;
-  await chrome.storage.local.set({ pairingCode: cleaned });
-  chrome.runtime.sendMessage({ type: 'SET_PAIRING_CODE', pairingCode: cleaned }, () => {
-    if (!silent) {
-      log(lang === 'en' ? \`Pairing code set to \${cleaned} (2s live sync active).\` : \`পিয়ারিং কোড সেট হয়েছে: \${cleaned} (প্রতি ২ সেকেন্ডে সিঙ্ক চালু)।\`);
-    }
-  });
+  $('pairingInput').value = cleaned;
+  const resp = await sendMsg({ type: 'SET_PAIRING_CODE', pairingCode: cleaned });
+  if (!silent) {
+    await appendLog(resp.ok ? \`Pairing code saved: \${cleaned}\` : \`Pairing error: \${resp.error || 'failed'}\`);
+  }
 }
 
 async function initPopup() {
-  const list = await fetch('presets/profiles.json').then(r => r.json()).catch(() => []);
-  loadedProfiles = Array.isArray(list) ? list : [];
-  const sel = document.getElementById('profileSelect');
-  loadedProfiles.forEach(p => {
-    const opt = document.createElement('option');
-    opt.value = p.id;
-    const namePart = p.applicantName ? \` · \${p.applicantName}\` : '';
-    opt.textContent = \`\${p.label}\${namePart} (\${p.paymentProvider})\`;
-    sel.appendChild(opt);
-  });
+  const [presetProfiles, bridgeCfg, catalogJson] = await Promise.all([
+    fetch(chrome.runtime.getURL('presets/profiles.json')).then((r) => r.json()).catch(() => []),
+    fetch(chrome.runtime.getURL('presets/bridge.json')).then((r) => r.json()).catch(() => ({})),
+    fetch(chrome.runtime.getURL('presets/catalog.json')).then((r) => r.json()).catch(() => ({ missions: [], visaCategories: [], paymentProviders: [] })),
+  ]);
 
-  const store = await chrome.storage.local.get(['activeProfileId', 'pairingCode', 'autoOtpSync', 'lastReceivedOtp']);
-  const selectedProfile =
-    loadedProfiles.find(p => p.id === store.activeProfileId) || loadedProfiles[0] || null;
-  if (selectedProfile) {
-    sel.value = selectedProfile.id;
-    document.getElementById('mDates').textContent = (selectedProfile.preferredDates || []).length || 1;
-    document.getElementById('mNext').textContent = \`\${selectedProfile.retryIntervalSec || 2}s\`;
+  catalog = catalogJson;
+
+  const store = await chrome.storage.local.get([
+    'savedProfiles',
+    'activeProfileId',
+    'vaultItems',
+    'pairingCode',
+    'relayBaseUrl',
+    'autoOtpSync',
+    'lastReceivedOtp',
+    'otpHistory',
+    'relayStatus',
+    'relayError',
+    'appEnabled',
+    'ivacState',
+    'attempts',
+    'cycle',
+    'stageLabel',
+    'activityLogs',
+    'uiLang',
+    'uiTheme',
+    'soundEnabled',
+    'soundVolume',
+    'notifEnabled',
+    'autoFillOnLoad',
+    'showFloatingHud',
+    'telegramConfig',
+    'lastPopupTab',
+    'pendingEditorDraft',
+  ]);
+
+  profiles = Array.isArray(store.savedProfiles) && store.savedProfiles.length > 0
+    ? store.savedProfiles.map((p) => ({ ...p, webfiles: normalizeWebfiles(p.webfiles) }))
+    : (Array.isArray(presetProfiles) ? presetProfiles.map((p) => ({ ...p, webfiles: normalizeWebfiles(p.webfiles) })) : []);
+  if (!store.savedProfiles && profiles.length > 0) {
+    await chrome.storage.local.set({ savedProfiles: profiles });
   }
 
-  const initialCode = store.pairingCode || selectedProfile?.androidPairingCode || '';
-  document.getElementById('pairingInput').value = initialCode;
+  activeProfileId = store.activeProfileId || profiles[0]?.id || '';
+  vaultItems = Array.isArray(store.vaultItems) ? store.vaultItems : [];
+  otpHistory = Array.isArray(store.otpHistory) ? store.otpHistory : [];
+
+  lang = store.uiLang === 'bn' ? 'bn' : 'en';
+  if (store.uiTheme === 'light') {
+    document.documentElement.classList.add('light');
+  }
+
+  appEnabled = store.appEnabled !== false;
+  soundEnabled = store.soundEnabled !== false;
+  volume = typeof store.soundVolume === 'number' ? store.soundVolume : 0.7;
+  notifEnabled = store.notifEnabled !== false;
+  autoFillOnLoad = Boolean(store.autoFillOnLoad);
+  showFloatingHud = store.showFloatingHud !== false;
+
+  $('soundToggle').checked = soundEnabled;
+  $('volRange').value = String(volume);
+  $('volPercent').textContent = Math.round(volume * 100) + '%';
+  $('notifToggle').checked = notifEnabled;
+  $('autoFillLoadToggle').checked = autoFillOnLoad;
+  $('hudToggle').checked = showFloatingHud;
+  updateVaultProviderExtras();
+
+  const tg = store.telegramConfig || {};
+  $('tgEnabledToggle').checked = Boolean(tg.enabled);
+  $('tgTokenInput').value = tg.botToken || '';
+  $('tgChatInput').value = tg.chatId || '';
+
+  ivacState = store.ivacState || 'idle';
+  attempts = Number(store.attempts || 0);
+  cycle = Number(store.cycle || 1);
+  stageLabel = store.stageLabel || 'Idle · Ready';
+  relayStatus = store.relayStatus || 'idle';
+  relayError = store.relayError || '';
+  latestOtpRecord = store.lastReceivedOtp || null;
+
+  $('mAttempts').textContent = String(attempts);
+  $('mCycle').textContent = String(cycle);
+
+  const selected = getActiveProfile();
+  if (selected) {
+    await chrome.storage.local.set({ activeProfile: selected, activeProfileId: selected.id });
+  }
+
+  const initialCode = store.pairingCode || selected?.androidPairingCode || bridgeCfg.defaultPairingCode || '';
+  relayBaseUrl = (store.relayBaseUrl || bridgeCfg.relayBaseUrl || '').replace(/\\/+$/, '');
+  $('pairingInput').value = initialCode;
+  $('relayUrlInput').value = relayBaseUrl;
+  updatePushPreview();
+
   const autoOn = store.autoOtpSync !== false;
-  document.getElementById('autoOtpToggle').checked = autoOn;
-  renderOtpCard(store.lastReceivedOtp || null, autoOn);
+  $('autoOtpToggle').checked = autoOn;
+
+  applyLanguageUI();
+  updateProgressBar();
+  renderLogs(store.activityLogs || []);
+  refreshPortalStatus();
+
+  const reqTab = urlParams.get('tab') || store.lastPopupTab;
+  if (reqTab && $('panel-' + reqTab)) {
+    switchTab(reqTab);
+  }
+
+  // Restore editor draft & highlight target upload button when opened in Full Window Mode
+  if (isStandaloneWindow) {
+    const wantPdfParam = urlParams.get('wantPdf');
+    const wantRestore = urlParams.get('wantRestore') === '1';
+    if (store.pendingEditorDraft) {
+      openProfileEditor(null, store.pendingEditorDraft);
+      await chrome.storage.local.remove(['pendingEditorDraft']);
+    }
+    if (wantPdfParam !== null) {
+      const slotIdx = Number(wantPdfParam);
+      $('windowGuideBanner').classList.remove('hidden');
+      $('windowGuideText').textContent =
+        lang === 'bn'
+          ? \`ফুল উইন্ডো চালু আছে (ফাইল নিলে বন্ধ হবে না) — এখন PDF #\${slotIdx + 1} আপলোড বাটনে ক্লিক করুন।\`
+          : \`Full Window Mode (won't close on file dialog) — click the highlighted PDF #\${slotIdx + 1} button now.\`;
+      if (slotIdx === 0) {
+        $('uploadMainPdfBtn').classList.add('pulse-highlight');
+      } else {
+        const b = $('uploadSlotPdfBtn_' + slotIdx);
+        if (b) b.classList.add('pulse-highlight');
+      }
+    } else if (wantRestore) {
+      $('windowGuideBanner').classList.remove('hidden');
+      $('windowGuideText').textContent =
+        lang === 'bn'
+          ? 'ফুল উইন্ডো চালু আছে — এখন "JSON রিস্টোর" বাটনে ক্লিক করে ব্যাকআপ ফাইল সিলেক্ট করুন।'
+          : 'Full Window Mode active — click "Restore JSON" to pick your backup file.';
+      $('importJsonBtn').classList.add('pulse-highlight');
+    }
+  }
 
   if (initialCode && !store.pairingCode) {
     await applyPairingCode(initialCode, true);
   }
+  if (appEnabled && autoOn) {
+    sendMsg({ type: 'POLL_OTP_NOW' });
+  }
 
-  // Keep popup live-updated every 2s while open
   popupPollTimer = setInterval(() => {
-    if (document.getElementById('autoOtpToggle').checked) {
-      chrome.runtime.sendMessage({ type: 'POLL_OTP_NOW' });
+    if (appEnabled && $('autoOtpToggle').checked) {
+      sendMsg({ type: 'POLL_OTP_NOW' });
     }
   }, 2000);
 }
@@ -396,171 +2940,659 @@ initPopup();
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   if (changes.lastReceivedOtp && changes.lastReceivedOtp.newValue) {
-    const nextOtp = changes.lastReceivedOtp.newValue;
-    const autoOn = document.getElementById('autoOtpToggle').checked;
-    renderOtpCard(nextOtp, autoOn);
-    beep(nextOtp.kind === 'payment' ? 3 : 2);
-    log(\`OTP \${nextOtp.otpCode} received (\${nextOtp.sender || 'Android'}) & auto-filled!\`);
+    latestOtpRecord = changes.lastReceivedOtp.newValue;
+    beep(latestOtpRecord.kind === 'payment' ? 3 : 2);
   }
-});
-
-document.getElementById('profileSelect').addEventListener('change', async (e) => {
-  const chosen = loadedProfiles.find(p => p.id === e.target.value);
-  if (!chosen) return;
-  await chrome.storage.local.set({ activeProfileId: chosen.id });
-  document.getElementById('mDates').textContent = (chosen.preferredDates || []).length || 1;
-  document.getElementById('mNext').textContent = \`\${chosen.retryIntervalSec || 2}s\`;
-  if (chosen.androidPairingCode) {
-    await applyPairingCode(chosen.androidPairingCode, false);
+  if (changes.otpHistory) {
+    otpHistory = Array.isArray(changes.otpHistory.newValue) ? changes.otpHistory.newValue : [];
+    renderOtpHistory();
   }
+  if (changes.relayStatus) relayStatus = changes.relayStatus.newValue || 'idle';
+  if (changes.relayError) relayError = changes.relayError.newValue || '';
+  if (changes.appEnabled) {
+    appEnabled = changes.appEnabled.newValue !== false;
+    $('powerBtn').textContent = appEnabled ? (lang === 'bn' ? 'চালু' : 'ON') : (lang === 'bn' ? 'বন্ধ' : 'OFF');
+    $('powerBtn').className = 'chip chip-power ' + (appEnabled ? 'on' : 'off');
+    $('powerBanner').classList.toggle('hidden', appEnabled);
+  }
+  if (changes.ivacState) ivacState = changes.ivacState.newValue || 'idle';
+  if (changes.attempts) {
+    attempts = Number(changes.attempts.newValue || 0);
+    $('mAttempts').textContent = String(attempts);
+  }
+  if (changes.cycle) {
+    cycle = Number(changes.cycle.newValue || 1);
+    $('mCycle').textContent = String(cycle);
+  }
+  if (changes.stageLabel) {
+    stageLabel = changes.stageLabel.newValue || 'Idle · Ready';
+    $('stageText').textContent = stageLabel;
+  }
+  if (changes.activityLogs) renderLogs(changes.activityLogs.newValue || []);
+  updateProgressBar();
+  renderOtpUI(latestOtpRecord, $('autoOtpToggle').checked);
+  $('startBtn').textContent = ivacState === 'running' ? (lang === 'bn' ? 'চলছে' : 'RUNNING') : (lang === 'bn' ? 'স্টার্ট' : 'START');
 });
 
-document.getElementById('savePairingBtn').addEventListener('click', () => {
-  applyPairingCode(document.getElementById('pairingInput').value, false);
-});
+$('popoutBtn').addEventListener('click', () => openStandaloneWindow({ tab: activeTab }));
+$('dismissGuideBtn').addEventListener('click', () => $('windowGuideBanner').classList.add('hidden'));
 
-document.getElementById('syncNowBtn').addEventListener('click', () => {
-  const code = document.getElementById('pairingInput').value.trim();
-  if (code) applyPairingCode(code, true);
-  chrome.runtime.sendMessage({ type: 'POLL_OTP_NOW' }, () => {
-    log(lang === 'en' ? 'Checked relay server for new OTP.' : 'নতুন OTP-র জন্য সার্ভার চেক করা হয়েছে।');
-  });
-});
+async function setPowerState(nextOn) {
+  appEnabled = nextOn;
+  await sendMsg({ type: 'TOGGLE_APP_POWER', enabled: nextOn });
+  applyLanguageUI();
+  await appendLog(nextOn ? 'Extension powered ON.' : 'Extension powered OFF.');
+}
 
-document.getElementById('autoOtpToggle').addEventListener('change', async (e) => {
-  const enabled = e.target.checked;
-  await chrome.storage.local.set({ autoOtpSync: enabled });
-  chrome.runtime.sendMessage({ type: 'TOGGLE_AUTO_OTP', enabled });
-  renderOtpCard(latestOtpRecord, enabled);
-});
+$('powerBtn').addEventListener('click', () => setPowerState(!appEnabled));
+$('powerResumeBtn').addEventListener('click', () => setPowerState(true));
 
-document.getElementById('copyOtpBtn').addEventListener('click', async () => {
-  if (!latestOtpRecord?.otpCode) return;
-  await navigator.clipboard.writeText(String(latestOtpRecord.otpCode));
-  log(\`Copied OTP \${latestOtpRecord.otpCode}\`);
-});
-
-document.getElementById('fillOtpBtn').addEventListener('click', () => {
-  if (!latestOtpRecord?.otpCode) return;
-  chrome.runtime.sendMessage({ type: 'FILL_OTP_ACTIVE_TAB', otpCode: latestOtpRecord.otpCode }, () => {
-    log(\`Filled OTP \${latestOtpRecord.otpCode} into active tab.\`);
-  });
-});
-
-document.getElementById('langBtn').addEventListener('click', () => {
+$('langBtn').addEventListener('click', async () => {
   lang = lang === 'en' ? 'bn' : 'en';
-  document.getElementById('lblProfile').textContent = lang === 'en' ? 'Profile' : 'প্রোফাইল';
-  document.getElementById('lblPairing').textContent = lang === 'en' ? 'Android OTP Pairing (2s Live)' : 'এন্ড্রোয়েড OTP পিয়ারিং (২ সেকেন্ড লাইভ)';
-  document.getElementById('lblAutoOtp').textContent = lang === 'en' ? 'Auto' : 'অটো';
-  document.getElementById('savePairingBtn').textContent = lang === 'en' ? 'Save' : 'সেভ';
-  document.getElementById('syncNowBtn').textContent = lang === 'en' ? 'Sync' : 'সিঙ্ক';
-  document.getElementById('copyOtpBtn').textContent = lang === 'en' ? 'Copy' : 'কপি';
-  document.getElementById('fillOtpBtn').textContent = lang === 'en' ? 'Fill Tab' : 'অটো-ফিল';
-  document.getElementById('lblStage').textContent = lang === 'en' ? 'Stage' : 'ধাপ';
-  document.getElementById('lblSound').textContent = lang === 'en' ? 'Sound' : 'সাউন্ড';
-  document.getElementById('lblLog').textContent = lang === 'en' ? 'Activity Log' : 'কার্যক্রমের লগ';
-  document.getElementById('lblAtt').textContent = lang === 'en' ? 'Attempts' : 'চেষ্টা';
-  document.getElementById('lblCyc').textContent = lang === 'en' ? 'Cycle' : 'সাইকেল';
-  document.getElementById('lblDat').textContent = lang === 'en' ? 'Dates' : 'তারিখ';
-  document.getElementById('lblNxt').textContent = lang === 'en' ? 'Next' : 'পরবর্তী';
-  document.getElementById('startBtn').textContent =
-    status === 'running'
-      ? (lang === 'en' ? 'RUNNING' : 'চলছে')
-      : (lang === 'en' ? 'START' : 'স্টার্ট');
-  document.getElementById('pauseBtn').textContent = lang === 'en' ? 'PAUSE' : 'পজ';
-  document.getElementById('stopBtn').textContent = lang === 'en' ? 'STOP' : 'স্টপ';
-  renderOtpCard(latestOtpRecord, document.getElementById('autoOtpToggle').checked);
+  await chrome.storage.local.set({ uiLang: lang });
+  applyLanguageUI();
 });
 
-document.getElementById('themeBtn').addEventListener('click', (e) => {
-  document.documentElement.classList.toggle('light');
-  e.target.textContent = document.documentElement.classList.contains('light') ? 'Dark' : 'Light';
+$('themeBtn').addEventListener('click', async () => {
+  const isLight = document.documentElement.classList.toggle('light');
+  $('themeBtn').textContent = isLight ? (lang === 'bn' ? 'ডার্ক' : 'Dark') : (lang === 'bn' ? 'লাইট' : 'Light');
+  await chrome.storage.local.set({ uiTheme: isLight ? 'light' : 'dark' });
 });
 
-document.getElementById('soundToggle').addEventListener('change', (e) => {
-  soundEnabled = e.target.checked;
-});
-document.getElementById('volRange').addEventListener('input', (e) => {
-  volume = parseFloat(e.target.value);
+$('profileSelect').addEventListener('change', async (e) => {
+  const chosen = profiles.find((p) => p.id === e.target.value);
+  if (!chosen) return;
+  activeProfileId = chosen.id;
+  await chrome.storage.local.set({ activeProfileId: chosen.id, activeProfile: chosen });
+  renderProfileDropdown();
+  renderProfileList();
+  if (chosen.androidPairingCode) await applyPairingCode(chosen.androidPairingCode, true);
+  await sendMsg({ type: 'SYNC_PROFILE_TO_TABS', profile: chosen });
 });
 
-document.getElementById('startBtn').addEventListener('click', () => {
-  status = 'running';
-  attempts++;
-  document.getElementById('mAttempts').textContent = attempts;
-  const pairingCode = document.getElementById('pairingInput').value.trim();
-  chrome.runtime.sendMessage({
+$('openIvacBtn').addEventListener('click', async () => {
+  await sendMsg({ type: 'OPEN_IVAC_TAB' });
+});
+
+$('fillPageBtn').addEventListener('click', async () => {
+  const chosen = getActiveProfile();
+  if (!chosen) return;
+  const resp = await sendMsg({ type: 'FILL_PROFILE_ACTIVE_TAB', profile: chosen });
+  if (resp.ok) {
+    beep(1);
+    await appendLog(
+      lang === 'en'
+        ? \`Filled \${resp.filledCount || 0} field(s) on active IVAC tab.\`
+        : \`অ্যাক্টিভ IVAC ট্যাবে \${resp.filledCount || 0}টি ফিল্ড ফিলাপ হয়েছে।\`
+    );
+  } else {
+    await appendLog(\`Open payment.ivacbd.com tab first (\${resp.error || 'no tab'}).\`);
+  }
+});
+
+$('startBtn').addEventListener('click', async () => {
+  if (!appEnabled) await setPowerState(true);
+  const chosen = getActiveProfile();
+  const pairingCode = $('pairingInput').value.trim();
+  const rUrl = $('relayUrlInput').value.trim().replace(/\\/+$/, '');
+  const resp = await sendMsg({
     type: 'START_ASSISTANT',
-    profileId: document.getElementById('profileSelect').value,
-    pairingCode
+    profileId: chosen?.id || '',
+    profile: chosen,
+    pairingCode,
+    relayBaseUrl: rUrl,
   });
   beep(1);
-  log('Started profile assistant + 2s live OTP sync.');
-});
-document.getElementById('pauseBtn').addEventListener('click', () => {
-  status = 'paused';
-  chrome.runtime.sendMessage({ type: 'PAUSE_ASSISTANT' });
-  log('Workflow paused.');
-});
-document.getElementById('stopBtn').addEventListener('click', () => {
-  status = 'stopped';
-  chrome.runtime.sendMessage({ type: 'STOP_ASSISTANT' });
-  log('Workflow stopped.');
-});
-document.getElementById('copyCookieBtn').addEventListener('click', async () => {
-  try {
-    const cookies = await chrome.cookies.getAll({ domain: 'ivacbd.com' });
-    await navigator.clipboard.writeText(JSON.stringify(cookies, null, 2));
-    log(\`Copied \${cookies.length} session cookie(s).\`);
-  } catch (err) {
-    log('Cookie permission required on active IVAC tab.');
+  if (resp.ok) {
+    const tabNote = resp.portalTabs > 0
+      ? \`(\${resp.portalTabs} IVAC tab connected)\`
+      : '(Open payment.ivacbd.com to auto-scan)';
+    await appendLog(\`Started \${chosen?.label || 'Profile'} \${tabNote}\`);
+    refreshPortalStatus();
+  } else {
+    await appendLog(\`Start error: \${resp.error || 'unknown'}\`);
   }
 });
 
-window.addEventListener('unload', () => {
+$('pauseBtn').addEventListener('click', async () => {
+  await sendMsg({ type: 'PAUSE_ASSISTANT' });
+  await appendLog(lang === 'en' ? 'Workflow paused.' : 'ওয়ার্কফ্লো পজ করা হয়েছে।');
+});
+
+$('stopBtn').addEventListener('click', async () => {
+  await sendMsg({ type: 'STOP_ASSISTANT' });
+  await appendLog(lang === 'en' ? 'Workflow stopped.' : 'ওয়ার্কফ্লো বন্ধ করা হয়েছে।');
+});
+
+$('clearLogBtn').addEventListener('click', async () => {
+  await chrome.storage.local.set({ activityLogs: [] });
+  renderLogs([]);
+});
+
+$('genPairBtn').addEventListener('click', () => {
+  $('pairingInput').value = genPairingCode();
+});
+
+$('savePairingBtn').addEventListener('click', async () => {
+  const rUrl = $('relayUrlInput').value.trim().replace(/\\/+$/, '');
+  if (rUrl) {
+    relayBaseUrl = rUrl;
+    await chrome.storage.local.set({ relayBaseUrl: rUrl });
+    updatePushPreview();
+  }
+  await applyPairingCode($('pairingInput').value, false);
+});
+
+async function triggerSyncNow() {
+  const rUrl = $('relayUrlInput').value.trim().replace(/\\/+$/, '');
+  if (rUrl) await chrome.storage.local.set({ relayBaseUrl: rUrl });
+  const code = $('pairingInput').value.trim();
+  if (code) await applyPairingCode(code, true);
+  const resp = await sendMsg({ type: 'POLL_OTP_NOW' });
+  await appendLog(resp.ok ? 'Synced with OTP relay server.' : \`Sync error: \${resp.error || 'unreachable'}\`);
+}
+
+$('syncNowBtn').addEventListener('click', triggerSyncNow);
+$('runSyncOtpBtn').addEventListener('click', triggerSyncNow);
+$('relayUrlInput').addEventListener('input', updatePushPreview);
+
+$('copyPushApiBtn').addEventListener('click', async () => {
+  const clean = ($('relayUrlInput').value.trim() || relayBaseUrl || '').replace(/\\/+$/, '');
+  if (!clean) return;
+  try {
+    await navigator.clipboard.writeText(\`\${clean}/api/otp/push\`);
+    await appendLog('Copied POST /api/otp/push API URL.');
+  } catch (_e) {}
+});
+
+$('testRelayBtn').addEventListener('click', async () => {
+  const rUrl = $('relayUrlInput').value.trim().replace(/\\/+$/, '');
+  if (!rUrl) return;
+  relayBaseUrl = rUrl;
+  await chrome.storage.local.set({ relayBaseUrl: rUrl });
+  updatePushPreview();
+  const resp = await sendMsg({ type: 'TEST_RELAY_SERVER', relayBaseUrl: rUrl });
+  await appendLog(resp.ok ? 'Relay server connected!' : \`Relay failed: \${resp.error || 'HTTP error'}\`);
+});
+
+$('autoOtpToggle').addEventListener('change', async (e) => {
+  const enabled = e.target.checked;
+  await chrome.storage.local.set({ autoOtpSync: enabled });
+  await sendMsg({ type: 'TOGGLE_AUTO_OTP', enabled });
+  renderOtpUI(latestOtpRecord, enabled);
+});
+
+async function copyLatestOtp() {
+  if (!latestOtpRecord?.otpCode) return;
+  try {
+    await navigator.clipboard.writeText(String(latestOtpRecord.otpCode));
+    await appendLog(\`Copied OTP \${latestOtpRecord.otpCode}\`);
+  } catch (_e) {}
+}
+
+async function fillLatestOtp() {
+  if (!latestOtpRecord?.otpCode) return;
+  const resp = await sendMsg({ type: 'FILL_OTP_ACTIVE_TAB', otpCode: latestOtpRecord.otpCode });
+  await appendLog(resp.ok ? \`Filled OTP \${latestOtpRecord.otpCode} to tab.\` : \`Fill failed: \${resp.error || 'open IVAC/payment tab'}\`);
+}
+
+$('copyOtpBtn').addEventListener('click', copyLatestOtp);
+$('runCopyOtpBtn').addEventListener('click', copyLatestOtp);
+$('fillOtpBtn').addEventListener('click', fillLatestOtp);
+$('runFillOtpBtn').addEventListener('click', fillLatestOtp);
+
+$('manualFillOtpBtn').addEventListener('click', async () => {
+  const code = $('manualOtpInput').value.trim();
+  if (!code) return;
+  const resp = await sendMsg({ type: 'FILL_OTP_ACTIVE_TAB', otpCode: code });
+  if (resp.ok) beep(1);
+  await appendLog(resp.ok ? \`Filled manual OTP \${code} into active tab.\` : \`Manual fill error: \${resp.error || 'open portal tab'}\`);
+});
+
+$('clearOtpHistBtn').addEventListener('click', async () => {
+  otpHistory = [];
+  await chrome.storage.local.set({ otpHistory: [], lastReceivedOtp: null });
+  latestOtpRecord = null;
+  renderOtpHistory();
+  renderOtpUI(null, $('autoOtpToggle').checked);
+});
+
+$('soundToggle').addEventListener('change', async (e) => {
+  soundEnabled = e.target.checked;
+  await chrome.storage.local.set({ soundEnabled });
+});
+$('testSoundBtn').addEventListener('click', () => beep(3));
+$('volRange').addEventListener('input', async (e) => {
+  volume = parseFloat(e.target.value);
+  $('volPercent').textContent = Math.round(volume * 100) + '%';
+  await chrome.storage.local.set({ soundVolume: volume });
+});
+$('notifToggle').addEventListener('change', async (e) => {
+  notifEnabled = e.target.checked;
+  await chrome.storage.local.set({ notifEnabled });
+});
+$('autoFillLoadToggle').addEventListener('change', async (e) => {
+  autoFillOnLoad = e.target.checked;
+  await chrome.storage.local.set({ autoFillOnLoad });
+  await sendMsg({ type: 'SYNC_SETTINGS_TO_TABS', autoFillOnLoad, showFloatingHud });
+});
+$('hudToggle').addEventListener('change', async (e) => {
+  showFloatingHud = e.target.checked;
+  await chrome.storage.local.set({ showFloatingHud });
+  await sendMsg({ type: 'SYNC_SETTINGS_TO_TABS', autoFillOnLoad, showFloatingHud });
+});
+
+async function saveTelegramSettings() {
+  const cfg = {
+    enabled: $('tgEnabledToggle').checked,
+    botToken: $('tgTokenInput').value.trim(),
+    chatId: $('tgChatInput').value.trim(),
+  };
+  await chrome.storage.local.set({ telegramConfig: cfg });
+  return cfg;
+}
+
+$('saveTgBtn').addEventListener('click', async () => {
+  await saveTelegramSettings();
+  $('tgStatusMsg').textContent = lang === 'en' ? 'Telegram settings saved.' : 'টেলিগ্রাম সেটিংস সেভ হয়েছে।';
+});
+
+$('testTgBtn').addEventListener('click', async () => {
+  const cfg = await saveTelegramSettings();
+  $('tgStatusMsg').textContent = lang === 'en' ? 'Sending test message...' : 'টেস্ট মেসেজ পাঠানো হচ্ছে...';
+  const resp = await sendMsg({ type: 'TEST_TELEGRAM', telegramConfig: cfg });
+  $('tgStatusMsg').textContent = resp.ok
+    ? lang === 'en' ? 'Telegram test message sent!' : 'টেলিগ্রাম টেস্ট মেসেজ পাঠানো হয়েছে!'
+    : 'Error: ' + (resp.error || 'Check Bot Token & Chat ID');
+});
+
+$('exportJsonBtn').addEventListener('click', async () => {
+  const telegramConfig = await saveTelegramSettings();
+  const payload = {
+    app: 'Slot Master Pro 3.26.0',
+    exportedAt: new Date().toISOString(),
+    profiles,
+    relayBaseUrl: $('relayUrlInput').value.trim(),
+    pairingCode: $('pairingInput').value.trim(),
+    soundEnabled,
+    soundVolume: volume,
+    notifEnabled,
+    autoFillOnLoad,
+    showFloatingHud,
+    telegramConfig,
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'slot-master-extension-backup.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  $('backupStatusMsg').textContent = lang === 'en' ? 'Backup JSON downloaded.' : 'ব্যাকআপ JSON ডাউনলোড হয়েছে।';
+});
+
+$('importJsonBtn').addEventListener('click', () => {
+  if (!isStandaloneWindow) {
+    openStandaloneWindow({ tab: 'settings', wantRestore: true });
+    return;
+  }
+  $('importJsonBtn').classList.remove('pulse-highlight');
+  $('importJsonFile').click();
+});
+
+$('importJsonFile').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    if (Array.isArray(data.profiles) && data.profiles.length > 0) {
+      profiles = data.profiles.map((p) => ({ ...p, webfiles: normalizeWebfiles(p.webfiles) }));
+      activeProfileId = profiles[0].id;
+      await persistProfiles();
+    }
+    if (data.relayBaseUrl) {
+      relayBaseUrl = String(data.relayBaseUrl).replace(/\\/+$/, '');
+      $('relayUrlInput').value = relayBaseUrl;
+      updatePushPreview();
+      await chrome.storage.local.set({ relayBaseUrl });
+    }
+    if (data.pairingCode) await applyPairingCode(data.pairingCode, true);
+
+    const restoredPrefs = {};
+    if (typeof data.soundEnabled === 'boolean') {
+      soundEnabled = data.soundEnabled;
+      $('soundToggle').checked = soundEnabled;
+      restoredPrefs.soundEnabled = soundEnabled;
+    }
+    if (typeof data.soundVolume === 'number') {
+      volume = Math.max(0, Math.min(1, data.soundVolume));
+      $('volRange').value = String(volume);
+      $('volPercent').textContent = Math.round(volume * 100) + '%';
+      restoredPrefs.soundVolume = volume;
+    }
+    if (typeof data.notifEnabled === 'boolean') {
+      notifEnabled = data.notifEnabled;
+      $('notifToggle').checked = notifEnabled;
+      restoredPrefs.notifEnabled = notifEnabled;
+    }
+    if (typeof data.autoFillOnLoad === 'boolean') {
+      autoFillOnLoad = data.autoFillOnLoad;
+      $('autoFillLoadToggle').checked = autoFillOnLoad;
+      restoredPrefs.autoFillOnLoad = autoFillOnLoad;
+    }
+    if (typeof data.showFloatingHud === 'boolean') {
+      showFloatingHud = data.showFloatingHud;
+      $('hudToggle').checked = showFloatingHud;
+      restoredPrefs.showFloatingHud = showFloatingHud;
+    }
+    if (data.telegramConfig && typeof data.telegramConfig === 'object') {
+      $('tgEnabledToggle').checked = Boolean(data.telegramConfig.enabled);
+      $('tgTokenInput').value = data.telegramConfig.botToken || '';
+      $('tgChatInput').value = data.telegramConfig.chatId || '';
+      restoredPrefs.telegramConfig = data.telegramConfig;
+    }
+    if (Object.keys(restoredPrefs).length > 0) {
+      await chrome.storage.local.set(restoredPrefs);
+      await sendMsg({ type: 'SYNC_SETTINGS_TO_TABS', autoFillOnLoad, showFloatingHud });
+    }
+
+    renderProfileDropdown();
+    renderProfileList();
+    $('backupStatusMsg').textContent = lang === 'en' ? \`Restored \${profiles.length} profile(s) & settings.\` : \`\${profiles.length}টি প্রোফাইল ও সেটিংস রিস্টোর হয়েছে।\`;
+  } catch (_err) {
+    $('backupStatusMsg').textContent = lang === 'en' ? 'Invalid backup JSON file.' : 'সঠিক ব্যাকআপ JSON ফাইল নয়।';
+  }
+  e.target.value = '';
+});
+
+$('openOptionsBtn').addEventListener('click', () => {
+  chrome.runtime.openOptionsPage();
+});
+
+window.addEventListener('pagehide', () => {
   if (popupPollTimer) clearInterval(popupPollTimer);
 });
 `
   );
 
+  zip.file('background.js', getExtensionBackgroundJs(relayOrigin));
+  zip.file('content.js', getExtensionContentJs());
+
   zip.file(
-    'presets/bridge.json',
-    JSON.stringify(
-      {
-        relayBaseUrl: bridgeOrigin,
-        defaultPairingCode: profiles[0]?.androidPairingCode || '',
-        pollIntervalMs: 2000,
-        profilePairingCodes: Object.fromEntries(
-          profiles.map((p) => [p.id, p.androidPairingCode])
-        ),
-      },
-      null,
-      2
-    )
+    'options.html',
+    `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Slot Master Pro 3.26.0 — Settings</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #070e17; color: #f1f5f9; padding: 28px; max-width: 640px; margin: 0 auto; }
+    .card { background: #0d1624; border: 1px solid #1e293b; border-radius: 12px; padding: 18px; margin-top: 16px; }
+    label { display: block; font-size: 12px; color: #94a3b8; font-weight: 600; margin-bottom: 6px; }
+    input { width: 100%; box-sizing: border-box; padding: 9px 11px; border-radius: 8px; border: 1px solid #334155; background: #070e17; color: #f8fafc; font-family: monospace; font-size: 13px; margin-bottom: 12px; }
+    button { border: 0; border-radius: 999px; padding: 8px 16px; font-weight: 700; cursor: pointer; background: #10b981; color: #fff; margin-right: 8px; }
+    .sec { background: #1e293b; color: #e2e8f0; }
+    .msg { margin-top: 10px; font-size: 12px; color: #34d399; }
+  </style>
+</head>
+<body>
+  <h2>Slot Master Pro 3.26.0 — Extension Options</h2>
+  <div class="card">
+    <label for="relayUrl">Android OTP Relay Base URL (Use Public ais-pre URL)</label>
+    <input id="relayUrl" type="url" />
+    <label for="pairingCode">Default Android Pairing Code</label>
+    <input id="pairingCode" type="text" />
+    <button id="saveBtn" type="button">Save &amp; Reconnect</button>
+    <button id="testBtn" class="sec" type="button">Test Server</button>
+    <div id="status" class="msg"></div>
+  </div>
+  <script src="options.js"></script>
+</body>
+</html>
+`
   );
 
   zip.file(
-    'background.js',
-    `const RELAY_BASE_URL = '${bridgeOrigin}';
+    'options.js',
+    `async function loadOptions() {
+  try {
+    if (!chrome?.runtime?.id) return;
+    const store = await chrome.storage.local.get(['relayBaseUrl', 'pairingCode']);
+    const cfg = await fetch(chrome.runtime.getURL('presets/bridge.json')).then((r) => r.json()).catch(() => ({}));
+    document.getElementById('relayUrl').value = store.relayBaseUrl || cfg.relayBaseUrl || '';
+    document.getElementById('pairingCode').value = store.pairingCode || cfg.defaultPairingCode || '';
+  } catch (_e) {}
+}
+
+document.getElementById('saveBtn').addEventListener('click', async () => {
+  try {
+    if (!chrome?.runtime?.id) {
+      document.getElementById('status').textContent = 'Extension reloaded — please refresh this page.';
+      return;
+    }
+    const relayBaseUrl = document.getElementById('relayUrl').value.trim().replace(/\\/+$/, '');
+    const pairingCode = document.getElementById('pairingCode').value.trim().toUpperCase();
+    await chrome.storage.local.set({ relayBaseUrl, pairingCode, lastOtpTs: 0, lastOtpId: '' });
+    chrome.runtime.sendMessage({ type: 'SET_PAIRING_CODE', pairingCode }, () => {
+      void chrome.runtime.lastError;
+      document.getElementById('status').textContent = 'Settings saved and OTP sync restarted.';
+    });
+  } catch (_e) {
+    document.getElementById('status').textContent = 'Could not save settings. Please refresh and retry.';
+  }
+});
+
+document.getElementById('testBtn').addEventListener('click', () => {
+  try {
+    if (!chrome?.runtime?.id) {
+      document.getElementById('status').textContent = 'Extension reloaded — please refresh this page.';
+      return;
+    }
+    const relayBaseUrl = document.getElementById('relayUrl').value.trim().replace(/\\/+$/, '');
+    document.getElementById('status').textContent = 'Testing connection...';
+    chrome.runtime.sendMessage({ type: 'TEST_RELAY_SERVER', relayBaseUrl }, (res) => {
+      if (chrome.runtime.lastError || !res?.ok) {
+        document.getElementById('status').textContent =
+          'Connection failed: ' + (res?.error || chrome.runtime.lastError?.message || 'Check URL');
+        return;
+      }
+      document.getElementById('status').textContent = 'Connected: ' + (res.service || 'OTP Relay Online');
+    });
+  } catch (_e) {
+    document.getElementById('status').textContent = 'Connection check failed. Please refresh and retry.';
+  }
+});
+
+loadOptions();
+`
+  );
+
+  zip.file('README.md', getExtensionReadmeMd());
+
+  const blob = await zip.generateAsync({type: 'blob'});
+  triggerDownload(blob, 'Slot-Master-Pro-3.26.0-Chrome-Extension.zip');
+}
+
+export function getExtensionBackgroundJs(relayOrigin: string): string {
+  return `const DEFAULT_RELAY_BASE_URL = '${relayOrigin}';
 const FAST_POLL_MS = 2000;
 let fastPollTimer = null;
 let isPollingNow = false;
 
-async function ensureAlarmAndFastPoll() {
-  chrome.alarms.create('otpPollKeepAlive', { periodInMinutes: 0.5 });
-  const store = await chrome.storage.local.get(['autoOtpSync']);
-  if (store.autoOtpSync === false) {
-    stopFastPoll();
-    return;
+function isPortalUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  return (
+    url.includes('ivacbd.com') ||
+    url.includes('indianvisa-bangladesh.nic.in') ||
+    url.includes('bka.sh') ||
+    url.includes('bkash.com') ||
+    url.includes('mynagad.com') ||
+    url.includes('nagad.com.bd') ||
+    url.includes('sslcommerz.com') ||
+    url.includes('upaybd.com') ||
+    url.includes('dutchbanglabank.com')
+  );
+}
+
+function isInjectableUrl(url) {
+  return typeof url === 'string' && (url.startsWith('https://') || url.startsWith('http://'));
+}
+
+async function safeNotify(title, message, priority) {
+  try {
+    const s = await chrome.storage.local.get(['notifEnabled']);
+    if (s.notifEnabled === false) return;
+    chrome.notifications.create(
+      {
+        type: 'basic',
+        iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
+        title: String(title || 'Slot Master Pro 3.26.0'),
+        message: String(message || ''),
+        priority: priority || 1,
+      },
+      () => {
+        void chrome.runtime.lastError;
+      }
+    );
+  } catch (_e) {}
+}
+
+function updateBadge(state) {
+  try {
+    if (state === 'off') {
+      chrome.action.setBadgeText({ text: 'OFF' });
+      chrome.action.setBadgeBackgroundColor({ color: '#e11d48' });
+    } else if (state === 'running') {
+      chrome.action.setBadgeText({ text: 'RUN' });
+      chrome.action.setBadgeBackgroundColor({ color: '#10b981' });
+    } else if (state === 'paused') {
+      chrome.action.setBadgeText({ text: 'PAU' });
+      chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
+    } else if (state === 'otp') {
+      chrome.action.setBadgeText({ text: 'OTP' });
+      chrome.action.setBadgeBackgroundColor({ color: '#06b6d4' });
+    } else if (state === 'hit') {
+      chrome.action.setBadgeText({ text: 'HIT' });
+      chrome.action.setBadgeBackgroundColor({ color: '#16a34a' });
+    } else {
+      chrome.action.setBadgeText({ text: '' });
+    }
+  } catch (_e) {}
+}
+
+async function appendBgLog(msg) {
+  try {
+    const line = \`[\${new Date().toLocaleTimeString()}] \${msg}\`;
+    const store = await chrome.storage.local.get(['activityLogs']);
+    const next = [line, ...(Array.isArray(store.activityLogs) ? store.activityLogs : [])].slice(0, 45);
+    await chrome.storage.local.set({ activityLogs: next });
+  } catch (_e) {}
+}
+
+async function sendToTabWithAutoInject(tabId, message) {
+  const firstTry = await new Promise((resolve) => {
+    chrome.tabs.sendMessage(tabId, message, (resp) => {
+      if (chrome.runtime.lastError) {
+        resolve(null);
+        return;
+      }
+      resolve(resp || { ok: true });
+    });
+  });
+  if (firstTry) return firstTry;
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      files: ['content.js'],
+    });
+    return await new Promise((resolve) => {
+      chrome.tabs.sendMessage(tabId, message, (resp) => {
+        if (chrome.runtime.lastError) {
+          resolve({ ok: false, error: chrome.runtime.lastError.message });
+          return;
+        }
+        resolve(resp || { ok: true });
+      });
+    });
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Injection failed' };
   }
-  startFastPoll();
+}
+
+async function broadcastToPortalTabs(message) {
+  try {
+    const tabs = await chrome.tabs.query({});
+    let delivered = 0;
+    for (const tab of tabs) {
+      if (!tab.id || !isPortalUrl(tab.url)) continue;
+      const res = await sendToTabWithAutoInject(tab.id, message);
+      if (res && res.ok !== false) delivered += 1;
+    }
+    return delivered;
+  } catch (_e) {
+    return 0;
+  }
+}
+
+async function injectIntoExistingPortalTabs() {
+  try {
+    const tabs = await chrome.tabs.query({});
+    for (const tab of tabs) {
+      if (!tab.id || !isPortalUrl(tab.url)) continue;
+      chrome.scripting
+        .executeScript({ target: { tabId: tab.id, allFrames: true }, files: ['content.js'] })
+        .catch(() => {});
+    }
+  } catch (_e) {}
+}
+
+async function getRelayConfig() {
+  let store = {};
+  try {
+    store = await chrome.storage.local.get([
+      'appEnabled',
+      'pairingCode',
+      'relayBaseUrl',
+      'autoOtpSync',
+      'lastOtpTs',
+      'lastOtpId',
+    ]);
+  } catch (_e) {
+    store = {};
+  }
+  let code = store.pairingCode || '';
+  let relayBaseUrl = (store.relayBaseUrl || '').replace(/\\/+$/, '');
+
+  if (!code || !relayBaseUrl) {
+    try {
+      const cfg = await fetch(chrome.runtime.getURL('presets/bridge.json')).then((r) => r.json());
+      if (!code && cfg.defaultPairingCode) {
+        code = String(cfg.defaultPairingCode).trim().toUpperCase();
+        await chrome.storage.local.set({ pairingCode: code }).catch(() => {});
+      }
+      if (!relayBaseUrl && cfg.relayBaseUrl) {
+        relayBaseUrl = String(cfg.relayBaseUrl).trim().replace(/\\/+$/, '');
+        await chrome.storage.local.set({ relayBaseUrl }).catch(() => {});
+      }
+    } catch (_e) {}
+  }
+
+  return {
+    appEnabled: store.appEnabled !== false,
+    pairingCode: code,
+    relayBaseUrl: relayBaseUrl || DEFAULT_RELAY_BASE_URL,
+    autoOtpSync: store.autoOtpSync !== false,
+    lastOtpTs: Number(store.lastOtpTs || 0),
+    lastOtpId: store.lastOtpId || '',
+  };
 }
 
 function startFastPoll() {
-  if (fastPollTimer) return;
-  pollAndroidOtp();
+  if (fastPollTimer) clearInterval(fastPollTimer);
+  pollAndroidOtp().catch(() => {});
   fastPollTimer = setInterval(() => {
-    pollAndroidOtp();
+    pollAndroidOtp().catch(() => {});
   }, FAST_POLL_MS);
 }
 
@@ -571,66 +3603,120 @@ function stopFastPoll() {
   }
 }
 
-chrome.runtime.onInstalled.addListener(() => {
-  console.log('Slot Master Pro 3.26.0 installed (2s fast OTP bridge active).');
-  chrome.storage.local.get(['autoOtpSync'], (res) => {
-    if (typeof res.autoOtpSync === 'undefined') {
-      chrome.storage.local.set({ autoOtpSync: true });
+async function ensureAlarmAndFastPoll() {
+  try {
+    chrome.alarms.create('otpPollKeepAlive', { periodInMinutes: 0.5 }, () => {
+      if (chrome.runtime.lastError) {
+        try {
+          chrome.alarms.create('otpPollKeepAlive', { periodInMinutes: 1 });
+        } catch (_e3) {}
+      }
+    });
+  } catch (_e) {
+    try {
+      chrome.alarms.create('otpPollKeepAlive', { periodInMinutes: 1 });
+    } catch (_e2) {}
+  }
+  try {
+    const store = await chrome.storage.local.get(['appEnabled', 'autoOtpSync', 'ivacState']);
+    if (store.appEnabled === false) {
+      updateBadge('off');
+      stopFastPoll();
+      return;
     }
-    ensureAlarmAndFastPoll();
-  });
+    if (store.ivacState) updateBadge(store.ivacState);
+    if (store.autoOtpSync === false) {
+      stopFastPoll();
+      return;
+    }
+    startFastPoll();
+  } catch (_e) {}
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  (async () => {
+    try {
+      await getRelayConfig();
+      await ensureAlarmAndFastPoll();
+      await injectIntoExistingPortalTabs();
+    } catch (_e) {}
+  })();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  ensureAlarmAndFastPoll();
+  (async () => {
+    try {
+      await ensureAlarmAndFastPoll();
+      await injectIntoExistingPortalTabs();
+    } catch (_e) {}
+  })();
 });
 
-async function injectOtpIntoActiveTab(otpCode) {
+async function findTargetWebTab(preferPortal) {
   try {
-    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    const tabId = tabs[0]?.id;
-    if (!tabId) return false;
+    const curTabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (curTabs[0]?.id && isInjectableUrl(curTabs[0].url)) {
+      if (!preferPortal || isPortalUrl(curTabs[0].url)) return curTabs[0];
+    }
+    const normalActive = await chrome.tabs.query({ active: true, windowType: 'normal' });
+    const portalNormal = normalActive.find((t) => t.id && isPortalUrl(t.url));
+    if (portalNormal) return portalNormal;
+    if (!preferPortal) {
+      const anyNormal = normalActive.find((t) => t.id && isInjectableUrl(t.url));
+      if (anyNormal) return anyNormal;
+    }
+    const all = await chrome.tabs.query({});
+    const anyPortal = all.find((t) => t.id && isPortalUrl(t.url));
+    if (anyPortal) return anyPortal;
+    if (curTabs[0]?.id && isInjectableUrl(curTabs[0].url)) return curTabs[0];
+    return normalActive.find((t) => t.id && isInjectableUrl(t.url)) || null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+async function injectOtpIntoActiveTab(otpCode) {
+  const cleanOtp = String(otpCode || '').trim();
+  if (!cleanOtp) return { ok: false, error: 'Empty OTP' };
+
+  const portalHits = await broadcastToPortalTabs({ type: 'EXT_FILL_OTP', otp: cleanOtp });
+
+  try {
+    const tab = await findTargetWebTab(false);
+    if (!tab?.id || !isInjectableUrl(tab.url)) {
+      return portalHits > 0
+        ? { ok: true, note: 'Sent to portal tabs' }
+        : { ok: false, error: 'Open IVAC or bKash/Nagad tab first' };
+    }
     await chrome.scripting.executeScript({
-      target: { tabId },
+      target: { tabId: tab.id, allFrames: true },
       func: (otp) => {
-        const cleanOtp = String(otp || '').trim();
-        if (!cleanOtp) return;
-
-        // 1) Broadcast to content script listener
-        window.postMessage({ source: 'IVAC_PRO_EXT', action: 'FILL_OTP', payload: { otp: cleanOtp } }, '*');
-
-        // 2) Direct framework-safe DOM fill (works on React/Vue/Angular & payment gateways)
-        const setNativeVal = (el, val) => {
+        const val = String(otp || '').trim();
+        if (!val) return false;
+        const setVal = (el, v) => {
           const proto = Object.getPrototypeOf(el);
-          const desc = Object.getOwnPropertyDescriptor(proto, 'value') ||
+          const desc =
+            Object.getOwnPropertyDescriptor(proto, 'value') ||
             Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
-          if (desc && desc.set) desc.set.call(el, val);
-          else el.value = val;
+          if (desc && desc.set) desc.set.call(el, v);
+          else el.value = v;
           el.dispatchEvent(new Event('input', { bubbles: true }));
           el.dispatchEvent(new Event('change', { bubbles: true }));
           el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+          el.style.outline = '2px solid #10b981';
+          setTimeout(() => { el.style.outline = ''; }, 2400);
         };
-
-        const isVisible = (el) => {
+        const isVis = (el) => {
           if (!el || el.disabled || el.readOnly) return false;
-          const style = window.getComputedStyle(el);
-          return style.display !== 'none' && style.visibility !== 'hidden' && el.offsetParent !== null;
+          const st = window.getComputedStyle(el);
+          return st.display !== 'none' && st.visibility !== 'hidden' && el.offsetParent !== null;
         };
-
-        // Check split single-character OTP boxes (e.g. 4 or 6 separate boxes)
-        const singleCharBoxes = Array.from(
-          document.querySelectorAll('input[maxlength="1"]')
-        ).filter(isVisible);
-        if (singleCharBoxes.length >= 4 && singleCharBoxes.length <= 8) {
-          const digits = cleanOtp.split('');
-          singleCharBoxes.forEach((box, idx) => {
-            if (digits[idx] !== undefined) setNativeVal(box, digits[idx]);
-          });
-          return;
+        const boxes = Array.from(document.querySelectorAll('input[maxlength="1"]')).filter(isVis);
+        if (boxes.length >= 4 && boxes.length <= 8) {
+          val.split('').forEach((d, idx) => { if (boxes[idx]) setVal(boxes[idx], d); });
+          return true;
         }
-
-        // Otherwise match standard OTP / verification code input
-        const selectors = [
+        const sels = [
           'input[autocomplete="one-time-code"]',
           'input[name*="otp" i]',
           'input[id*="otp" i]',
@@ -638,272 +3724,1093 @@ async function injectOtpIntoActiveTab(otpCode) {
           'input[name*="verification" i]',
           'input[id*="verification" i]',
           'input[placeholder*="code" i]',
-          'input[name*="code" i]'
+          'input[name*="code" i]',
+          'input[type="tel"][maxlength="6"]',
+          'input[type="number"][maxlength="6"]',
         ];
-        for (const sel of selectors) {
-          const el = Array.from(document.querySelectorAll(sel)).find(isVisible);
-          if (el) {
-            el.focus();
-            setNativeVal(el, cleanOtp);
-            return;
-          }
+        for (const s of sels) {
+          const el = Array.from(document.querySelectorAll(s)).find(isVis);
+          if (el) { el.focus(); setVal(el, val); return true; }
+        }
+        return false;
+      },
+      args: [cleanOtp],
+    });
+    return { ok: true };
+  } catch (err) {
+    return portalHits > 0 ? { ok: true } : { ok: false, error: err?.message || 'Restricted tab' };
+  }
+}
+
+async function fillPinOnActiveTab(account, pin, expiry, cvv) {
+  try {
+    const tab = await findTargetWebTab(false);
+    if (!tab?.id || !isInjectableUrl(tab.url)) {
+      return { ok: false, error: 'Open bKash / Nagad / Card Payment tab first' };
+    }
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      func: (accVal, pinVal, expVal, cvvVal) => {
+        const setVal = (el, v) => {
+          const proto = Object.getPrototypeOf(el);
+          const desc =
+            Object.getOwnPropertyDescriptor(proto, 'value') ||
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+          if (desc && desc.set) desc.set.call(el, v);
+          else el.value = v;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          el.style.outline = '2px solid #10b981';
+          setTimeout(() => { el.style.outline = ''; }, 2400);
+        };
+        const isVis = (el) => {
+          if (!el || el.disabled || el.readOnly) return false;
+          const st = window.getComputedStyle(el);
+          return st.display !== 'none' && st.visibility !== 'hidden' && el.offsetParent !== null;
+        };
+        if (accVal) {
+          const accEl = Array.from(
+            document.querySelectorAll(
+              'input[autocomplete="cc-number"], input[name*="card" i], input[id*="card" i], input[placeholder*="card" i], input[type="tel"], input[name*="wallet" i], input[name*="mobile" i], input[name*="phone" i], input[placeholder*="01" i]'
+            )
+          ).find(isVis);
+          if (accEl) setVal(accEl, accVal);
+        }
+        if (expVal) {
+          const expEl = Array.from(
+            document.querySelectorAll(
+              'input[autocomplete="cc-exp"], input[name*="exp" i], input[id*="exp" i], input[placeholder*="MM/YY" i], input[placeholder*="expiry" i]'
+            )
+          ).find(isVis);
+          if (expEl) setVal(expEl, expVal);
+        }
+        if (cvvVal) {
+          const cvvEl = Array.from(
+            document.querySelectorAll(
+              'input[autocomplete="cc-csc"], input[name*="cvv" i], input[id*="cvv" i], input[name*="cvc" i], input[id*="cvc" i], input[placeholder*="cvv" i], input[placeholder*="cvc" i]'
+            )
+          ).find(isVis);
+          if (cvvEl) setVal(cvvEl, cvvVal);
+        }
+        if (pinVal) {
+          const pinEl = Array.from(
+            document.querySelectorAll('input[type="password"], input[name*="pin" i], input[id*="pin" i], input[placeholder*="pin" i]')
+          ).find(isVis);
+          if (pinEl) { pinEl.focus(); setVal(pinEl, pinVal); }
         }
       },
-      args: [String(otpCode)]
+      args: [String(account || ''), String(pin || ''), String(expiry || ''), String(cvv || '')],
     });
-    return true;
-  } catch (_err) {
-    return false;
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Cannot access tab' };
+  }
+}
+
+async function fillProfileOnActiveTab(profile) {
+  try {
+    const tab = await findTargetWebTab(true);
+    if (!tab?.id || !isInjectableUrl(tab.url)) {
+      return { ok: false, error: 'Open payment.ivacbd.com tab first' };
+    }
+    return await sendToTabWithAutoInject(tab.id, { type: 'EXT_FILL_PROFILE', profile });
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Cannot access tab' };
+  }
+}
+
+async function attachPdfOnActiveTab(slotIndex, fileName, base64) {
+  try {
+    const tab = await findTargetWebTab(true);
+    if (!tab?.id || !isInjectableUrl(tab.url)) {
+      return { ok: false, error: 'Open payment.ivacbd.com tab first' };
+    }
+    return await sendToTabWithAutoInject(tab.id, {
+      type: 'EXT_ATTACH_PDF',
+      slotIndex: Number(slotIndex) || 0,
+      fileName: String(fileName || 'webfile.pdf'),
+      base64: String(base64 || ''),
+    });
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Cannot access tab' };
+  }
+}
+
+async function sendTelegramAlert(tgCfg, text) {
+  if (!tgCfg || !tgCfg.botToken || !tgCfg.chatId) {
+    return { ok: false, error: 'Missing Telegram Bot Token or Chat ID' };
+  }
+  try {
+    const resp = await fetch(\`https://api.telegram.org/bot\${encodeURIComponent(tgCfg.botToken)}/sendMessage\`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: tgCfg.chatId, text }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      return { ok: false, error: data.description || \`HTTP \${resp.status}\` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Network error' };
+  }
+}
+
+async function testRelayServer(urlOverride) {
+  const cfg = await getRelayConfig();
+  const base = (urlOverride || cfg.relayBaseUrl || DEFAULT_RELAY_BASE_URL).replace(/\\/+$/, '');
+  try {
+    const resp = await fetch(\`\${base}/api/otp/health\`, { cache: 'no-store' });
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!resp.ok || !ct.includes('application/json')) {
+      const errMsg = resp.status === 401 || resp.status === 403 || ct.includes('text/html')
+        ? 'Auth required — use public ais-pre URL'
+        : \`HTTP \${resp.status}\`;
+      await chrome.storage.local.set({ relayStatus: 'error', relayError: errMsg });
+      return { ok: false, error: errMsg };
+    }
+    const data = await resp.json();
+    if (data && data.ok) {
+      await chrome.storage.local.set({ relayStatus: 'connected', relayError: '' });
+      return { ok: true, service: data.service };
+    }
+    return { ok: false, error: 'Invalid health response' };
+  } catch (err) {
+    const errMsg = err?.message || 'Network error';
+    await chrome.storage.local.set({ relayStatus: 'error', relayError: errMsg });
+    return { ok: false, error: errMsg };
   }
 }
 
 async function pollAndroidOtp() {
-  if (isPollingNow) return;
+  if (isPollingNow) return { ok: true };
   isPollingNow = true;
   try {
-    const store = await chrome.storage.local.get(['pairingCode', 'autoOtpSync', 'lastOtpTs', 'lastOtpId']);
-    if (store.autoOtpSync === false) return;
+    const cfg = await getRelayConfig();
+    if (!cfg.appEnabled || !cfg.autoOtpSync || !cfg.pairingCode) return { ok: true };
 
-    let code = store.pairingCode;
-    if (!code) {
-      const cfg = await fetch(chrome.runtime.getURL('presets/bridge.json')).then(r => r.json());
-      code = cfg.defaultPairingCode;
-      if (code) await chrome.storage.local.set({ pairingCode: code });
-    }
-    if (!code) return;
-
-    const sinceTs = Number(store.lastOtpTs || 0);
-    const url = \`\${RELAY_BASE_URL}/api/otp/latest?pairingCode=\${encodeURIComponent(code)}&since=\${sinceTs}\`;
+    const url = \`\${cfg.relayBaseUrl}/api/otp/latest?pairingCode=\${encodeURIComponent(cfg.pairingCode)}&since=\${cfg.lastOtpTs}\`;
     const resp = await fetch(url, { cache: 'no-store' });
-    if (!resp.ok) return;
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!resp.ok || !ct.includes('application/json')) {
+      const errMsg = ct.includes('text/html')
+        ? 'Relay URL redirected (use ais-pre URL)'
+        : \`Relay HTTP \${resp.status}\`;
+      await chrome.storage.local.set({ relayStatus: 'error', relayError: errMsg });
+      return { ok: false, error: errMsg };
+    }
+
     const data = await resp.json();
-    if (!data.ok || !Array.isArray(data.messages) || data.messages.length === 0) return;
+    await chrome.storage.local.set({ relayStatus: 'connected', relayError: '' });
+
+    if (!data.ok || !Array.isArray(data.messages) || data.messages.length === 0) {
+      return { ok: true };
+    }
 
     const latest = data.messages[0];
-    if (latest.id && latest.id === store.lastOtpId) return;
+    if (latest.id && latest.id === cfg.lastOtpId) return { ok: true };
 
-    const nextTs = Math.max(sinceTs, Number(latest.receivedAt || Date.now()));
+    const nextTs = Math.max(cfg.lastOtpTs, Number(latest.receivedAt || Date.now()));
+    const otpRecord = {
+      id: latest.id,
+      otpCode: latest.otpCode,
+      sender: latest.sender || 'Android',
+      kind: latest.kind || 'login',
+      receivedAt: nextTs,
+    };
+
+    const prevStore = await chrome.storage.local.get(['otpHistory']);
+    const prevHist = Array.isArray(prevStore.otpHistory) ? prevStore.otpHistory : [];
+    const nextHist = [otpRecord, ...prevHist.filter((x) => x.id !== otpRecord.id)].slice(0, 15);
+
     await chrome.storage.local.set({
       lastOtpTs: nextTs,
       lastOtpId: latest.id || '',
-      lastReceivedOtp: {
-        id: latest.id,
-        otpCode: latest.otpCode,
-        sender: latest.sender || 'Android',
-        kind: latest.kind || 'login',
-        receivedAt: nextTs
-      }
+      lastReceivedOtp: otpRecord,
+      otpHistory: nextHist,
     });
 
-    chrome.notifications.create({
-      type: 'basic',
-      iconUrl: 'icons/icon-128.png',
-      title: latest.kind === 'payment' ? 'Payment OTP Received' : 'Login OTP Received',
-      message: \`OTP \${latest.otpCode} from \${latest.sender || 'Android'} — Auto-filled!\`,
-      priority: 2
-    });
+    updateBadge('otp');
+    setTimeout(() => {
+      (async () => {
+        try {
+          const s = await chrome.storage.local.get(['appEnabled', 'ivacState']);
+          updateBadge(s.appEnabled === false ? 'off' : s.ivacState || 'idle');
+        } catch (_e) {}
+      })();
+    }, 4500);
 
+    await safeNotify(
+      latest.kind === 'payment' ? 'Payment OTP Received' : 'Login OTP Received',
+      \`OTP \${latest.otpCode} from \${latest.sender || 'Android'} — Auto-filled!\`,
+      2
+    );
+
+    await appendBgLog(\`OTP \${latest.otpCode} received (\${latest.sender || 'Android'}) & filled.\`);
     await injectOtpIntoActiveTab(latest.otpCode);
 
     if (latest.id) {
-      await fetch(\`\${RELAY_BASE_URL}/api/otp/ack\`, {
+      fetch(\`\${cfg.relayBaseUrl}/api/otp/ack\`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pairingCode: code, id: latest.id })
+        body: JSON.stringify({ pairingCode: cfg.pairingCode, id: latest.id }),
       }).catch(() => {});
     }
-  } catch (_err) {
-    // Retry on next 2s tick
+    return { ok: true, otpCode: latest.otpCode };
+  } catch (err) {
+    const errMsg = err?.message || 'Network error';
+    try {
+      await chrome.storage.local.set({ relayStatus: 'error', relayError: errMsg });
+    } catch (_e2) {}
+    return { ok: false, error: errMsg };
   } finally {
     isPollingNow = false;
   }
 }
 
+function safeReply(sendResponse, payload) {
+  try {
+    sendResponse(payload);
+  } catch (_e) {}
+}
+
+function runMessageAsync(fn, sendResponse) {
+  Promise.resolve()
+    .then(fn)
+    .then((res) => safeReply(sendResponse, res !== undefined ? res : { ok: true }))
+    .catch((err) => safeReply(sendResponse, { ok: false, error: err?.message || 'Action failed' }));
+  return true;
+}
+
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'otpPollKeepAlive') {
-    ensureAlarmAndFastPoll();
+    ensureAlarmAndFastPoll().catch(() => {});
   }
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || !msg.type) {
+    safeReply(sendResponse, { ok: false, error: 'Missing message type' });
+    return false;
+  }
+
+  if (msg.type === 'TOGGLE_APP_POWER') {
+    return runMessageAsync(async () => {
+      const enabled = Boolean(msg.enabled);
+      const updates = { appEnabled: enabled };
+      if (!enabled) {
+        updates.ivacState = 'stopped';
+        updates.stageLabel = 'Powered OFF';
+        stopFastPoll();
+        updateBadge('off');
+      } else {
+        updates.stageLabel = 'Idle · Ready';
+        startFastPoll();
+        updateBadge('idle');
+      }
+      await chrome.storage.local.set(updates);
+      await broadcastToPortalTabs({ type: 'EXT_STATE_CHANGED', state: enabled ? 'idle' : 'stopped', appEnabled: enabled });
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'OPEN_IVAC_TAB') {
+    return runMessageAsync(async () => {
+      const tabs = await chrome.tabs.query({});
+      const existing = tabs.find((t) => t.id && t.url && t.url.includes('ivacbd.com'));
+      if (existing && existing.id) {
+        await chrome.tabs.update(existing.id, { active: true });
+      } else {
+        await chrome.tabs.create({ url: 'https://payment.ivacbd.com/' });
+      }
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'GET_PORTAL_STATUS') {
+    return runMessageAsync(async () => {
+      const tabs = await chrome.tabs.query({});
+      const matching = tabs.filter((t) => t.id && isPortalUrl(t.url));
+      return { ok: true, connected: matching.length > 0, count: matching.length };
+    }, sendResponse);
+  }
+
   if (msg.type === 'START_ASSISTANT') {
-    const updates = { ivacState: 'running', activeProfileId: msg.profileId, autoOtpSync: true };
-    if (msg.pairingCode) updates.pairingCode = String(msg.pairingCode).trim().toUpperCase();
-    chrome.storage.local.set(updates, () => {
-      chrome.notifications.create({
-        type: 'basic',
-        iconUrl: 'icons/icon-128.png',
-        title: 'Slot Master Pro 3.26.0',
-        message: 'Assistant started with 2s live Android OTP sync.'
+    return runMessageAsync(async () => {
+      const updates = {
+        appEnabled: true,
+        ivacState: 'running',
+        stageLabel: 'Running · Checking slots',
+        autoOtpSync: true,
+      };
+      if (msg.profileId) updates.activeProfileId = msg.profileId;
+      if (msg.profile) updates.activeProfile = msg.profile;
+      if (msg.pairingCode) updates.pairingCode = String(msg.pairingCode).trim().toUpperCase();
+      if (msg.relayBaseUrl) updates.relayBaseUrl = String(msg.relayBaseUrl).trim().replace(/\\/+$/, '');
+
+      await chrome.storage.local.set(updates);
+      updateBadge('running');
+      startFastPoll();
+      await safeNotify('Slot Master Pro 3.26.0', 'Assistant started with 2s live Android OTP sync.', 1);
+      const portalTabs = await broadcastToPortalTabs({
+        type: 'EXT_STATE_CHANGED',
+        state: 'running',
+        profile: msg.profile || null,
+        appEnabled: true,
       });
+      return { ok: true, portalTabs };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'PAUSE_ASSISTANT') {
+    return runMessageAsync(async () => {
+      await chrome.storage.local.set({ ivacState: 'paused', stageLabel: 'Paused' });
+      updateBadge('paused');
+      await broadcastToPortalTabs({ type: 'EXT_STATE_CHANGED', state: 'paused' });
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'STOP_ASSISTANT') {
+    return runMessageAsync(async () => {
+      await chrome.storage.local.set({ ivacState: 'stopped', stageLabel: 'Stopped' });
+      updateBadge('stopped');
+      await broadcastToPortalTabs({ type: 'EXT_STATE_CHANGED', state: 'stopped' });
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'SET_PAIRING_CODE') {
+    return runMessageAsync(async () => {
+      const nextCode = String(msg.pairingCode || '').trim().toUpperCase();
+      await chrome.storage.local.set({ pairingCode: nextCode, lastOtpTs: 0, lastOtpId: '' });
       startFastPoll();
-      sendResponse({ ok: true });
-    });
-    return true;
-  } else if (msg.type === 'SET_PAIRING_CODE') {
-    const nextCode = String(msg.pairingCode || '').trim().toUpperCase();
-    chrome.storage.local.set({ pairingCode: nextCode, lastOtpTs: 0, lastOtpId: '' }, () => {
-      startFastPoll();
-      pollAndroidOtp();
-      sendResponse({ ok: true });
-    });
-    return true;
-  } else if (msg.type === 'POLL_OTP_NOW') {
-    pollAndroidOtp().then(() => sendResponse({ ok: true }));
-    return true;
-  } else if (msg.type === 'TOGGLE_AUTO_OTP') {
+      const res = await pollAndroidOtp();
+      return { ok: res.ok !== false, error: res.error };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'TEST_RELAY_SERVER') {
+    return runMessageAsync(() => testRelayServer(msg.relayBaseUrl), sendResponse);
+  }
+
+  if (msg.type === 'POLL_OTP_NOW') {
+    return runMessageAsync(() => pollAndroidOtp(), sendResponse);
+  }
+
+  if (msg.type === 'TOGGLE_AUTO_OTP') {
     if (msg.enabled) startFastPoll();
     else stopFastPoll();
-    sendResponse({ ok: true });
-  } else if (msg.type === 'FILL_OTP_ACTIVE_TAB') {
-    injectOtpIntoActiveTab(msg.otpCode).then((ok) => sendResponse({ ok }));
-    return true;
-  } else if (msg.type === 'PAUSE_ASSISTANT') {
-    chrome.storage.local.set({ ivacState: 'paused' });
-    sendResponse({ ok: true });
-  } else if (msg.type === 'STOP_ASSISTANT') {
-    chrome.storage.local.set({ ivacState: 'stopped' });
-    sendResponse({ ok: true });
-  } else if (msg.type === 'SLOT_FOUND') {
-    chrome.notifications.create({
-      type: 'basic',
-      iconUrl: 'icons/icon-128.png',
-      title: 'Appointment Slot Found!',
-      message: \`Date \${msg.date} is ready. Proceeding to payment page.\`,
-      priority: 2
-    });
-    sendResponse({ ok: true });
+    safeReply(sendResponse, { ok: true });
+    return false;
   }
+
+  if (msg.type === 'FILL_OTP_ACTIVE_TAB') {
+    return runMessageAsync(() => injectOtpIntoActiveTab(msg.otpCode), sendResponse);
+  }
+
+  if (msg.type === 'FILL_PIN_ACTIVE_TAB') {
+    return runMessageAsync(
+      () => fillPinOnActiveTab(msg.account, msg.pin, msg.expiry, msg.cvv),
+      sendResponse
+    );
+  }
+
+  if (msg.type === 'FILL_PROFILE_ACTIVE_TAB') {
+    return runMessageAsync(() => fillProfileOnActiveTab(msg.profile), sendResponse);
+  }
+
+  if (msg.type === 'ATTACH_PDF_ACTIVE_TAB') {
+    return runMessageAsync(
+      () => attachPdfOnActiveTab(msg.slotIndex, msg.fileName, msg.base64),
+      sendResponse
+    );
+  }
+
+  if (msg.type === 'SYNC_PROFILE_TO_TABS') {
+    return runMessageAsync(async () => {
+      await broadcastToPortalTabs({ type: 'EXT_PROFILE_UPDATED', profile: msg.profile });
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'SYNC_SETTINGS_TO_TABS') {
+    return runMessageAsync(async () => {
+      await broadcastToPortalTabs({
+        type: 'EXT_SETTINGS_UPDATED',
+        autoFillOnLoad: Boolean(msg.autoFillOnLoad),
+        showFloatingHud: msg.showFloatingHud !== false,
+      });
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'TEST_TELEGRAM') {
+    return runMessageAsync(
+      () =>
+        sendTelegramAlert(
+          msg.telegramConfig,
+          'Slot Master Pro 3.26.0 — Test notification from Chrome Extension!'
+        ),
+      sendResponse
+    );
+  }
+
+  if (msg.type === 'SLOT_FOUND') {
+    return runMessageAsync(async () => {
+      updateBadge('hit');
+      await chrome.storage.local.set({
+        ivacState: 'paused',
+        stageLabel: \`Slot Found: \${msg.date || 'Available'}\`,
+      });
+      await safeNotify(
+        'Appointment Slot Found!',
+        \`Date \${msg.date || 'available'} is ready on IVAC portal. Proceed to payment.\`,
+        2
+      );
+      await appendBgLog(\`SLOT FOUND: \${msg.date || 'Available'} — Paused for payment!\`);
+      const s = await chrome.storage.local.get(['telegramConfig', 'activeProfile']);
+      if (s.telegramConfig?.enabled) {
+        await sendTelegramAlert(
+          s.telegramConfig,
+          \`[SLOT FOUND] Slot Master Pro 3.26.0\\nProfile: \${s.activeProfile?.label || 'Active'}\\nDate: \${msg.date || 'Available'}\`
+        );
+      }
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  safeReply(sendResponse, { ok: false, error: 'Unknown action' });
+  return false;
 });
 
-// Start fast 2s OTP listener immediately whenever service worker wakes
-ensureAlarmAndFastPoll();
-`
-  );
+ensureAlarmAndFastPoll().catch(() => {});
+`;
+}
 
-  zip.file(
-    'content.js',
-    `// Slot Master Pro 3.26.0 Content Script
-// User-controlled helper for mission/center selection, PDF retry queue, and smart OTP entry.
-// Always comply with official portal terms and complete any human-verification challenges manually.
-
+export function getExtensionContentJs(): string {
+  return `// Slot Master Pro 3.26.0 Content Script (IVAC & Bangladesh Payment Gateways)
 (function () {
-  console.info('[Slot Master Pro 3.26.0] Content helper ready.');
+  if (window.__SLOT_MASTER_PRO_LOADED__) return;
+  window.__SLOT_MASTER_PRO_LOADED__ = true;
+
+  const isTopFrame = window === window.top;
+  const isIvacSite =
+    location.hostname.includes('ivacbd.com') ||
+    location.hostname.includes('indianvisa-bangladesh.nic.in');
+
+  let contextAlive = true;
+  let appEnabled = true;
+  let showFloatingHud = true;
+  let autoFillOnLoad = false;
+  let currentState = 'idle';
+  let activeProfile = null;
+  let pendingOtp = null;
+  let pendingOtpExpiresAt = 0;
+  let checkTimer = null;
+  let hudRefs = null;
+  let hudHost = null;
+  let hudFlashTimer = null;
+  let observer = null;
+
+  function isContextValid() {
+    if (!contextAlive) return false;
+    try {
+      return Boolean(typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id);
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function teardownDeadContext() {
+    contextAlive = false;
+    stopLoop();
+    try {
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+    } catch (_e) {}
+    if (hudRefs?.status) {
+      hudRefs.status.textContent = 'RELOAD TAB';
+    }
+    if (hudRefs?.dot) {
+      hudRefs.dot.style.background = '#f59e0b';
+    }
+  }
+
+  async function safeStorageGet(keys) {
+    if (!isContextValid()) {
+      teardownDeadContext();
+      return null;
+    }
+    try {
+      const res = await chrome.storage.local.get(keys);
+      return res && typeof res === 'object' ? res : {};
+    } catch (err) {
+      const msg = String(err?.message || err || '');
+      if (msg.toLowerCase().includes('invalidated') || !isContextValid()) {
+        teardownDeadContext();
+      }
+      return null;
+    }
+  }
+
+  async function safeStorageSet(items) {
+    if (!isContextValid()) {
+      teardownDeadContext();
+      return false;
+    }
+    try {
+      await chrome.storage.local.set(items);
+      return true;
+    } catch (err) {
+      const msg = String(err?.message || err || '');
+      if (msg.toLowerCase().includes('invalidated') || !isContextValid()) {
+        teardownDeadContext();
+      }
+      return false;
+    }
+  }
+
+  function safeSendMessage(payload, cb) {
+    if (!isContextValid()) {
+      teardownDeadContext();
+      return false;
+    }
+    try {
+      chrome.runtime.sendMessage(payload, (resp) => {
+        try {
+          if (!isContextValid()) {
+            teardownDeadContext();
+            return;
+          }
+          const lastErr = chrome.runtime?.lastError;
+          if (lastErr && String(lastErr.message || '').toLowerCase().includes('invalidated')) {
+            teardownDeadContext();
+            return;
+          }
+          if (typeof cb === 'function') cb(resp);
+        } catch (_inner) {}
+      });
+      return true;
+    } catch (err) {
+      const msg = String(err?.message || err || '');
+      if (msg.toLowerCase().includes('invalidated') || !isContextValid()) {
+        teardownDeadContext();
+      }
+      return false;
+    }
+  }
 
   function setNativeValue(el, value) {
+    if (!el) return;
     const proto = Object.getPrototypeOf(el);
     const desc =
       Object.getOwnPropertyDescriptor(proto, 'value') ||
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value') ||
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
     if (desc && desc.set) desc.set.call(el, value);
     else el.value = value;
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
     el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+    el.style.outline = '2px solid #10b981';
+    setTimeout(() => { el.style.outline = ''; }, 2400);
   }
 
-  function isVisibleInput(el) {
+  function isVisible(el) {
     if (!el || el.disabled || el.readOnly) return false;
     const style = window.getComputedStyle(el);
     return style.display !== 'none' && style.visibility !== 'hidden' && el.offsetParent !== null;
   }
 
-  window.addEventListener('message', (event) => {
-    if (event.source !== window || !event.data || event.data.source !== 'IVAC_PRO_EXT') return;
-    const { action, payload } = event.data;
+  function fillOtpInDocument(rawOtp) {
+    const cleanOtp = String(rawOtp || '').trim();
+    if (!cleanOtp) return false;
 
-    if (action === 'FILL_OTP' && payload?.otp) {
-      const cleanOtp = String(payload.otp).trim();
-      const singleBoxes = Array.from(document.querySelectorAll('input[maxlength="1"]')).filter(isVisibleInput);
-      if (singleBoxes.length >= 4 && singleBoxes.length <= 8) {
-        cleanOtp.split('').forEach((ch, idx) => {
-          if (singleBoxes[idx]) setNativeValue(singleBoxes[idx], ch);
-        });
-        return;
+    const singleBoxes = Array.from(document.querySelectorAll('input[maxlength="1"]')).filter(isVisible);
+    if (singleBoxes.length >= 4 && singleBoxes.length <= 8) {
+      cleanOtp.split('').forEach((ch, idx) => {
+        if (singleBoxes[idx]) setNativeValue(singleBoxes[idx], ch);
+      });
+      return true;
+    }
+
+    const selectors = [
+      'input[autocomplete="one-time-code"]',
+      'input[name*="otp" i]',
+      'input[id*="otp" i]',
+      'input[placeholder*="otp" i]',
+      'input[name*="verification" i]',
+      'input[id*="verification" i]',
+      'input[placeholder*="code" i]',
+      'input[name*="code" i]',
+      'input[type="tel"][maxlength="6"]',
+      'input[type="number"][maxlength="6"]',
+    ];
+    for (const sel of selectors) {
+      const input = Array.from(document.querySelectorAll(sel)).find(isVisible);
+      if (input) {
+        input.focus();
+        setNativeValue(input, cleanOtp);
+        return true;
       }
+    }
+    return false;
+  }
 
-      const selectors = [
-        'input[autocomplete="one-time-code"]',
-        'input[name*="otp" i]',
-        'input[id*="otp" i]',
-        'input[placeholder*="otp" i]',
-        'input[name*="verification" i]',
-        'input[name*="code" i]',
-      ];
-      for (const sel of selectors) {
-        const input = Array.from(document.querySelectorAll(sel)).find(isVisibleInput);
-        if (input) {
-          input.focus();
-          setNativeValue(input, cleanOtp);
+  function selectBestOption(selectEl, keywords) {
+    if (!selectEl || !selectEl.options || selectEl.options.length === 0) return false;
+    const cleanKeys = keywords
+      .filter(Boolean)
+      .map((k) => String(k).toLowerCase().trim())
+      .filter((k) => k.length >= 3);
+    if (cleanKeys.length === 0) return false;
+
+    for (const opt of Array.from(selectEl.options)) {
+      const text = (opt.textContent || '').toLowerCase();
+      const val = (opt.value || '').toLowerCase();
+      if (!val || text.includes('select')) continue;
+      if (cleanKeys.some((k) => text.includes(k) || val.includes(k))) {
+        setNativeValue(selectEl, opt.value);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function fillProfileFields(profile) {
+    if (!profile) return 0;
+    let filled = 0;
+
+    const selects = Array.from(document.querySelectorAll('select')).filter(isVisible);
+    for (const sel of selects) {
+      const hint = \`\${sel.name || ''} \${sel.id || ''} \${sel.getAttribute('aria-label') || ''}\`.toLowerCase();
+      const firstOpt = (sel.options[0]?.textContent || '').toLowerCase();
+      const ctx = \`\${hint} \${firstOpt}\`;
+
+      if (ctx.includes('mission') || ctx.includes('high_com')) {
+        if (selectBestOption(sel, [profile.missionName, profile.missionId])) filled++;
+      } else if (ctx.includes('ivac') || ctx.includes('center') || ctx.includes('centre')) {
+        const centerClean = String(profile.centerName || '').replace(/ivac/i, '').trim();
+        if (selectBestOption(sel, [profile.centerName, centerClean, profile.centerId, profile.missionId])) filled++;
+      } else if (ctx.includes('visa') || ctx.includes('type') || ctx.includes('category')) {
+        if (selectBestOption(sel, [profile.visaCategory])) filled++;
+      }
+    }
+
+    const fieldRules = [
+      { value: profile.bgdrNo, selectors: ['input[name*="webfile" i]', 'input[id*="webfile" i]', 'input[placeholder*="BGDR" i]', 'input[name*="bgdr" i]'] },
+      { value: profile.applicantName, selectors: ['input[name*="full_name" i]', 'input[name*="applicant" i]', 'input[id*="name" i]', 'input[placeholder*="Full Name" i]'] },
+      { value: profile.passportNo, selectors: ['input[name*="passport" i]', 'input[id*="passport" i]', 'input[placeholder*="passport" i]'] },
+      { value: profile.dateOfBirth, selectors: ['input[name*="dob" i]', 'input[name*="birth" i]', 'input[id*="dob" i]', 'input[id*="birth" i]', 'input[type="date"]'] },
+      { value: profile.email, selectors: ['input[type="email"]', 'input[name*="email" i]', 'input[id*="email" i]'] },
+      { value: profile.phone, selectors: ['input[type="tel"]', 'input[name*="mobile" i]', 'input[name*="phone" i]', 'input[id*="mobile" i]'] },
+    ];
+
+    for (const rule of fieldRules) {
+      if (!rule.value) continue;
+      for (const sel of rule.selectors) {
+        const el = Array.from(document.querySelectorAll(sel)).find(isVisible);
+        if (el && !el.value) {
+          setNativeValue(el, String(rule.value));
+          filled++;
           break;
         }
       }
     }
 
-    if (action === 'RETRY_UPLOAD') {
-      const fileInput = document.querySelector('input[type="file"][accept*="pdf" i], input[type="file"]');
-      if (fileInput) {
-        fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+    return filled;
+  }
+
+  function attachPdfToFileInput(slotIndex, fileName, base64) {
+    try {
+      const bin = atob(String(base64 || ''));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const file = new File([bytes], String(fileName || 'webfile.pdf'), { type: 'application/pdf' });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+
+      const allInputs = Array.from(document.querySelectorAll('input[type="file"]')).filter(
+        (el) => !el.disabled
+      );
+      const pdfInputs = allInputs.filter(
+        (el) => (el.accept || '').toLowerCase().includes('pdf') || (el.name || '').toLowerCase().includes('pdf') || (el.name || '').toLowerCase().includes('webfile')
+      );
+      const pool = pdfInputs.length > 0 ? pdfInputs : allInputs;
+      if (pool.length === 0) return { ok: false, error: 'No PDF file upload input found on this page' };
+
+      const target = pool[Number(slotIndex)] || pool[0];
+      target.files = dt.files;
+      target.dispatchEvent(new Event('input', { bubbles: true }));
+      target.dispatchEvent(new Event('change', { bubbles: true }));
+      target.style.outline = '2px solid #10b981';
+      setTimeout(() => { target.style.outline = ''; }, 2800);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'PDF attach failed' };
+    }
+  }
+
+  function checkForAvailableSlots(profile) {
+    const preferred = Array.isArray(profile?.preferredDates) ? profile.preferredDates : [];
+    const dateControls = Array.from(
+      document.querySelectorAll('select[name*="date" i] option, select[id*="date" i] option, button[data-date], td[data-date]')
+    );
+    for (const el of dateControls) {
+      if (el.disabled || el.classList.contains('disabled')) continue;
+      const text = (el.getAttribute('data-date') || el.value || el.textContent || '').trim();
+      if (!text || text.toLowerCase().includes('select')) continue;
+      if (preferred.length === 0 || preferred.some((d) => text.includes(d))) {
+        if (el.tagName === 'OPTION' && el.parentElement && el.parentElement.tagName === 'SELECT') {
+          setNativeValue(el.parentElement, el.value);
+        } else {
+          el.style.outline = '3px solid #10b981';
+        }
+        return text;
       }
     }
+    return null;
+  }
+
+  function hasHumanVerificationChallenge() {
+    return Boolean(
+      document.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], .cf-turnstile')
+    );
+  }
+
+  async function runCheckCycle() {
+    try {
+      if (!isContextValid()) {
+        teardownDeadContext();
+        return;
+      }
+      if (!appEnabled || currentState !== 'running' || !isTopFrame) return;
+
+      const store = await safeStorageGet(['attempts', 'cycle', 'activeProfile']);
+      if (!store) return;
+      const prof = activeProfile || store.activeProfile;
+      const nextAttempts = Number(store.attempts || 0) + 1;
+      const nextCycle = Math.floor((nextAttempts - 1) / Math.max(1, (prof?.preferredDates || []).length || 1)) + 1;
+
+      if (pendingOtp && Date.now() < pendingOtpExpiresAt) {
+        if (fillOtpInDocument(pendingOtp)) pendingOtp = null;
+      }
+
+      fillProfileFields(prof);
+
+      if (hasHumanVerificationChallenge()) {
+        await safeStorageSet({
+          attempts: nextAttempts,
+          cycle: nextCycle,
+          stageLabel: 'Manual Captcha Required',
+        });
+        updateHud(nextAttempts);
+        return;
+      }
+
+      const found = checkForAvailableSlots(prof);
+      if (found) {
+        currentState = 'paused';
+        stopLoop();
+        safeSendMessage({ type: 'SLOT_FOUND', date: found });
+        updateHud(nextAttempts);
+        return;
+      }
+
+      const dateList = Array.isArray(prof?.preferredDates) ? prof.preferredDates : [];
+      const curDate = dateList.length > 0 ? dateList[(nextAttempts - 1) % dateList.length] : 'Scanning';
+
+      await safeStorageSet({
+        attempts: nextAttempts,
+        cycle: nextCycle,
+        stageLabel: \`Checking \${curDate} (#\${nextAttempts})\`,
+      });
+      updateHud(nextAttempts);
+    } catch (_e) {
+      if (!isContextValid()) teardownDeadContext();
+    }
+  }
+
+  function startLoop() {
+    if (!appEnabled || !isTopFrame || !isIvacSite || !isContextValid()) return;
+    stopLoop();
+    const intervalMs = Math.max(1500, Math.min(60000, (Number(activeProfile?.retryIntervalSec) || 2) * 1000));
+    runCheckCycle().catch(() => {});
+    checkTimer = setInterval(() => {
+      runCheckCycle().catch(() => {});
+    }, intervalMs);
+  }
+
+  function stopLoop() {
+    if (checkTimer) {
+      clearInterval(checkTimer);
+      checkTimer = null;
+    }
+  }
+
+  function updateHud(attemptsCount) {
+    if (!hudHost) return;
+    hudHost.style.display = showFloatingHud ? 'block' : 'none';
+    if (!hudRefs) return;
+    if (!contextAlive) {
+      hudRefs.dot.style.background = '#f59e0b';
+      hudRefs.status.textContent = 'RELOAD TAB';
+      return;
+    }
+    hudRefs.dot.style.background = !appEnabled
+      ? '#f43f5e'
+      : currentState === 'running'
+      ? '#10b981'
+      : currentState === 'paused'
+      ? '#f59e0b'
+      : '#64748b';
+    hudRefs.status.textContent = !appEnabled
+      ? 'OFF'
+      : currentState === 'running'
+      ? (attemptsCount ? \`RUN #\${attemptsCount}\` : 'RUNNING')
+      : currentState === 'paused'
+      ? 'PAUSED'
+      : currentState === 'stopped'
+      ? 'STOPPED'
+      : 'READY';
+    hudRefs.profile.textContent = activeProfile?.label || 'Slot Master Pro';
+  }
+
+  function mountFloatingHud() {
+    if (!isTopFrame || !isIvacSite) return;
+    // Always replace any stale HUD left behind by a previous extension reload so buttons bind to the fresh context
+    const existingHud = document.getElementById('slot-master-pro-hud');
+    if (existingHud) {
+      existingHud.remove();
+    }
+    hudHost = document.createElement('div');
+    hudHost.id = 'slot-master-pro-hud';
+    hudHost.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;';
+    const shadow = hudHost.attachShadow({ mode: 'open' });
+    shadow.innerHTML = \`
+      <style>
+        .box{font-family:system-ui,sans-serif;background:#0b1524;color:#f1f5f9;border:1px solid #1e3a5f;border-radius:14px;padding:10px 12px;box-shadow:0 12px 30px rgba(0,0,0,.45);min-width:250px;font-size:12px;}
+        .top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;}
+        .title{display:flex;align-items:center;gap:6px;font-weight:700;font-size:12px;}
+        .dot{width:8px;height:8px;border-radius:999px;background:#64748b;}
+        .badge{font-size:10px;font-weight:700;padding:2px 7px;border-radius:999px;background:rgba(16,185,129,.18);color:#34d399;}
+        .btns{display:flex;gap:5px;flex-wrap:wrap;}
+        button{border:1px solid #334155;background:#111c2b;color:#e2e8f0;border-radius:999px;padding:5px 9px;font-size:11px;font-weight:700;cursor:pointer;}
+        button:hover{border-color:#10b981;color:#fff;}
+        .run{background:#059669;border-color:#34d399;color:#fff;}
+        .stop{background:rgba(244,63,94,.16);border-color:#f43f5e;color:#fda4af;}
+        .min{padding:2px 7px;font-size:11px;}
+        .collapsed .btns{display:none;}
+      </style>
+      <div class="box" id="hudBox">
+        <div class="top">
+          <div class="title"><span class="dot" id="hudDot"></span><span id="hudProfile">Slot Master Pro</span></div>
+          <div style="display:flex;align-items:center;gap:5px;">
+            <span class="badge" id="hudStatus">READY</span>
+            <button type="button" class="min" id="hudMin">−</button>
+          </div>
+        </div>
+        <div class="btns">
+          <button type="button" class="run" id="hudStart">Start</button>
+          <button type="button" id="hudPause">Pause</button>
+          <button type="button" class="stop" id="hudStop">Stop</button>
+          <button type="button" id="hudFill">Fill Form</button>
+          <button type="button" id="hudOtp">Fill OTP</button>
+        </div>
+      </div>
+    \`;
+    document.documentElement.appendChild(hudHost);
+
+    const box = shadow.getElementById('hudBox');
+    hudRefs = {
+      dot: shadow.getElementById('hudDot'),
+      profile: shadow.getElementById('hudProfile'),
+      status: shadow.getElementById('hudStatus'),
+    };
+
+    function flashHud(text) {
+      if (!hudRefs?.status) return;
+      hudRefs.status.textContent = text;
+      if (hudFlashTimer) clearTimeout(hudFlashTimer);
+      hudFlashTimer = setTimeout(() => updateHud(), 2000);
+    }
+
+    shadow.getElementById('hudMin').addEventListener('click', () => box.classList.toggle('collapsed'));
+    shadow.getElementById('hudStart').addEventListener('click', () => {
+      if (!safeSendMessage({ type: 'START_ASSISTANT', profile: activeProfile })) {
+        flashHud('RELOAD TAB');
+      }
+    });
+    shadow.getElementById('hudPause').addEventListener('click', () => {
+      if (!safeSendMessage({ type: 'PAUSE_ASSISTANT' })) {
+        flashHud('RELOAD TAB');
+      }
+    });
+    shadow.getElementById('hudStop').addEventListener('click', () => {
+      if (!safeSendMessage({ type: 'STOP_ASSISTANT' })) {
+        flashHud('RELOAD TAB');
+      }
+    });
+    shadow.getElementById('hudFill').addEventListener('click', () => {
+      const count = fillProfileFields(activeProfile);
+      flashHud(count > 0 ? \`FILLED (\${count})\` : 'NO FIELDS');
+    });
+    shadow.getElementById('hudOtp').addEventListener('click', async () => {
+      try {
+        const s = await safeStorageGet(['lastReceivedOtp']);
+        if (!s) {
+          flashHud('RELOAD TAB');
+          return;
+        }
+        if (s.lastReceivedOtp?.otpCode) {
+          const ok = fillOtpInDocument(s.lastReceivedOtp.otpCode);
+          flashHud(ok ? 'OTP OK' : 'NO OTP BOX');
+        } else {
+          flashHud('NO OTP');
+        }
+      } catch (_e) {
+        flashHud('RELOAD TAB');
+      }
+    });
+    updateHud();
+  }
+
+  observer = new MutationObserver(() => {
+    if (!contextAlive) return;
+    if (pendingOtp && Date.now() < pendingOtpExpiresAt) {
+      if (fillOtpInDocument(pendingOtp)) pendingOtp = null;
+    }
   });
+  observer.observe(document.documentElement, { childList: true, subtree: true });
+
+  if (isContextValid()) {
+    try {
+      chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+        if (!msg || !msg.type) return false;
+        const reply = (payload) => {
+          try {
+            sendResponse(payload);
+          } catch (_e) {}
+        };
+
+        if (msg.type === 'EXT_FILL_OTP' && msg.otp) {
+          pendingOtp = String(msg.otp).trim();
+          pendingOtpExpiresAt = Date.now() + 60000;
+          const filled = fillOtpInDocument(pendingOtp);
+          if (filled) pendingOtp = null;
+          reply({ ok: true, filled });
+          return false;
+        }
+
+        if (msg.type === 'EXT_FILL_PROFILE' && msg.profile) {
+          activeProfile = msg.profile;
+          const filledCount = fillProfileFields(msg.profile);
+          updateHud();
+          reply({ ok: true, filledCount });
+          return false;
+        }
+
+        if (msg.type === 'EXT_ATTACH_PDF' && msg.base64) {
+          const res = attachPdfToFileInput(msg.slotIndex, msg.fileName, msg.base64);
+          if (res.ok && hudRefs?.status) {
+            hudRefs.status.textContent = 'PDF OK';
+            setTimeout(() => updateHud(), 2000);
+          }
+          reply(res);
+          return false;
+        }
+
+        if (msg.type === 'EXT_PROFILE_UPDATED' && msg.profile) {
+          activeProfile = msg.profile;
+          updateHud();
+          reply({ ok: true });
+          return false;
+        }
+
+        if (msg.type === 'EXT_SETTINGS_UPDATED') {
+          autoFillOnLoad = Boolean(msg.autoFillOnLoad);
+          showFloatingHud = msg.showFloatingHud !== false;
+          updateHud();
+          reply({ ok: true });
+          return false;
+        }
+
+        if (msg.type === 'EXT_STATE_CHANGED') {
+          if (typeof msg.appEnabled === 'boolean') appEnabled = msg.appEnabled;
+          currentState = msg.state || 'idle';
+          if (msg.profile) activeProfile = msg.profile;
+          if (appEnabled && currentState === 'running') startLoop();
+          else stopLoop();
+          updateHud();
+          reply({ ok: true });
+          return false;
+        }
+
+        return false;
+      });
+    } catch (_e) {
+      teardownDeadContext();
+    }
+  }
+
+  window.addEventListener('message', (event) => {
+    if (!contextAlive) return;
+    if (event.source !== window || !event.data || event.data.source !== 'IVAC_PRO_EXT') return;
+    const { action, payload } = event.data;
+    if (action === 'FILL_OTP' && payload?.otp) {
+      pendingOtp = String(payload.otp).trim();
+      pendingOtpExpiresAt = Date.now() + 60000;
+      if (fillOtpInDocument(pendingOtp)) pendingOtp = null;
+    }
+    if (action === 'RETRY_UPLOAD') {
+      const fileInput = document.querySelector('input[type="file"][accept*="pdf" i], input[type="file"]');
+      if (fileInput) fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  });
+
+  (async () => {
+    const store = await safeStorageGet([
+      'appEnabled',
+      'ivacState',
+      'activeProfile',
+      'showFloatingHud',
+      'autoFillOnLoad',
+    ]);
+    if (!store) return;
+    appEnabled = store.appEnabled !== false;
+    currentState = store.ivacState || 'idle';
+    activeProfile = store.activeProfile || null;
+    showFloatingHud = store.showFloatingHud !== false;
+    autoFillOnLoad = Boolean(store.autoFillOnLoad);
+    mountFloatingHud();
+    if (appEnabled && autoFillOnLoad && activeProfile) {
+      setTimeout(() => fillProfileFields(activeProfile), 900);
+    }
+    if (appEnabled && currentState === 'running') startLoop();
+  })().catch(() => {});
 })();
-`
-  );
+`;
+}
 
-  zip.file(
-    'options.html',
-    `<!doctype html>
-<html>
-<head><meta charset="utf-8"><title>Slot Master Pro 3.26.0 — Options</title></head>
-<body style="font-family:system-ui;background:#070e17;color:#f1f5f9;padding:24px;">
-  <h2>Slot Master Pro 3.26.0 — Configuration</h2>
-  <p>Manage unlimited profiles, 4-PDF webfile storage, encrypted mobile banking vault, and 2-second real-time Android OTP bridge pairing from the web companion app or extension popup.</p>
-  <p>For security, payment PINs and raw session cookies are never bundled inside exported ZIP files.</p>
-  <hr style="border-color:#1e293b;margin:20px 0;" />
-  <p style="font-size:13px;color:#94a3b8;"><strong>Developer:</strong> মোঃ মনিরুজ্জামান রাসেল · Email: 017rasel@gmail.com · WhatsApp: 01740610375</p>
-</body>
-</html>
-`
-  );
+export function getExtensionReadmeMd(): string {
+  return `# Slot Master Pro 3.26.0 (Chrome Extension — Manifest V3)
 
-  zip.file(
-    'README.md',
-    `# Slot Master Pro 3.26.0 (Chrome Extension — Manifest V3)
-
-## How to Load in Chrome / Edge / Brave
-1. Unzip this archive to a folder on your computer.
-2. Open \`chrome://extensions\` in your browser.
-3. Enable **Developer mode** (top-right corner).
-4. Click **Load unpacked** and select the unzipped folder.
-5. Pin **Slot Master Pro 3.26.0** to your toolbar.
-
-## Real-Time Android OTP Auto-Fill (2-Second Live Sync)
-- Selecting any profile in the extension popup automatically loads that profile's **Android Pairing Code** and checks the relay server every **2 seconds**.
-- You can also edit/paste any custom Pairing Code directly inside the popup and click **Save** or **Sync**.
-- When an IVAC or bKash/Nagad/SSLCommerz OTP arrives from your phone, the extension shows a desktop notification, displays the code in the popup (with **Copy** & **Fill Tab** buttons), and auto-fills single or multi-box OTP fields on your active tab.
-
-## Included Files
-- \`manifest.json\` — Manifest V3 configuration with relay host permission & icon
-- \`popup.html / popup.css / popup.js\` — EN/BN Dark/Light quick control panel with live OTP card & pairing switcher
-- \`background.js\` — 2-second live OTP poller, notifications & auto-fill injector
-- \`content.js\` — Smart single & split-box OTP auto-fill and PDF retry helper
-- \`icons/\` — 16x16, 48x48, 128x128 extension icons
-- \`promo/promotional-banner-1280x720.jpg\` — Store listing promotional banner
-- \`presets/profiles.json\` & \`presets/bridge.json\` — Exported profile presets & pairing codes (credentials excluded for safety)
-
-## Responsible Usage
-Complete any official human-verification challenges manually and follow portal terms of service.
+## Browser Installation
+1. Unzip this archive to a permanent folder on your computer.
+2. Open \`chrome://extensions\` (or \`edge://extensions\`, \`brave://extensions\`).
+3. Turn ON **Developer mode**.
+4. Click **Load unpacked** and select the extracted folder (containing \`manifest.json\`).
+5. Pin **Slot Master Pro 3.26.0** to your toolbar and reload \`payment.ivacbd.com\`.
+6. Tip: You can open the extension from the toolbar icon, Chrome Side Panel, or Extension Options (full tab).
 
 ## Developer Details
 - **Name:** মোঃ মনিরুজ্জামান রাসেল
 - **Email:** 017rasel@gmail.com
 - **WhatsApp:** 01740610375 (০১৭৪০৬১০৩৭৫)
-`
-  );
-
-  const blob = await zip.generateAsync({type: 'blob'});
-  triggerDownload(blob, 'Slot-Master-Pro-3.26.0-Chrome-Extension.zip');
+`;
 }
 
 export async function exportAndroidKotlinZip(
@@ -911,14 +4818,12 @@ export async function exportAndroidKotlinZip(
   serverBaseUrl?: string
 ): Promise<void> {
   const zip = new JSZip();
-  const baseUrl = (
-    serverBaseUrl ||
-    (typeof window !== 'undefined' ? window.location.origin : 'https://example.com')
-  ).replace(/\/+$/, '');
+  const {relayOrigin} = resolvePublicRelayOrigin(serverBaseUrl);
+  const baseUrl = relayOrigin;
   const pushEndpoint = `${baseUrl}/api/otp/push`;
   const healthEndpoint = `${baseUrl}/api/otp/health`;
 
-  const launcherIcon = await fetchAssetBlob('/pwa-192x192.png');
+  const launcherIcon = await fetchImageBlob('/pwa-192x192.png', true);
   if (launcherIcon) {
     zip.file('app/src/main/res/mipmap-xxxhdpi/ic_launcher.png', launcherIcon);
     zip.file('app/src/main/res/mipmap-xxhdpi/ic_launcher.png', launcherIcon);

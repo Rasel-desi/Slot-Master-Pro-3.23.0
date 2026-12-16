@@ -21,15 +21,14 @@ import {
   ReceiptText,
   Pencil,
   User,
+  Radio,
 } from 'lucide-react';
 import {useMemo, useState} from 'react';
 import {AnimatePresence, motion} from 'motion/react';
 import {COPY} from '../data/i18n';
 import {IVAC_MISSIONS, PAYMENT_PROVIDERS} from '../data/ivacCatalog';
 import {DateDemoChecker} from './DateDemoChecker';
-import {ApplicantDetailsCard} from './ApplicantDetailsCard';
 import {ScheduleTimerBar} from './ScheduleTimerBar';
-import {SlotSuccessAnalyticsChart} from './SlotSuccessAnalyticsChart';
 import type {
   AutomationStage,
   DateServerSyncStatus,
@@ -45,6 +44,7 @@ interface RunConsoleProps {
   lang: Language;
   profiles: ProfileSettings[];
   activeProfile: ProfileSettings;
+  demoProfile: ProfileSettings;
   profileStates: Record<string, RoundRobinState>;
   selectedProfileIds: string[];
   serverSync: DateServerSyncStatus;
@@ -71,6 +71,7 @@ interface RunConsoleProps {
   onStop: () => void;
   onTriggerOtpAlert: () => void;
   onTriggerSlotFound: (dateOverride?: string, timeSlotOverride?: string) => void;
+  onTestConfirmPayment: () => void;
   onTriggerPdfRetry: () => void;
   onProceedToPayment: () => void;
   onAutoFillPaymentPin: () => void;
@@ -182,6 +183,7 @@ export function RunConsole({
   lang,
   profiles,
   activeProfile,
+  demoProfile,
   profileStates,
   selectedProfileIds,
   serverSync,
@@ -203,19 +205,15 @@ export function RunConsole({
   onShareSlip,
   onAddProfile,
   onSimulateServerUpdate,
-  onStart,
-  onPauseResume,
-  onStop,
   onTriggerOtpAlert,
   onTriggerSlotFound,
-  onTriggerPdfRetry,
+  onTestConfirmPayment,
   onProceedToPayment,
   onAutoFillPaymentPin,
   onAutoFillPaymentOtp,
   onConfirmPayment,
   onConfirmPaymentForProfile,
   onClearLogs,
-  onOpenProfiles,
   onEditProfile,
   onOpenVault,
   schedule,
@@ -227,6 +225,8 @@ export function RunConsole({
     'all' | 'sync' | 'otp' | 'slot' | 'upload' | 'payment' | 'error'
   >('all');
 
+  const realProfiles = useMemo(() => profiles.filter((p) => !p.isDemo), [profiles]);
+  const firstRealProfile = realProfiles[0] || profiles[0];
   const profile = activeProfile;
   const state = profileStates[profile.id] || {
     stage: 'idle' as AutomationStage,
@@ -264,8 +264,23 @@ export function RunConsole({
     [profiles, profileStates]
   );
 
-  const mission = IVAC_MISSIONS.find((m) => m.id === profile.missionId) || IVAC_MISSIONS[0];
-  const center = mission.centers.find((c) => c.id === profile.centerId) || mission.centers[0];
+  const {totalUploadedMainFiles, totalUploadedPdfs} = useMemo(() => {
+    let mainCount = 0;
+    let pdfCount = 0;
+    for (const p of realProfiles) {
+      const mainSlot = p.webfiles.find((w) => w.slotIndex === 0) || p.webfiles[0];
+      if (mainSlot && Boolean(mainSlot.fileName || mainSlot.fileId)) {
+        mainCount += 1;
+      }
+      for (const w of p.webfiles) {
+        if (w.fileName || w.fileId) {
+          pdfCount += 1;
+        }
+      }
+    }
+    return {totalUploadedMainFiles: mainCount, totalUploadedPdfs: pdfCount};
+  }, [realProfiles]);
+
   const paymentMeta = PAYMENT_PROVIDERS.find((p) => p.id === profile.paymentProvider);
 
   const stageLabelMap: Record<AutomationStage, string> = {
@@ -278,18 +293,6 @@ export function RunConsole({
     payment: t.stagePayment,
     confirmed: t.stageConfirmed,
   };
-
-  const activeStageIndex = STAGE_ORDER.indexOf(state.stage);
-  const completedSegments =
-    state.stage === 'confirmed'
-      ? 10
-      : activeStageIndex >= 0
-      ? Math.min(10, Math.max(1, Math.round(((activeStageIndex + 1) / STAGE_ORDER.length) * 10)))
-      : 0;
-
-  const uploadedPdfCount = profile.webfiles.filter((w) => w.status === 'uploaded').length;
-  const queuedPdfCount = profile.webfiles.filter((w) => Boolean(w.fileName)).length;
-  const failedPdfCount = profile.webfiles.filter((w) => w.status === 'failed').length;
 
   const filteredLogs = useMemo(() => {
     if (logFilter === 'all') return logs;
@@ -316,30 +319,6 @@ export function RunConsole({
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const isRunning = state.status === 'running';
-  const isPaused = state.status === 'paused';
-
-  const statusText =
-    state.status === 'running'
-      ? lang === 'en'
-        ? 'RUNNING'
-        : 'চলছে'
-      : state.status === 'paused'
-      ? lang === 'en'
-        ? 'PAUSED'
-        : 'পজ করা'
-      : state.status === 'completed'
-      ? lang === 'en'
-        ? 'CONFIRMED'
-        : 'সম্পন্ন'
-      : state.status === 'stopped'
-      ? lang === 'en'
-        ? 'STOPPED'
-        : 'বন্ধ'
-      : lang === 'en'
-      ? 'IDLE'
-      : 'প্রস্তুত';
-
   const syncLabel =
     serverSync.state === 'update_detected'
       ? lang === 'en'
@@ -362,7 +341,7 @@ export function RunConsole({
       {/* Multi-Profile Parallel Date Runner Strip */}
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
             <Layers className="h-4 w-4 text-emerald-500 shrink-0" />
             <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
               {lang === 'en'
@@ -372,6 +351,34 @@ export function RunConsole({
             <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
               · {runningCount}/{profiles.length}{' '}
               {lang === 'en' ? 'running' : 'চলছে'}
+            </span>
+            <span
+              className="inline-flex items-center gap-1 rounded-md border border-cyan-500/35 bg-cyan-500/10 px-2 py-0.5 text-[11px] font-semibold text-cyan-800 dark:text-cyan-200 whitespace-nowrap tabular-nums"
+              title={
+                lang === 'en'
+                  ? 'Total uploaded Main applicant PDF files across ready profiles'
+                  : 'সকল প্রোফাইলে মোট আপলোডকৃত মেইন আবেদনকারীর ফাইল সংখ্যা'
+              }
+            >
+              <FileText className="h-3 w-3 text-cyan-600 dark:text-cyan-400 shrink-0" />
+              <span>
+                {lang === 'en' ? 'Main Files:' : 'মেইন ফাইল:'}{' '}
+                <strong className="font-mono font-bold">{totalUploadedMainFiles}</strong>
+              </span>
+            </span>
+            <span
+              className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200 whitespace-nowrap tabular-nums"
+              title={
+                lang === 'en'
+                  ? 'Total uploaded PDF files across all profiles and slots'
+                  : 'সকল প্রোফাইলের সব স্লটে মোট আপলোডকৃত পিডিএফ সংখ্যা'
+              }
+            >
+              <FileText className="h-3 w-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span>
+                {lang === 'en' ? 'Total PDFs:' : 'মোট পিডিএফ:'}{' '}
+                <strong className="font-mono font-bold">{totalUploadedPdfs}</strong>
+              </span>
             </span>
             {confirmedCount > 0 && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-green-500/50 bg-green-600 dark:bg-green-500 px-2.5 py-0.5 text-[11px] font-bold text-white dark:text-slate-950 shadow-xs shadow-green-500/25 whitespace-nowrap">
@@ -388,13 +395,13 @@ export function RunConsole({
             <button
               type="button"
               onClick={
-                selectedProfileIds.length === profiles.length
+                realProfiles.length > 0 && selectedProfileIds.length >= realProfiles.length
                   ? onClearSelectedProfiles
                   : onSelectAllProfiles
               }
               className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
             >
-              {selectedProfileIds.length === profiles.length
+              {realProfiles.length > 0 && selectedProfileIds.length >= realProfiles.length
                 ? lang === 'en'
                   ? 'Clear'
                   : 'বাতিল'
@@ -681,9 +688,16 @@ export function RunConsole({
                     <div className="flex items-start justify-between gap-1.5">
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 min-w-0">
+                          {p.isDemo && (
+                            <span className="rounded border border-violet-500/45 bg-violet-500/15 px-1.5 py-0.5 text-[9px] font-mono font-bold uppercase leading-none text-violet-700 dark:text-violet-300 shrink-0">
+                              DEMO
+                            </span>
+                          )}
                           <span
                             className={`text-[11px] font-bold truncate ${
-                              isPaymentConfirmed
+                              p.isDemo
+                                ? 'text-violet-700 dark:text-violet-300'
+                                : isPaymentConfirmed
                                 ? 'text-green-700 dark:text-green-300'
                                 : 'text-emerald-700 dark:text-emerald-400'
                             }`}
@@ -860,6 +874,41 @@ export function RunConsole({
                   </button>
                 </div>
 
+                {/* Compact Live Date Server Open Signal inside each ready real profile card */}
+                {serverSync.serverOpen && !p.isDemo && !isPaymentConfirmed && (
+                  <div
+                    className="relative z-10 flex items-center justify-between gap-2 rounded-lg border border-emerald-500/35 dark:border-emerald-400/30 bg-emerald-50/75 dark:bg-emerald-950/35 px-2.5 py-1.5"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden="true">
+                        <span className="stage-dot-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+                        <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500 status-led-glow-green" />
+                      </span>
+                      <span className="text-[11px] font-bold text-emerald-800 dark:text-emerald-300 truncate">
+                        {lang === 'en'
+                          ? 'Date Server Open · Signal Active'
+                          : 'ডেট সার্ভার ওপেন · সিগনাল সক্রিয়'}
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-mono font-bold text-emerald-700 dark:text-emerald-200 shrink-0 tabular-nums">
+                      {(() => {
+                        const matchCount = p.preferredDates.filter((d) =>
+                          serverSync.availableDates.includes(d)
+                        ).length;
+                        if (matchCount > 0) {
+                          return lang === 'en'
+                            ? `${matchCount} match`
+                            : `${matchCount}টি ম্যাচ`;
+                        }
+                        return lang === 'en'
+                          ? `${serverSync.availableDates.length} open`
+                          : `${serverSync.availableDates.length}টি ওপেন`;
+                      })()}
+                    </span>
+                  </div>
+                )}
+
                 {/* Quick 1-Click Confirm Payment button when this specific profile hits a slot */}
                 {pStage === 'payment' && !isPaymentConfirmed && (
                   <div
@@ -948,6 +997,126 @@ export function RunConsole({
             );
           })}
         </div>
+
+        {/* Live Date Server Open Notification & Signal Banner below Profile Cards */}
+        <AnimatePresence mode="wait">
+          {serverSync.serverOpen ? (
+            <motion.div
+              key="server-open-signal"
+              initial={{opacity: 0, y: 6}}
+              animate={{opacity: 1, y: 0}}
+              exit={{opacity: 0, y: -4}}
+              transition={{duration: 0.25}}
+              role="status"
+              aria-live="polite"
+              className="runner-pulse-confirmed rounded-xl border border-emerald-500/55 dark:border-emerald-400/50 bg-gradient-to-r from-emerald-50 via-teal-50/75 to-emerald-50/60 dark:from-emerald-950/50 dark:via-teal-950/35 dark:to-[#0C1C26] px-3.5 py-3 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <div className="mt-0.5 flex items-center justify-center h-8 w-8 rounded-lg bg-emerald-500/15 dark:bg-emerald-400/15 border border-emerald-500/35 shrink-0 relative">
+                  <Radio className="h-4 w-4 text-emerald-600 dark:text-emerald-300" />
+                  <span className="absolute -top-1 -right-1 flex h-3 w-3" aria-hidden="true">
+                    <span className="stage-dot-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+                    <span className="relative inline-flex h-3 w-3 rounded-full bg-emerald-500 status-led-glow-green ring-2 ring-white dark:ring-[#0D1624]" />
+                  </span>
+                </div>
+
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs sm:text-sm font-extrabold text-emerald-900 dark:text-emerald-200">
+                      {lang === 'en'
+                        ? 'Date Server Open! Live Signal Detected'
+                        : 'ডেট সার্ভার ওপেন হয়েছে! লাইভ সিগনাল পাওয়া গেছে'}
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/45 bg-emerald-600 dark:bg-emerald-500 px-2 py-0.5 text-[10px] font-mono font-bold uppercase text-white dark:text-slate-950 whitespace-nowrap">
+                      <BellRing className="h-2.5 w-2.5 shrink-0" />
+                      <span>
+                        {lang === 'en'
+                          ? `LIVE · ${serverSync.availableDates.length} DATES`
+                          : `লাইভ · ${serverSync.availableDates.length}টি তারিখ`}
+                      </span>
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-emerald-800/90 dark:text-emerald-200/85">
+                    {serverSync.availableDates.slice(0, 4).map((d) => (
+                      <span
+                        key={d}
+                        className="rounded border border-emerald-500/30 bg-white/80 dark:bg-[#0B1726]/85 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:text-emerald-200 tabular-nums"
+                      >
+                        {d}
+                      </span>
+                    ))}
+                    {serverSync.availableDates.length > 4 && (
+                      <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                        +{serverSync.availableDates.length - 4}{' '}
+                        {lang === 'en' ? 'more' : 'আরও'}
+                      </span>
+                    )}
+                    <span className="text-[10px] text-slate-600 dark:text-slate-400">
+                      · {serverSync.endpointRevision}
+                      {serverSync.lastCheckedAt ? ` · ${serverSync.lastCheckedAt}` : ''}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {runningCount > 0 ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/45 bg-white/90 dark:bg-[#0C1826] px-3 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                    <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
+                    <span>
+                      {lang === 'en'
+                        ? `Hitting (${runningCount})`
+                        : `হিট চলছে (${runningCount})`}
+                    </span>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onStartSelected}
+                    disabled={selectedProfileIds.length === 0}
+                    className="ctrl-btn-spin ctrl-btn-start inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-500 dark:from-emerald-500 dark:via-emerald-400 dark:to-teal-400 px-3.5 py-1.5 text-xs font-bold text-white dark:text-slate-950 shadow-sm shadow-emerald-600/25 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+                  >
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                    <span>
+                      {lang === 'en'
+                        ? `Start Now (${selectedProfileIds.length})`
+                        : `এখনই স্টার্ট করুন (${selectedProfileIds.length})`}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </motion.div>
+          ) : (
+            <motion.div
+              key="server-closed-signal"
+              initial={{opacity: 0, y: 4}}
+              animate={{opacity: 1, y: 0}}
+              exit={{opacity: 0}}
+              transition={{duration: 0.2}}
+              className="rounded-xl border border-amber-400/40 dark:border-amber-500/30 bg-amber-50/60 dark:bg-amber-950/20 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden="true">
+                  <span className="stage-dot-ping absolute inline-flex h-full w-full rounded-full bg-amber-400" />
+                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-amber-500" />
+                </span>
+                <span className="font-bold text-amber-900 dark:text-amber-200 truncate">
+                  {lang === 'en'
+                    ? 'Waiting for Date Server Open Signal...'
+                    : 'ডেট সার্ভার ওপেন সিগনালের অপেক্ষায় আছে...'}
+                </span>
+              </div>
+              <span className="text-[11px] font-mono text-slate-600 dark:text-slate-400 shrink-0 tabular-nums">
+                {serverSync.lastCheckedAt
+                  ? `${lang === 'en' ? 'Checked' : 'চেক'}: ${serverSync.lastCheckedAt}`
+                  : lang === 'en'
+                  ? 'Connecting...'
+                  : 'সংযোগ হচ্ছে...'}
+              </span>
+            </motion.div>
+          )}
+        </AnimatePresence>
       </section>
 
       {/* Date Server Update Auto-Detect & Self-Heal Bar */}
@@ -997,264 +1166,32 @@ export function RunConsole({
       {/* Main Split: Active Profile Control Surface + Live Log */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         <div className="xl:col-span-7 space-y-5">
-          {/* Stage Progress Panel with Smooth State Transitions */}
-          {(() => {
-            const activeVisuals = getStageVisuals(state.stage, state.status);
-            return (
-              <section
-                className={`rounded-xl border bg-white dark:bg-[#0D1624] p-5 space-y-4 transition-[border-color,box-shadow] duration-500 ease-out ${
-                  activeVisuals.shouldPulse
-                    ? `${activeVisuals.pulseClass} ${
-                        activeVisuals.group === 'payment'
-                          ? 'border-amber-500/60 dark:border-amber-400/50'
-                          : activeVisuals.group === 'slot'
-                          ? 'border-emerald-500/60 dark:border-emerald-400/50'
-                          : 'border-sky-500/60 dark:border-sky-400/50'
-                      }`
-                    : 'border-slate-200 dark:border-slate-800'
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span className="text-xs font-semibold tracking-wider text-slate-500 dark:text-slate-400 uppercase inline-flex items-center gap-1.5">
-                      <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
-                        {activeVisuals.shouldPulse && (
-                          <span
-                            className={`stage-dot-ping absolute inline-flex h-full w-full rounded-full ${activeVisuals.pingColor}`}
-                          />
-                        )}
-                        <span
-                          className={`relative inline-flex h-2 w-2 rounded-full transition-colors duration-300 ${activeVisuals.dotColor}`}
-                        />
-                      </span>
-                      {t.stage} · {profile.label}
-                    </span>
-                    <AnimatePresence mode="wait">
-                      <motion.span
-                        key={`${profile.id}-${state.stage}`}
-                        initial={{opacity: 0, y: 6}}
-                        animate={{opacity: 1, y: 0}}
-                        exit={{opacity: 0, y: -6}}
-                        transition={{duration: 0.24, ease: 'easeOut'}}
-                        className="text-base md:text-lg font-bold text-slate-900 dark:text-slate-50 truncate"
-                      >
-                        {stageLabelMap[state.stage]}
-                      </motion.span>
-                    </AnimatePresence>
-                  </div>
-                  <span
-                    className={`text-xs font-mono font-semibold px-2.5 py-1 rounded-md border transition-colors duration-300 ${
-                      isRunning
-                        ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                        : isPaused
-                        ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300'
-                        : state.status === 'completed'
-                        ? 'border-cyan-500/40 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300'
-                        : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400'
-                    }`}
-                  >
-                    {statusText}
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-10 gap-1.5" aria-label="Workflow progress">
-                  {Array.from({length: 10}, (_, i) => {
-                    const filled = i < completedSegments;
-                    const activeTip = isRunning && i === completedSegments - 1;
-                    return (
-                      <div
-                        key={i}
-                        className={`h-2 rounded-sm transition-all duration-300 ease-out ${
-                          filled
-                            ? activeTip
-                              ? 'bg-lime-400 dark:bg-lime-400 segment-active'
-                              : `bg-gradient-to-r ${activeVisuals.barColor}`
-                            : 'bg-slate-200 dark:bg-slate-800'
-                        }`}
-                      />
-                    );
-                  })}
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 pt-1">
-                  <span>
-                    {lang === 'en' ? mission.nameEn : mission.nameBn} ·{' '}
-                    {lang === 'en' ? center.nameEn : center.nameBn}
-                  </span>
-                  <span className="font-mono tabular-nums">
-                    {profile.phone || 'No phone'} ·{' '}
-                    {lang === 'en' ? paymentMeta?.nameEn : paymentMeta?.nameBn}
-                  </span>
-                </div>
-              </section>
-            );
-          })()}
-
-          {/* Individual Profile Control Triad: Start/Running · Pause/Resume · Stop */}
-          <section className="grid grid-cols-3 gap-3">
-            <button
-              type="button"
-              onClick={isPaused ? onPauseResume : onStart}
-              className={`ctrl-btn-spin flex items-center justify-center gap-2 rounded-full px-4 py-3.5 text-sm font-bold tracking-wide active:scale-[0.98] cursor-pointer whitespace-nowrap shadow-sm ${
-                isRunning
-                  ? 'ctrl-btn-resume bg-gradient-to-r from-cyan-600 to-teal-500 dark:from-cyan-500 dark:to-teal-400 text-white dark:text-slate-950 shadow-cyan-500/30'
-                  : 'ctrl-btn-start bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-500 dark:from-emerald-500 dark:via-emerald-400 dark:to-teal-400 text-white dark:text-slate-950 shadow-emerald-600/30'
-              }`}
-            >
-              <Play className="h-4 w-4 fill-current shrink-0" />
-              <span>{isRunning ? t.btnRunning : t.btnStart}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onPauseResume}
-              disabled={!isRunning && !isPaused}
-              className={`ctrl-btn-spin flex items-center justify-center gap-2 rounded-full px-4 py-3.5 text-sm font-bold tracking-wide active:scale-[0.98] whitespace-nowrap shadow-sm ${
-                isPaused
-                  ? 'ctrl-btn-resume bg-gradient-to-r from-sky-500 to-cyan-500 text-white dark:text-slate-950 shadow-sky-500/30 cursor-pointer'
-                  : isRunning
-                  ? 'ctrl-btn-pause bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 dark:hover:bg-amber-900/70 text-amber-800 dark:text-amber-200 cursor-pointer'
-                  : 'ctrl-btn-pause bg-slate-100 dark:bg-[#0A1320] text-slate-400 dark:text-slate-500 cursor-not-allowed'
-              }`}
-            >
-              {isPaused ? (
-                <Play className="h-4 w-4 fill-current shrink-0" />
-              ) : (
-                <Pause className="h-4 w-4 fill-current shrink-0" />
+          {profile.isDemo && (
+            <div className="rounded-xl border border-violet-500/45 bg-violet-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+              <div className="flex items-center gap-2 text-violet-900 dark:text-violet-200 min-w-0">
+                <ShieldCheck className="h-4 w-4 text-violet-600 dark:text-violet-400 shrink-0" />
+                <span className="font-semibold">
+                  {lang === 'en'
+                    ? 'Demo Sandbox Profile active — your real date-hit PDF profiles remain 100% untouched.'
+                    : 'ডেমো স্যান্ডবক্স প্রোফাইল চালু আছে — ডেট হিট করার জন্য প্রস্তুত আপনার আসল PDF প্রোফাইল সম্পূর্ণ নিরাপদ আছে।'}
+                </span>
+              </div>
+              {firstRealProfile && firstRealProfile.id !== profile.id && (
+                <button
+                  type="button"
+                  onClick={() => onSelectProfile(firstRealProfile.id)}
+                  className="rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-3 py-1.5 text-[11px] font-bold text-white dark:text-slate-950 cursor-pointer whitespace-nowrap"
+                >
+                  {lang === 'en' ? 'Back to Real Profile' : 'আসল প্রোফাইলে ফিরুন'}
+                </button>
               )}
-              <span>{isPaused ? t.btnResume : t.btnPause}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onStop}
-              className="ctrl-btn-spin ctrl-btn-stop flex items-center justify-center gap-2 rounded-full bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/70 px-4 py-3.5 text-sm font-bold tracking-wide text-rose-700 dark:text-rose-200 active:scale-[0.98] cursor-pointer whitespace-nowrap shadow-sm"
-            >
-              <Square className="h-4 w-4 fill-current shrink-0" />
-              <span>{t.btnStop}</span>
-            </button>
-          </section>
-
-          {/* Webfiles PDF Status Row (0/4) */}
-          <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <FileText className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
-              <span className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                {t.webfiles}
-              </span>
-              <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400">
-                {uploadedPdfCount}/{queuedPdfCount || 4}
-                {failedPdfCount > 0 ? ` · ${failedPdfCount} failed` : ''}
-              </span>
             </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onTriggerPdfRetry}
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>{t.testPdfRetry}</span>
-              </button>
-              <span className="text-slate-300 dark:text-slate-700">·</span>
-              <button
-                type="button"
-                onClick={onOpenProfiles}
-                className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
-              >
-                {lang === 'en' ? 'Manage 4 PDFs' : '৪টি PDF ম্যানেজ'}
-              </button>
-            </div>
-          </section>
-
-          {/* Compact Extracted Applicant Photo & Copy Icons */}
-          {profile.extractedApplicant && (
-            <ApplicantDetailsCard
-              lang={lang}
-              applicant={profile.extractedApplicant}
-              variant="compact"
-            />
           )}
 
-          {/* 4-Column Tabular KPI Strip */}
-          <section className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            {[
-              {
-                label: t.attempts,
-                value: String(state.attempts),
-                accent: 'text-emerald-600 dark:text-emerald-400',
-              },
-              {
-                label: t.cycle,
-                value: String(state.cycle),
-                accent: 'text-cyan-600 dark:text-cyan-400',
-              },
-              {
-                label: t.dates,
-                value: String(profile.preferredDates.length),
-                accent: 'text-rose-600 dark:text-rose-400',
-              },
-              {
-                label: t.nextIn,
-                value: `${state.nextInSec}s`,
-                accent: 'text-amber-600 dark:text-amber-400',
-              },
-            ].map((kpi) => (
-              <div
-                key={kpi.label}
-                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-4 text-center"
-              >
-                <div className={`text-2xl font-bold font-mono tabular-nums ${kpi.accent}`}>
-                  {kpi.value}
-                </div>
-                <div className="mt-1 text-xs font-medium text-slate-500 dark:text-slate-400">
-                  {kpi.label}
-                </div>
-              </div>
-            ))}
-          </section>
-
-          {/* Live Round-Robin Date Monitor */}
-          <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 space-y-3.5 text-xs md:text-sm">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800/80">
-              <span className="font-semibold text-slate-700 dark:text-slate-300">{t.trying}</span>
-              <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
-                {state.currentDate
-                  ? `${state.currentDate} (${state.currentDateAttempt}/${profile.maxAttemptsPerDate})`
-                  : lang === 'en'
-                  ? 'Waiting to start'
-                  : 'শুরুর অপেক্ষায়'}
-              </span>
-            </div>
-
-            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800/80">
-              <span className="font-semibold text-slate-700 dark:text-slate-300 shrink-0">
-                {t.available}
-              </span>
-              <p className="font-mono tabular-nums text-xs leading-relaxed text-slate-600 dark:text-slate-400 sm:text-right">
-                {profile.preferredDates.length > 0
-                  ? profile.preferredDates.join(', ')
-                  : lang === 'en'
-                  ? 'No dates selected'
-                  : 'কোনো তারিখ নির্বাচিত নেই'}
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-slate-700 dark:text-slate-300 inline-flex items-center gap-1.5">
-                <ShieldCheck className="h-4 w-4 text-emerald-500" />
-                {t.verification}
-              </span>
-              <span className="font-mono text-xs text-emerald-600 dark:text-emerald-400 truncate max-w-[300px]">
-                {state.sessionTokenPreview}
-              </span>
-            </div>
-          </section>
-
-          {/* Date Booking Demo Test Checking Panel */}
+          {/* Date Booking Demo Test Checking Panel (strictly isolated to Demo Sandbox Profile) */}
           <DateDemoChecker
             lang={lang}
-            activeProfile={profile}
+            demoProfile={demoProfile}
             onLog={onLog}
             onOpenSlotForPayment={(date, timeSlot) => onTriggerSlotFound(date, timeSlot)}
             onTriggerServerUpdate={onSimulateServerUpdate}
@@ -1407,11 +1344,15 @@ export function RunConsole({
         {/* Right Column: Live Activity Log & Quick Sound/Workflow Triggers */}
         <aside className="xl:col-span-5 space-y-5">
           <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-4 space-y-3">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
                 <Volume2 className="h-4 w-4 text-emerald-500" />
                 <span>{t.quickTriggers}</span>
               </div>
+              <span className="inline-flex items-center gap-1 rounded border border-violet-500/35 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+                <ShieldCheck className="h-3 w-3 shrink-0" />
+                <span>{lang === 'en' ? 'Demo Profile Only' : 'শুধু ডেমো প্রোফাইল'}</span>
+              </span>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <button
@@ -1432,7 +1373,7 @@ export function RunConsole({
               </button>
               <button
                 type="button"
-                onClick={onConfirmPayment}
+                onClick={onTestConfirmPayment}
                 className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-2 text-xs font-medium text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 cursor-pointer"
               >
                 <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
@@ -1537,14 +1478,6 @@ export function RunConsole({
           </section>
         </aside>
       </div>
-
-      {/* IVAC Slot Success Rate Analytics (Recharts) */}
-      <SlotSuccessAnalyticsChart
-        lang={lang}
-        profiles={profiles}
-        profileStates={profileStates}
-        activeProfile={activeProfile}
-      />
     </div>
   );
 }

@@ -1,18 +1,43 @@
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Power} from 'lucide-react';
 import {ExtensionHeader} from './components/ExtensionHeader';
 import {RunConsole} from './components/RunConsole';
-import {ProfilesManager} from './components/ProfilesManager';
-import {VaultAndCookies} from './components/VaultAndCookies';
-import {AndroidBridgePanel} from './components/AndroidBridgePanel';
-import {ExtensionShowcase} from './components/ExtensionShowcase';
-import {MobileOtpSender} from './components/MobileOtpSender';
-import {AudioSettingsPanel} from './components/AudioSettingsPanel';
-import {WebhookSettingsPanel} from './components/WebhookSettingsPanel';
-import {EncryptedBackupModal} from './components/EncryptedBackupModal';
-import {SettingsPanel} from './components/SettingsPanel';
+
+const ProfilesManager = lazy(() =>
+  import('./components/ProfilesManager').then((m) => ({default: m.ProfilesManager}))
+);
+const VaultAndCookies = lazy(() =>
+  import('./components/VaultAndCookies').then((m) => ({default: m.VaultAndCookies}))
+);
+const AndroidBridgePanel = lazy(() =>
+  import('./components/AndroidBridgePanel').then((m) => ({default: m.AndroidBridgePanel}))
+);
+const ExtensionShowcase = lazy(() =>
+  import('./components/ExtensionShowcase').then((m) => ({default: m.ExtensionShowcase}))
+);
+const MobileOtpSender = lazy(() =>
+  import('./components/MobileOtpSender').then((m) => ({default: m.MobileOtpSender}))
+);
+const AudioSettingsPanel = lazy(() =>
+  import('./components/AudioSettingsPanel').then((m) => ({default: m.AudioSettingsPanel}))
+);
+const WebhookSettingsPanel = lazy(() =>
+  import('./components/WebhookSettingsPanel').then((m) => ({default: m.WebhookSettingsPanel}))
+);
+const EncryptedBackupModal = lazy(() =>
+  import('./components/EncryptedBackupModal').then((m) => ({default: m.EncryptedBackupModal}))
+);
+const SettingsPanel = lazy(() =>
+  import('./components/SettingsPanel').then((m) => ({default: m.SettingsPanel}))
+);
 import {COPY} from './data/i18n';
-import {createDefaultProfile, IVAC_MISSIONS, TIME_SLOTS} from './data/ivacCatalog';
+import {
+  createDefaultProfile,
+  createDemoSandboxProfile,
+  DEMO_PROFILE_ID,
+  IVAC_MISSIONS,
+  TIME_SLOTS,
+} from './data/ivacCatalog';
 import {useOnlineStatus} from './hooks/usePWAInstall';
 import type {
   ActiveTab,
@@ -47,7 +72,6 @@ import {
   unlockEncryptedVault,
 } from './utils/cryptoVault';
 import {deletePdfFile} from './utils/pdfStore';
-import {exportAndroidKotlinZip, exportChromeExtensionZip} from './utils/bundleExporter';
 import {
   DEFAULT_WEBHOOK_CONFIG,
   dispatchWebhookNotification,
@@ -60,6 +84,16 @@ import {
   mergeScheduleConfig,
 } from './utils/cronScheduler';
 import {downloadPaymentSlipPng, sharePaymentSlip} from './utils/paymentSlip';
+import {
+  buildExtProfilePayload,
+  isChromeExtension,
+  loadExtUiState,
+  saveExtUiState,
+  sendExtMessage,
+  syncExtActiveProfile,
+} from './utils/extRuntime';
+import {syncProfileLabel} from './utils/profileLabel';
+import {checkExtensionUpdate, type ExtensionUpdateInfo} from './utils/extUpdater';
 
 import promoBannerUrl from './assets/images/ivac_promo_banner_1797159605260.jpg';
 
@@ -67,17 +101,42 @@ const BANNER_URL = promoBannerUrl;
 const STORAGE_PROFILES_KEY = 'ivac_pro_profiles_v1';
 const STORAGE_PREFS_KEY = 'ivac_pro_prefs_v1';
 
+function ensureDemoSandboxProfile(list: ProfileSettings[]): ProfileSettings[] {
+  const realProfiles: ProfileSettings[] = [];
+  let existingDemo: ProfileSettings | null = null;
+  for (const raw of list) {
+    if (raw.isDemo || raw.id === DEMO_PROFILE_ID) {
+      if (!existingDemo) {
+        existingDemo = {
+          ...raw,
+          id: DEMO_PROFILE_ID,
+          isDemo: true,
+        };
+      }
+    } else {
+      realProfiles.push(syncProfileLabel(raw));
+    }
+  }
+  if (realProfiles.length === 0) {
+    realProfiles.push(syncProfileLabel(createDefaultProfile(1)));
+  }
+  const demo = existingDemo || createDemoSandboxProfile();
+  return [...realProfiles, demo];
+}
+
 function loadInitialProfiles(): ProfileSettings[] {
   try {
     const raw = localStorage.getItem(STORAGE_PROFILES_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as ProfileSettings[];
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return ensureDemoSandboxProfile(parsed);
+      }
     }
   } catch {
     // Fallback to default
   }
-  return [createDefaultProfile(1)];
+  return ensureDemoSandboxProfile([syncProfileLabel(createDefaultProfile(1))]);
 }
 
 function loadInitialPrefs(): {
@@ -149,7 +208,13 @@ export default function App() {
   const initialPrefs = useMemo(() => loadInitialPrefs(), []);
   const initialProfiles = useMemo(() => loadInitialProfiles(), []);
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>('run');
+  const initialExtUi = useMemo(() => loadExtUiState(), []);
+  const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
+    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('action') === 'update') {
+      return 'settings';
+    }
+    return initialExtUi?.activeTab || 'run';
+  });
   const [lang, setLang] = useState<Language>(initialPrefs.lang);
   const [theme, setTheme] = useState<ThemeMode>(initialPrefs.theme);
   const [audio, setAudio] = useState<AudioConfig>(initialPrefs.audio);
@@ -168,12 +233,25 @@ export default function App() {
   );
 
   const [profiles, setProfiles] = useState<ProfileSettings[]>(initialProfiles);
-  const [activeProfileId, setActiveProfileId] = useState<string>(initialProfiles[0].id);
-  const [selectedProfileIds, setSelectedProfileIds] = useState<string[]>([initialProfiles[0].id]);
+  const firstRealInitial =
+    initialProfiles.find((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID) || initialProfiles[0];
+  const [activeProfileId, setActiveProfileId] = useState<string>(() => {
+    const saved = initialExtUi?.activeProfileId;
+    if (saved && initialProfiles.some((p) => p.id === saved)) return saved;
+    return firstRealInitial.id;
+  });
+  const [selectedProfileIds, setSelectedProfileIds] = useState<string[]>([firstRealInitial.id]);
 
   const activeProfile = useMemo(
     () => profiles.find((p) => p.id === activeProfileId) || profiles[0],
     [profiles, activeProfileId]
+  );
+
+  const demoProfile = useMemo(
+    () =>
+      profiles.find((p) => p.isDemo || p.id === DEMO_PROFILE_ID) ||
+      createDemoSandboxProfile(),
+    [profiles]
   );
 
   const [profileStates, setProfileStates] = useState<Record<string, RoundRobinState>>(() =>
@@ -182,13 +260,17 @@ export default function App() {
 
   const [serverSync, setServerSync] = useState<DateServerSyncStatus>({
     state: 'synced',
+    serverOpen: false,
+    availableDates: [],
+    serverOpenedAt: null,
+    lastChangeType: 'initial',
     schemaVersion: 1,
     endpointRevision: 'v3.26-rev1',
     recommendedRetrySec: 2,
     totalAutoHeals: 0,
     lastCheckedAt: null,
-    lastNoteEn: 'Date server online and synchronized.',
-    lastNoteBn: 'ডেট সার্ভার সচল ও সিঙ্ক করা আছে।',
+    lastNoteEn: 'Checking date server status...',
+    lastNoteBn: 'ডেট সার্ভারের অবস্থা যাচাই করা হচ্ছে...',
   });
 
   const [logs, setLogs] = useState<LogEntry[]>([
@@ -217,6 +299,9 @@ export default function App() {
     return new URLSearchParams(window.location.search).get('pair') || '';
   });
 
+  const [extUpdateInfo, setExtUpdateInfo] = useState<ExtensionUpdateInfo | null>(null);
+  const [checkingExtUpdate, setCheckingExtUpdate] = useState(false);
+
   // Encrypted local Vault state (passphrase kept only in memory while unlocked)
   const [vaultInitialized, setVaultInitialized] = useState<boolean>(() => hasEncryptedVault());
   const [vaultUnlocked, setVaultUnlocked] = useState(false);
@@ -239,6 +324,7 @@ export default function App() {
   const lastOtpTsByCodeRef = useRef<Record<string, number>>({});
   const lastSeenVersionRef = useRef<number>(1);
   const serverInitializedRef = useRef<boolean>(false);
+  const wasServerOpenRef = useRef<boolean>(false);
   const healTimersRef = useRef<number[]>([]);
   const batchStartTimersRef = useRef<number[]>([]);
   const pdfTimersRef = useRef<Record<string, number[]>>({});
@@ -249,6 +335,95 @@ export default function App() {
   useEffect(() => {
     profileStatesRef.current = profileStates;
   }, [profileStates]);
+
+  // Chrome Extension live bridge (no-op on normal web app)
+  const activeRunStatus = profileStates[activeProfile.id]?.status || 'idle';
+  useEffect(() => {
+    if (!isChromeExtension()) return;
+    saveExtUiState(activeTab, activeProfileId);
+  }, [activeTab, activeProfileId]);
+
+  useEffect(() => {
+    if (!isChromeExtension()) return;
+    syncExtActiveProfile(activeProfile, profiles);
+  }, [activeProfile, profiles]);
+
+  const handleCheckExtensionUpdate = useCallback(
+    async (silent = false) => {
+      setCheckingExtUpdate(true);
+      try {
+        const info = await checkExtensionUpdate();
+        setExtUpdateInfo(info);
+        if (info.ok && info.dateServer?.availableDates?.length) {
+          const nowStr = new Date().toLocaleTimeString();
+          setServerSync((prev) => ({
+            ...prev,
+            serverOpen: true,
+            availableDates: info.dateServer!.availableDates,
+            serverOpenedAt: prev.serverOpenedAt || nowStr,
+            schemaVersion: info.dateServer!.schemaVersion,
+            endpointRevision: info.dateServer!.endpointRevision,
+            recommendedRetrySec: info.dateServer!.recommendedRetrySec,
+            lastCheckedAt: nowStr,
+          }));
+        }
+        if (!silent) {
+          if (!info.ok) {
+            addLog(
+              'warn',
+              `Update check could not reach server: ${info.error || 'Offline'}`,
+              `আপডেট সার্ভারে সংযোগ করা যায়নি: ${info.error || 'অফলাইন'}`
+            );
+          } else if (info.updateAvailable) {
+            addLog(
+              'info',
+              `New extension update available (${info.latestBuildId}). Open Settings to update directly.`,
+              `নতুন এক্সটেনশন আপডেট পাওয়া গেছে (${info.latestBuildId})। সেটিংস থেকে সরাসরি আপডেট করুন।`
+            );
+          } else {
+            addLog(
+              'success',
+              `Extension is up to date (${info.latestBuildId}).`,
+              `এক্সটেনশনটি সর্বশেষ ভার্সনে আপ-টু-ডেট আছে (${info.latestBuildId})।`
+            );
+          }
+        }
+      } finally {
+        setCheckingExtUpdate(false);
+      }
+    },
+    []
+  );
+
+  // Non-blocking background update check 1.2s after mount (0ms impact on popup First Paint)
+  useEffect(() => {
+    if (!isOnline) return;
+    const timer = window.setTimeout(() => {
+      void handleCheckExtensionUpdate(true);
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [isOnline, handleCheckExtensionUpdate]);
+
+  useEffect(() => {
+    if (!isChromeExtension()) return;
+    sendExtMessage({type: 'TOGGLE_APP_POWER', enabled: appEnabled});
+  }, [appEnabled]);
+
+  useEffect(() => {
+    if (!isChromeExtension()) return;
+    if (activeRunStatus === 'running') {
+      sendExtMessage({
+        type: 'START_ASSISTANT',
+        profileId: activeProfile.id,
+        profile: buildExtProfilePayload(activeProfile),
+        pairingCode: activeProfile.androidPairingCode,
+      });
+    } else if (activeRunStatus === 'paused') {
+      sendExtMessage({type: 'PAUSE_ASSISTANT'});
+    } else if (activeRunStatus === 'stopped') {
+      sendExtMessage({type: 'STOP_ASSISTANT'});
+    }
+  }, [activeRunStatus, activeProfile]);
   useEffect(() => {
     selectedIdsRef.current = selectedProfileIds;
   }, [selectedProfileIds]);
@@ -429,8 +604,9 @@ export default function App() {
   }, []);
 
   const handleAddProfile = useCallback(() => {
-    const next = createDefaultProfile(profilesRef.current.length + 1);
-    setProfiles((prev) => [...prev, next]);
+    const realCount = profilesRef.current.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID).length;
+    const next = createDefaultProfile(realCount + 1);
+    setProfiles((prev) => ensureDemoSandboxProfile([...prev.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID), next, ...prev.filter((p) => p.isDemo || p.id === DEMO_PROFILE_ID)]));
     setProfileStates((prev) => ({
       ...prev,
       [next.id]: createInitialRoundRobin(lastSeenVersionRef.current, next.retryIntervalSec),
@@ -447,14 +623,15 @@ export default function App() {
 
   const handleDuplicateProfile = (id: string) => {
     const source = profilesRef.current.find((p) => p.id === id);
-    if (!source) return;
+    if (!source || source.isDemo || source.id === DEMO_PROFILE_ID) return;
     const copy: ProfileSettings = {
       ...source,
       id: `profile-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      isDemo: false,
       label: `${source.label} Copy`,
       createdAt: new Date().toISOString(),
     };
-    setProfiles((prev) => [...prev, copy]);
+    setProfiles((prev) => ensureDemoSandboxProfile([...prev.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID), copy, ...prev.filter((p) => p.isDemo || p.id === DEMO_PROFILE_ID)]));
     setProfileStates((prev) => ({
       ...prev,
       [copy.id]: createInitialRoundRobin(lastSeenVersionRef.current, copy.retryIntervalSec),
@@ -470,23 +647,24 @@ export default function App() {
   };
 
   const handleDeleteProfile = (id: string) => {
-    if (profilesRef.current.length <= 1) return;
-    clearPdfTimers(id);
     const victim = profilesRef.current.find((p) => p.id === id);
+    if (!victim || victim.isDemo || id === DEMO_PROFILE_ID) return;
+    const realProfiles = profilesRef.current.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID);
+    if (realProfiles.length <= 1) return;
+    clearPdfTimers(id);
     let clearedPdfs = 0;
-    if (victim) {
-      for (const slot of victim.webfiles) {
-        if (slot.fileId) {
-          clearedPdfs += 1;
-          deletePdfFile(slot.fileId).catch(() => {});
-        }
+    for (const slot of victim.webfiles) {
+      if (slot.fileId) {
+        clearedPdfs += 1;
+        deletePdfFile(slot.fileId).catch(() => {});
       }
     }
-    const remaining = profilesRef.current.filter((p) => p.id !== id);
+    const remaining = ensureDemoSandboxProfile(profilesRef.current.filter((p) => p.id !== id));
+    const fallbackReal = remaining.find((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID) || remaining[0];
     setProfiles(remaining);
     setSelectedProfileIds((prev) => {
       const filtered = prev.filter((item) => item !== id);
-      return filtered.length > 0 ? filtered : [remaining[0].id];
+      return filtered.length > 0 ? filtered : [fallbackReal.id];
     });
     const nextStates = {...profileStatesRef.current};
     delete nextStates[id];
@@ -494,7 +672,7 @@ export default function App() {
     setProfileStates(nextStates);
     delete dateIdxMapRef.current[id];
     if (activeProfileId === id) {
-      setActiveProfileId(remaining[0].id);
+      setActiveProfileId(fallbackReal.id);
     }
     addLog(
       'warn',
@@ -506,11 +684,18 @@ export default function App() {
 
   const handleImportProfiles = useCallback(
     (imported: ProfileSettings[]) => {
-      if (imported.length === 0) return;
-      setProfiles((prev) => [...prev, ...imported]);
+      const cleanImported = imported.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID);
+      if (cleanImported.length === 0) return;
+      setProfiles((prev) =>
+        ensureDemoSandboxProfile([
+          ...prev.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID),
+          ...cleanImported,
+          ...prev.filter((p) => p.isDemo || p.id === DEMO_PROFILE_ID),
+        ])
+      );
       setProfileStates((prev) => {
         const next = {...prev};
-        for (const p of imported) {
+        for (const p of cleanImported) {
           next[p.id] = createInitialRoundRobin(
             lastSeenVersionRef.current,
             Math.max(1, Math.min(60, Number(p.retryIntervalSec) || 2))
@@ -520,9 +705,9 @@ export default function App() {
         return next;
       });
       setSelectedProfileIds((prev) =>
-        Array.from(new Set([...prev, ...imported.map((p) => p.id)]))
+        Array.from(new Set([...prev, ...cleanImported.map((p) => p.id)]))
       );
-      setActiveProfileId(imported[0].id);
+      setActiveProfileId(cleanImported[0].id);
     },
     []
   );
@@ -532,7 +717,7 @@ export default function App() {
     setActiveTab('profiles');
   }, []);
 
-  // Multi-profile selection controls
+  // Multi-profile selection controls (Select All picks real date-hitting profiles only, keeping Demo Sandbox isolated)
   const handleToggleSelectProfile = useCallback((id: string) => {
     setSelectedProfileIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
@@ -540,7 +725,11 @@ export default function App() {
   }, []);
 
   const handleSelectAllProfiles = useCallback(() => {
-    setSelectedProfileIds(profilesRef.current.map((p) => p.id));
+    setSelectedProfileIds(
+      profilesRef.current
+        .filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID)
+        .map((p) => p.id)
+    );
   }, []);
 
   const handleClearSelectedProfiles = useCallback(() => {
@@ -1333,7 +1522,7 @@ export default function App() {
 
   // Apply Date Server Update: auto-detect, resolve without stopping, advance next step
   const applyServerUpdate = useCallback(
-    (snapshot: DateServerSnapshot) => {
+    (snapshot: DateServerSnapshot, demoOnly = false) => {
       if (!snapshot || typeof snapshot.schemaVersion !== 'number') return;
       if (snapshot.schemaVersion <= lastSeenVersionRef.current) return;
 
@@ -1345,9 +1534,24 @@ export default function App() {
       healTimersRef.current = [];
 
       // Step 1: Update detected
+      const isOpenNow =
+        snapshot.serverOpen !== false &&
+        Array.isArray(snapshot.availableDates) &&
+        snapshot.availableDates.length > 0;
+      const shouldAlertOpen =
+        isOpenNow &&
+        (!wasServerOpenRef.current ||
+          snapshot.lastChangeType === 'slot_opened' ||
+          snapshot.lastChangeType === 'dates_updated');
+      wasServerOpenRef.current = isOpenNow;
+
       setServerSync((prev) => ({
         ...prev,
         state: 'update_detected',
+        serverOpen: isOpenNow,
+        availableDates: Array.isArray(snapshot.availableDates) ? snapshot.availableDates : prev.availableDates,
+        serverOpenedAt: isOpenNow ? prev.serverOpenedAt || checkedTime : null,
+        lastChangeType: snapshot.lastChangeType,
         schemaVersion: snapshot.schemaVersion,
         endpointRevision: snapshot.endpointRevision,
         recommendedRetrySec: snapshot.recommendedRetrySec,
@@ -1356,24 +1560,41 @@ export default function App() {
         lastNoteBn: snapshot.noteBn,
       }));
 
+      if (shouldAlertOpen && !demoOnly && appEnabledRef.current) {
+        playSlotFoundSound(audioRef.current);
+        triggerNotification(
+          langRef.current === 'en'
+            ? 'Date Server Open!'
+            : 'ডেট সার্ভার ওপেন হয়েছে!',
+          langRef.current === 'en'
+            ? `${snapshot.availableDates.length} date(s) open (${snapshot.endpointRevision}). Click Start to hit slots now.`
+            : `${snapshot.availableDates.length}টি তারিখ ওপেন আছে (${snapshot.endpointRevision})। এখনই ডেট হিট শুরু করুন।`,
+          audioRef.current.browserNotifications
+        );
+      }
+
       addLog(
         'sync',
         `Date server update detected (${snapshot.endpointRevision}, ${snapshot.lastChangeType}): ${snapshot.noteEn}`,
         `ডেট সার্ভারে আপডেট ধরা পড়েছে (${snapshot.endpointRevision}): ${snapshot.noteBn}`,
-        {id: 'server', label: 'Server Sync'}
+        {id: 'server', label: demoOnly ? 'Demo Server Sync' : 'Server Sync'}
       );
 
-      // Step 2: Auto-resolve & adapt all active/selected profiles smoothly
+      // Step 2: Auto-resolve & adapt smoothly (strictly Demo Sandbox only when triggered by demo simulation!)
       const adaptTimer = window.setTimeout(() => {
         setServerSync((prev) => ({...prev, state: 'adapting'}));
 
         const activeIds = new Set(selectedIdsRef.current);
-        const affectedProfiles = profilesRef.current.filter(
-          (p) =>
-            activeIds.has(p.id) ||
-            profileStatesRef.current[p.id]?.status === 'running' ||
-            profileStatesRef.current[p.id]?.status === 'paused'
-        );
+        const affectedProfiles = demoOnly
+          ? profilesRef.current.filter((p) => p.isDemo || p.id === DEMO_PROFILE_ID)
+          : profilesRef.current.filter(
+              (p) =>
+                !p.isDemo &&
+                p.id !== DEMO_PROFILE_ID &&
+                (activeIds.has(p.id) ||
+                  profileStatesRef.current[p.id]?.status === 'running' ||
+                  profileStatesRef.current[p.id]?.status === 'paused')
+            );
 
         // Merge newly published server dates & adjust retry cadence
         if (snapshot.availableDates.length > 0 || snapshot.recommendedRetrySec > 0) {
@@ -1484,43 +1705,101 @@ export default function App() {
     [addLog]
   );
 
-  // Poll /api/dates/status every 4s for server updates
+  // Poll /api/dates/status every 4s for server open signal & updates
   useEffect(() => {
     if (mobileSenderMode || !appEnabled) return;
     let cancelled = false;
 
     const checkDateServer = async () => {
       try {
-        const res = await fetch('/api/dates/status');
-        if (!res.ok) return;
+        const res = await fetch('/api/dates/status', {cache: 'no-store'});
+        if (!res.ok) {
+          if (!cancelled) {
+            wasServerOpenRef.current = false;
+            setServerSync((prev) => ({
+              ...prev,
+              serverOpen: false,
+              lastCheckedAt: new Date().toLocaleTimeString(),
+            }));
+          }
+          return;
+        }
         const data = (await res.json()) as {ok?: boolean} & DateServerSnapshot;
         if (cancelled || !data?.ok) return;
+
+        const nowStr = new Date().toLocaleTimeString();
+        const dates = Array.isArray(data.availableDates) ? data.availableDates : [];
+        const isOpen = data.serverOpen !== false && dates.length > 0;
 
         if (!serverInitializedRef.current) {
           serverInitializedRef.current = true;
           lastSeenVersionRef.current = data.schemaVersion;
+          wasServerOpenRef.current = isOpen;
           setServerSync((prev) => ({
             ...prev,
+            serverOpen: isOpen,
+            availableDates: dates,
+            serverOpenedAt: isOpen ? nowStr : null,
+            lastChangeType: data.lastChangeType,
             schemaVersion: data.schemaVersion,
             endpointRevision: data.endpointRevision,
             recommendedRetrySec: data.recommendedRetrySec,
-            lastCheckedAt: new Date().toLocaleTimeString(),
+            lastCheckedAt: nowStr,
             lastNoteEn: data.noteEn,
             lastNoteBn: data.noteBn,
           }));
+          if (isOpen) {
+            addLog(
+              'slot',
+              `Date server is OPEN (${dates.length} dates active, ${data.endpointRevision}). Ready for immediate slot hit.`,
+              `ডেট সার্ভার ওপেন আছে (${dates.length}টি তারিখ সক্রিয়, ${data.endpointRevision})। এখনই ডেট হিট শুরু করা যাবে।`,
+              {id: 'server', label: 'Date Server'}
+            );
+          }
           return;
         }
 
         if (data.schemaVersion > lastSeenVersionRef.current) {
           applyServerUpdate(data);
         } else {
+          const justOpened = !wasServerOpenRef.current && isOpen;
+          wasServerOpenRef.current = isOpen;
           setServerSync((prev) => ({
             ...prev,
+            serverOpen: isOpen,
+            availableDates: dates,
+            serverOpenedAt: isOpen ? prev.serverOpenedAt || nowStr : null,
+            lastChangeType: data.lastChangeType,
+            lastCheckedAt: nowStr,
+            lastNoteEn: data.noteEn,
+            lastNoteBn: data.noteBn,
+          }));
+          if (justOpened && appEnabledRef.current) {
+            playSlotFoundSound(audioRef.current);
+            triggerNotification(
+              langRef.current === 'en' ? 'Date Server Open!' : 'ডেট সার্ভার ওপেন হয়েছে!',
+              langRef.current === 'en'
+                ? `${dates.length} date(s) open on IVAC date server. Click Start now!`
+                : `আইভ্যাক ডেট সার্ভারে ${dates.length}টি তারিখ ওপেন হয়েছে! এখনই স্টার্ট করুন।`,
+              audioRef.current.browserNotifications
+            );
+            addLog(
+              'slot',
+              `Date Server OPENED! ${dates.length} available dates detected (${data.endpointRevision}).`,
+              `ডেট সার্ভার ওপেন হয়েছে! ${dates.length}টি খালি তারিখ শনাক্ত হয়েছে (${data.endpointRevision})।`,
+              {id: 'server', label: 'Date Server'}
+            );
+          }
+        }
+      } catch {
+        if (!cancelled) {
+          wasServerOpenRef.current = false;
+          setServerSync((prev) => ({
+            ...prev,
+            serverOpen: false,
             lastCheckedAt: new Date().toLocaleTimeString(),
           }));
         }
-      } catch {
-        // Silent retry on transient network interruption
       }
     };
 
@@ -1530,7 +1809,7 @@ export default function App() {
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [appEnabled, applyServerUpdate, mobileSenderMode]);
+  }, [addLog, appEnabled, applyServerUpdate, mobileSenderMode]);
 
   const handleSimulateServerUpdate = useCallback(async () => {
     try {
@@ -1547,7 +1826,7 @@ export default function App() {
       const data = (await res.json()) as {ok?: boolean} & DateServerSnapshot;
       if (data?.ok) {
         serverInitializedRef.current = true;
-        applyServerUpdate(data);
+        applyServerUpdate(data, true);
       }
     } catch {
       addLog(
@@ -1830,6 +2109,9 @@ export default function App() {
     (evt: AndroidOtpEvent) => {
       setOtpEvents((prev) => [evt, ...prev].slice(0, 30));
       triggerOtpAlert(evt.otpCode, evt.kind, activeProfileRef.current);
+      if (isChromeExtension() && evt.otpCode) {
+        sendExtMessage({type: 'FILL_OTP_ACTIVE_TAB', otpCode: evt.otpCode});
+      }
     },
     [triggerOtpAlert]
   );
@@ -1902,18 +2184,36 @@ export default function App() {
 
   const t = COPY[lang];
 
+  const handleExportChromeExtension = useCallback(async () => {
+    const {exportChromeExtensionZip} = await import('./utils/bundleExporter');
+    await exportChromeExtensionZip(profilesRef.current, BANNER_URL);
+  }, []);
+
+  const handleExportAndroidKotlin = useCallback(async () => {
+    const {exportAndroidKotlinZip} = await import('./utils/bundleExporter');
+    await exportAndroidKotlinZip(activeProfileRef.current.androidPairingCode);
+  }, []);
+
+  const tabFallback = (
+    <div className="py-12 flex items-center justify-center text-xs text-slate-400">
+      {lang === 'en' ? 'Loading…' : 'লোড হচ্ছে…'}
+    </div>
+  );
+
   if (mobileSenderMode) {
     return (
-      <MobileOtpSender
-        initialPairingCode={urlPairingCode || activeProfile.androidPairingCode}
-        lang={lang}
-        onExit={() => {
-          setMobileSenderMode(false);
-          if (typeof window !== 'undefined' && window.location.search.includes('mode=mobile-sender')) {
-            window.history.replaceState({}, '', window.location.pathname);
-          }
-        }}
-      />
+      <Suspense fallback={tabFallback}>
+        <MobileOtpSender
+          initialPairingCode={urlPairingCode || activeProfile.androidPairingCode}
+          lang={lang}
+          onExit={() => {
+            setMobileSenderMode(false);
+            if (typeof window !== 'undefined' && window.location.search.includes('mode=mobile-sender')) {
+              window.history.replaceState({}, '', window.location.pathname);
+            }
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -1931,6 +2231,16 @@ export default function App() {
         onSelectProfile={setActiveProfileId}
         appEnabled={appEnabled}
         onToggleAppEnabled={() => handleSetAppEnabled(!appEnabled)}
+        updateAvailable={Boolean(extUpdateInfo?.updateAvailable)}
+        onOpenExtensionUpdater={() => {
+          setActiveTab('settings');
+          window.setTimeout(() => {
+            document.getElementById('extension-updater-section')?.scrollIntoView({
+              behavior: 'smooth',
+              block: 'start',
+            });
+          }, 120);
+        }}
       />
 
       {/* Master App OFF Status Banner */}
@@ -1971,6 +2281,7 @@ export default function App() {
             lang={lang}
             profiles={profiles}
             activeProfile={activeProfile}
+            demoProfile={demoProfile}
             profileStates={profileStates}
             selectedProfileIds={selectedProfileIds}
             serverSync={serverSync}
@@ -1995,11 +2306,22 @@ export default function App() {
             onStart={handleStart}
             onPauseResume={handlePauseResume}
             onStop={handleStop}
-            onTriggerOtpAlert={() => triggerOtpAlert(undefined, 'login')}
-            onTriggerSlotFound={(dateOverride, timeSlotOverride) =>
-              triggerSlotFound(dateOverride, undefined, timeSlotOverride)
-            }
-            onTriggerPdfRetry={() => runPdfUploadQueue(activeProfile.id, false)}
+            onTriggerOtpAlert={() => {
+              triggerOtpAlert(undefined, 'login', demoProfile);
+              setActiveProfileId(demoProfile.id);
+            }}
+            onTriggerSlotFound={(dateOverride, timeSlotOverride) => {
+              triggerSlotFound(dateOverride, demoProfile, timeSlotOverride);
+              setActiveProfileId(demoProfile.id);
+            }}
+            onTestConfirmPayment={() => {
+              handleConfirmPayment(demoProfile.id);
+              setActiveProfileId(demoProfile.id);
+            }}
+            onTriggerPdfRetry={() => {
+              runPdfUploadQueue(demoProfile.id, false);
+              setActiveProfileId(demoProfile.id);
+            }}
             onProceedToPayment={() => {
               updateProfileState(activeProfile.id, (prev) => ({
                 ...prev,
@@ -2041,93 +2363,106 @@ export default function App() {
         )}
 
         {activeTab === 'profiles' && (
-          <ProfilesManager
-            lang={lang}
-            profiles={profiles}
-            activeProfile={activeProfile}
-            vaultCredentials={vaultCredentials}
-            onSelectProfile={setActiveProfileId}
-            onAddProfile={handleAddProfile}
-            onDuplicateProfile={handleDuplicateProfile}
-            onDeleteProfile={handleDeleteProfile}
-            onUpdateProfile={updateProfile}
-            onImportProfiles={handleImportProfiles}
-            onRunPdfUploadQueue={runPdfUploadQueue}
-            onDownloadSlip={handleDownloadSlip}
-            onShareSlip={handleShareSlip}
-            onLog={(level, en, bn) => addLog(level, en, bn)}
-          />
+          <Suspense fallback={tabFallback}>
+            <ProfilesManager
+              lang={lang}
+              profiles={profiles}
+              activeProfile={activeProfile}
+              vaultCredentials={vaultCredentials}
+              onSelectProfile={setActiveProfileId}
+              onAddProfile={handleAddProfile}
+              onDuplicateProfile={handleDuplicateProfile}
+              onDeleteProfile={handleDeleteProfile}
+              onUpdateProfile={updateProfile}
+              onImportProfiles={handleImportProfiles}
+              onRunPdfUploadQueue={runPdfUploadQueue}
+              onDownloadSlip={handleDownloadSlip}
+              onShareSlip={handleShareSlip}
+              onLog={(level, en, bn) => addLog(level, en, bn)}
+            />
+          </Suspense>
         )}
 
         {activeTab === 'vault' && (
-          <VaultAndCookies
-            lang={lang}
-            activeProfile={activeProfile}
-            vaultInitialized={vaultInitialized}
-            vaultUnlocked={vaultUnlocked}
-            vaultCredentials={vaultCredentials}
-            vaultError={vaultError}
-            onUnlockVault={handleUnlockVault}
-            onCreateVault={handleCreateVault}
-            onLockVault={handleLockVault}
-            onResetVault={handleResetVault}
-            onSaveCredential={handleSaveCredential}
-            onDeleteCredential={handleDeleteCredential}
-            onUpdateProfile={updateProfile}
-            onLog={(level, en, bn) => addLog(level, en, bn)}
-          />
+          <Suspense fallback={tabFallback}>
+            <VaultAndCookies
+              lang={lang}
+              activeProfile={activeProfile}
+              vaultInitialized={vaultInitialized}
+              vaultUnlocked={vaultUnlocked}
+              vaultCredentials={vaultCredentials}
+              vaultError={vaultError}
+              onUnlockVault={handleUnlockVault}
+              onCreateVault={handleCreateVault}
+              onLockVault={handleLockVault}
+              onResetVault={handleResetVault}
+              onSaveCredential={handleSaveCredential}
+              onDeleteCredential={handleDeleteCredential}
+              onUpdateProfile={updateProfile}
+              onLog={(level, en, bn) => addLog(level, en, bn)}
+            />
+          </Suspense>
         )}
 
         {activeTab === 'android' && (
-          <AndroidBridgePanel
-            lang={lang}
-            activeProfile={activeProfile}
-            otpEvents={otpEvents}
-            liveSyncEnabled={liveSyncEnabled}
-            onToggleLiveSync={() => setLiveSyncEnabled((prev) => !prev)}
-            lastSyncStatus={lastSyncStatus}
-            onIncomingOtp={handleIncomingAndroidOtp}
-            onOpenMobileSender={() => setMobileSenderMode(true)}
-          />
+          <Suspense fallback={tabFallback}>
+            <AndroidBridgePanel
+              lang={lang}
+              activeProfile={activeProfile}
+              otpEvents={otpEvents}
+              liveSyncEnabled={liveSyncEnabled}
+              onToggleLiveSync={() => setLiveSyncEnabled((prev) => !prev)}
+              lastSyncStatus={lastSyncStatus}
+              onIncomingOtp={handleIncomingAndroidOtp}
+              onOpenMobileSender={() => setMobileSenderMode(true)}
+            />
+          </Suspense>
         )}
 
         {activeTab === 'extension' && (
-          <ExtensionShowcase
-            lang={lang}
-            profileCount={profiles.length}
-            onExportExtension={() => exportChromeExtensionZip(profiles, BANNER_URL)}
-            onExportAndroid={() => exportAndroidKotlinZip(activeProfile.androidPairingCode)}
-          />
+          <Suspense fallback={tabFallback}>
+            <ExtensionShowcase
+              lang={lang}
+              profileCount={profiles.length}
+              onExportExtension={handleExportChromeExtension}
+              onExportAndroid={handleExportAndroidKotlin}
+            />
+          </Suspense>
         )}
 
         {activeTab === 'settings' && (
-          <SettingsPanel
-            lang={lang}
-            onLangChange={setLang}
-            theme={theme}
-            onThemeToggle={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-            profiles={profiles}
-            activeProfile={activeProfile}
-            selectedCount={selectedProfileIds.length}
-            onSelectProfile={setActiveProfileId}
-            onUpdateProfile={updateProfile}
-            audio={audio}
-            onAudioChange={setAudio}
-            onOpenAudioSettings={() => setAudioPanelOpen(true)}
-            notificationPermission={notificationPermission}
-            onRequestNotifications={handleRequestNotifications}
-            webhook={webhook}
-            onWebhookChange={setWebhook}
-            onOpenWebhookSettings={() => setWebhookPanelOpen(true)}
-            onOpenBackup={() => setBackupPanelOpen(true)}
-            onExportExtension={() => exportChromeExtensionZip(profiles, BANNER_URL)}
-            onOpenAndroid={() => setActiveTab('android')}
-            schedule={schedule}
-            onScheduleChange={setSchedule}
-            appEnabled={appEnabled}
-            onToggleAppEnabled={() => handleSetAppEnabled(!appEnabled)}
-            onLog={(level, en, bn) => addLog(level, en, bn)}
-          />
+          <Suspense fallback={tabFallback}>
+            <SettingsPanel
+              lang={lang}
+              onLangChange={setLang}
+              theme={theme}
+              onThemeToggle={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+              profiles={profiles}
+              activeProfile={activeProfile}
+              selectedCount={selectedProfileIds.length}
+              onSelectProfile={setActiveProfileId}
+              onUpdateProfile={updateProfile}
+              audio={audio}
+              onAudioChange={setAudio}
+              onOpenAudioSettings={() => setAudioPanelOpen(true)}
+              notificationPermission={notificationPermission}
+              onRequestNotifications={handleRequestNotifications}
+              webhook={webhook}
+              onWebhookChange={setWebhook}
+              onOpenWebhookSettings={() => setWebhookPanelOpen(true)}
+              onOpenBackup={() => setBackupPanelOpen(true)}
+              onExportExtension={handleExportChromeExtension}
+              onOpenAndroid={() => setActiveTab('android')}
+              schedule={schedule}
+              onScheduleChange={setSchedule}
+              appEnabled={appEnabled}
+              onToggleAppEnabled={() => handleSetAppEnabled(!appEnabled)}
+              extUpdateInfo={extUpdateInfo}
+              checkingExtUpdate={checkingExtUpdate}
+              onCheckExtensionUpdate={() => handleCheckExtensionUpdate(false)}
+              onLog={(level, en, bn) => addLog(level, en, bn)}
+            />
+          </Suspense>
         )}
       </main>
 
@@ -2162,39 +2497,51 @@ export default function App() {
         </div>
       </footer>
 
-      <AudioSettingsPanel
-        open={audioPanelOpen}
-        onClose={() => setAudioPanelOpen(false)}
-        lang={lang}
-        audio={audio}
-        onAudioChange={setAudio}
-        notificationPermission={notificationPermission}
-        onRequestNotifications={handleRequestNotifications}
-      />
+      {audioPanelOpen && (
+        <Suspense fallback={null}>
+          <AudioSettingsPanel
+            open={audioPanelOpen}
+            onClose={() => setAudioPanelOpen(false)}
+            lang={lang}
+            audio={audio}
+            onAudioChange={setAudio}
+            notificationPermission={notificationPermission}
+            onRequestNotifications={handleRequestNotifications}
+          />
+        </Suspense>
+      )}
 
-      <WebhookSettingsPanel
-        open={webhookPanelOpen}
-        onClose={() => setWebhookPanelOpen(false)}
-        lang={lang}
-        config={webhook}
-        onConfigChange={setWebhook}
-        activeProfile={activeProfile}
-        onLog={(level, en, bn) => addLog(level, en, bn)}
-      />
+      {webhookPanelOpen && (
+        <Suspense fallback={null}>
+          <WebhookSettingsPanel
+            open={webhookPanelOpen}
+            onClose={() => setWebhookPanelOpen(false)}
+            lang={lang}
+            config={webhook}
+            onConfigChange={setWebhook}
+            activeProfile={activeProfile}
+            onLog={(level, en, bn) => addLog(level, en, bn)}
+          />
+        </Suspense>
+      )}
 
-      <EncryptedBackupModal
-        open={backupPanelOpen}
-        onClose={() => setBackupPanelOpen(false)}
-        lang={lang}
-        profiles={profiles}
-        vaultUnlocked={vaultUnlocked}
-        vaultCredentials={vaultCredentials}
-        webhook={webhook}
-        theme={theme}
-        audio={audio}
-        schedule={schedule}
-        onLog={(level, en, bn) => addLog(level, en, bn)}
-      />
+      {backupPanelOpen && (
+        <Suspense fallback={null}>
+          <EncryptedBackupModal
+            open={backupPanelOpen}
+            onClose={() => setBackupPanelOpen(false)}
+            lang={lang}
+            profiles={profiles}
+            vaultUnlocked={vaultUnlocked}
+            vaultCredentials={vaultCredentials}
+            webhook={webhook}
+            theme={theme}
+            audio={audio}
+            schedule={schedule}
+            onLog={(level, en, bn) => addLog(level, en, bn)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
