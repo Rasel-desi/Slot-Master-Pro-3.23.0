@@ -22,6 +22,14 @@ import {
   Pencil,
   User,
   Radio,
+  ChevronDown,
+  ChevronUp,
+  Globe,
+  LogIn,
+  KeyRound,
+  Eye,
+  EyeOff,
+  Send,
 } from 'lucide-react';
 import {useMemo, useState} from 'react';
 import {AnimatePresence, motion} from 'motion/react';
@@ -66,6 +74,13 @@ interface RunConsoleProps {
   onShareSlip: (profile: ProfileSettings) => void;
   onAddProfile: () => void;
   onSimulateServerUpdate: () => void;
+  onCheckLiveDateServer: () => void;
+  onUpdateProfileCredentials: (
+    profileId: string,
+    patch: {phone?: string; portalPassword?: string}
+  ) => void;
+  onUpdateProfileOtp: (profileId: string, otpCode: string, pushToLive?: boolean) => void;
+  onHitProfileSignIn: (profileId: string) => void;
   onStart: () => void;
   onPauseResume: () => void;
   onStop: () => void;
@@ -205,6 +220,10 @@ export function RunConsole({
   onShareSlip,
   onAddProfile,
   onSimulateServerUpdate,
+  onCheckLiveDateServer,
+  onUpdateProfileCredentials,
+  onUpdateProfileOtp,
+  onHitProfileSignIn,
   onTriggerOtpAlert,
   onTriggerSlotFound,
   onTestConfirmPayment,
@@ -224,6 +243,8 @@ export function RunConsole({
   const [logFilter, setLogFilter] = useState<
     'all' | 'sync' | 'otp' | 'slot' | 'upload' | 'payment' | 'error'
   >('all');
+  const [showFullHealReport, setShowFullHealReport] = useState(false);
+  const [visiblePasswords, setVisiblePasswords] = useState<Record<string, boolean>>({});
 
   const realProfiles = useMemo(() => profiles.filter((p) => !p.isDemo), [profiles]);
   const firstRealProfile = realProfiles[0] || profiles[0];
@@ -732,6 +753,19 @@ export function RunConsole({
                           {mainApplicantName ||
                             (lang === 'en' ? 'Unnamed Applicant' : 'আবেদনকারীর নাম নেই')}
                         </div>
+                        <div
+                          className="mt-0.5 flex items-center gap-1 text-[11px] font-mono tabular-nums text-cyan-700 dark:text-cyan-300 truncate"
+                          title={
+                            (p.phone || p.extractedApplicant?.mobileNo || '').trim() ||
+                            (lang === 'en' ? 'No mobile number' : 'মোবাইল নম্বর নেই')
+                          }
+                        >
+                          <Smartphone className="h-3 w-3 shrink-0 text-cyan-600 dark:text-cyan-400" />
+                          <span className="truncate font-semibold">
+                            {(p.phone || p.extractedApplicant?.mobileNo || '').trim() ||
+                              (lang === 'en' ? 'No mobile number' : 'মোবাইল নম্বর নেই')}
+                          </span>
+                        </div>
                       </div>
 
                       <button
@@ -809,6 +843,124 @@ export function RunConsole({
                       />
                     );
                   })}
+                </div>
+
+                {/* Per-Profile Manual Sign-In, Password & Auto-Webhook OTP Box */}
+                <div
+                  className="relative z-10 rounded-lg border border-slate-200/90 dark:border-slate-800 bg-slate-50/85 dark:bg-[#070F1A]/90 p-2.5 space-y-2"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wide text-slate-700 dark:text-slate-300">
+                      <KeyRound className="h-3 w-3 text-sky-600 dark:text-sky-400 shrink-0" />
+                      <span>
+                        {lang === 'en' ? 'Sign-In · Password · OTP' : 'সাইন-ইন · পাসওয়ার্ড · OTP'}
+                      </span>
+                    </div>
+                    {pState?.loginOtp ? (
+                      <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 border border-emerald-500/35 px-1.5 py-0.5 text-[9px] font-mono font-bold text-emerald-700 dark:text-emerald-300">
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                        {lang === 'en' ? 'OTP SYNCED' : 'OTP এসেছে'}
+                      </span>
+                    ) : (
+                      <span className="text-[9px] font-mono text-slate-500 dark:text-slate-400">
+                        {lang === 'en' ? 'Manual Hit · Auto OTP' : 'ম্যানুয়াল হিট · অটো OTP'}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="tel"
+                      value={p.phone || ''}
+                      onChange={(e) =>
+                        onUpdateProfileCredentials(p.id, {phone: e.target.value})
+                      }
+                      placeholder={lang === 'en' ? 'Sign-In Mobile' : 'সাইন-ইন মোবাইল'}
+                      aria-label={`Sign-In Mobile for ${p.label}`}
+                      className="w-full min-w-0 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2 py-1.5 text-[11px] font-mono tabular-nums text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
+                    />
+                    <div className="relative flex items-center">
+                      <input
+                        type={visiblePasswords[p.id] ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        value={p.portalPassword || ''}
+                        onChange={(e) =>
+                          onUpdateProfileCredentials(p.id, {portalPassword: e.target.value})
+                        }
+                        placeholder={lang === 'en' ? 'Password' : 'পাসওয়ার্ড'}
+                        aria-label={`Sign-In Password for ${p.label}`}
+                        className="w-full min-w-0 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] pl-2 pr-6 py-1.5 text-[11px] font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setVisiblePasswords((prev) => ({...prev, [p.id]: !prev[p.id]}))
+                        }
+                        title={visiblePasswords[p.id] ? 'Hide' : 'Show'}
+                        aria-label="Toggle password visibility"
+                        className="absolute right-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        {visiblePasswords[p.id] ? (
+                          <EyeOff className="h-3 w-3" />
+                        ) : (
+                          <Eye className="h-3 w-3" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <div className="relative flex-1 min-w-0">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={pState?.loginOtp || ''}
+                        onChange={(e) => onUpdateProfileOtp(p.id, e.target.value, false)}
+                        placeholder={
+                          lang === 'en' ? 'OTP (Auto Webhook)' : 'OTP (অটো ওয়েবহুক)'
+                        }
+                        aria-label={`OTP for ${p.label}`}
+                        className={`w-full min-w-0 rounded-md border px-2 py-1.5 pr-7 text-[11px] font-mono font-bold tracking-widest tabular-nums focus:outline-none ${
+                          pState?.loginOtp
+                            ? 'border-emerald-500/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
+                            : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] text-slate-900 dark:text-slate-100 placeholder:tracking-normal placeholder:font-normal placeholder:text-slate-400 focus:border-emerald-500'
+                        }`}
+                      />
+                      {(pState?.loginOtp || '').length >= 4 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateProfileOtp(p.id, pState?.loginOtp || '', true)
+                          }
+                          title={
+                            lang === 'en'
+                              ? 'Fill OTP into live IVAC server now'
+                              : 'এই OTP এখনই লাইভ সার্ভারে বসান'
+                          }
+                          aria-label={`Send OTP to live server for ${p.label}`}
+                          className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15 cursor-pointer"
+                        >
+                          <Send className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onHitProfileSignIn(p.id)}
+                      title={
+                        lang === 'en'
+                          ? `Manually hit Sign-In on live IVAC server for ${p.label}`
+                          : `${p.label}-এর জন্য লাইভ সার্ভারে ম্যানুয়ালি সাইন-ইন হিট করুন`
+                      }
+                      aria-label={`Hit Sign-In for ${p.label}`}
+                      className="inline-flex h-[30px] items-center justify-center gap-1 rounded-md bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 dark:from-sky-500 dark:to-indigo-500 dark:hover:from-sky-400 dark:hover:to-indigo-400 px-2.5 text-[11px] font-bold text-white shadow-xs active:scale-[0.97] cursor-pointer whitespace-nowrap shrink-0 transition-all"
+                    >
+                      <LogIn className="h-3 w-3 shrink-0" />
+                      <span>{lang === 'en' ? 'Hit Sign-In' : 'সাইন-ইন হিট'}</span>
+                    </button>
+                  </div>
                 </div>
 
                 {/* Attractive Per-Profile Start / Pause / Stop Bar with Rotating Animated Borders */}
@@ -998,9 +1150,9 @@ export function RunConsole({
           })}
         </div>
 
-        {/* Live Date Server Open Notification & Signal Banner below Profile Cards */}
+        {/* Real Live IVAC Date Server Open Notification & Signal Banner below Profile Cards */}
         <AnimatePresence mode="wait">
-          {serverSync.serverOpen ? (
+          {serverSync.serverOpen && serverSync.availableDates.length > 0 ? (
             <motion.div
               key="server-open-signal"
               initial={{opacity: 0, y: 6}}
@@ -1024,21 +1176,21 @@ export function RunConsole({
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs sm:text-sm font-extrabold text-emerald-900 dark:text-emerald-200">
                       {lang === 'en'
-                        ? 'Date Server Open! Live Signal Detected'
-                        : 'ডেট সার্ভার ওপেন হয়েছে! লাইভ সিগনাল পাওয়া গেছে'}
+                        ? 'LIVE IVAC Date Server OPEN! Real Dates Detected'
+                        : 'লাইভ ডেট সার্ভার ওপেন হয়েছে! আসল ডেট পাওয়া গেছে'}
                     </span>
                     <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/45 bg-emerald-600 dark:bg-emerald-500 px-2 py-0.5 text-[10px] font-mono font-bold uppercase text-white dark:text-slate-950 whitespace-nowrap">
                       <BellRing className="h-2.5 w-2.5 shrink-0" />
                       <span>
                         {lang === 'en'
-                          ? `LIVE · ${serverSync.availableDates.length} DATES`
-                          : `লাইভ · ${serverSync.availableDates.length}টি তারিখ`}
+                          ? `REAL LIVE · ${serverSync.availableDates.length} DATES`
+                          : `রিয়াল লাইভ · ${serverSync.availableDates.length}টি তারিখ`}
                       </span>
                     </span>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-emerald-800/90 dark:text-emerald-200/85">
-                    {serverSync.availableDates.slice(0, 4).map((d) => (
+                    {serverSync.availableDates.slice(0, 6).map((d) => (
                       <span
                         key={d}
                         className="rounded border border-emerald-500/30 bg-white/80 dark:bg-[#0B1726]/85 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:text-emerald-200 tabular-nums"
@@ -1046,14 +1198,15 @@ export function RunConsole({
                         {d}
                       </span>
                     ))}
-                    {serverSync.availableDates.length > 4 && (
+                    {serverSync.availableDates.length > 6 && (
                       <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                        +{serverSync.availableDates.length - 4}{' '}
+                        +{serverSync.availableDates.length - 6}{' '}
                         {lang === 'en' ? 'more' : 'আরও'}
                       </span>
                     )}
                     <span className="text-[10px] text-slate-600 dark:text-slate-400">
-                      · {serverSync.endpointRevision}
+                      · {serverSync.source === 'live_ivac_tab' ? 'Live IVAC Tab' : serverSync.endpointRevision}
+                      {serverSync.latencyMs ? ` · ${serverSync.latencyMs}ms` : ''}
                       {serverSync.lastCheckedAt ? ` · ${serverSync.lastCheckedAt}` : ''}
                     </span>
                   </div>
@@ -1061,6 +1214,14 @@ export function RunConsole({
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={onCheckLiveDateServer}
+                  className="inline-flex items-center gap-1 rounded-full border border-emerald-500/45 bg-white/90 dark:bg-[#0C1826] hover:bg-emerald-50 dark:hover:bg-emerald-950/60 px-2.5 py-1.5 text-[11px] font-bold text-emerald-800 dark:text-emerald-200 cursor-pointer whitespace-nowrap"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>{lang === 'en' ? 'Re-check' : 'রি-চেক'}</span>
+                </button>
                 {runningCount > 0 ? (
                   <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/45 bg-white/90 dark:bg-[#0C1826] px-3 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
                     <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
@@ -1094,73 +1255,245 @@ export function RunConsole({
               animate={{opacity: 1, y: 0}}
               exit={{opacity: 0}}
               transition={{duration: 0.2}}
-              className="rounded-xl border border-amber-400/40 dark:border-amber-500/30 bg-amber-50/60 dark:bg-amber-950/20 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+              className="rounded-xl border border-amber-400/45 dark:border-amber-500/35 bg-amber-50/65 dark:bg-amber-950/25 px-3.5 py-3 space-y-1.5 text-xs"
             >
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden="true">
-                  <span className="stage-dot-ping absolute inline-flex h-full w-full rounded-full bg-amber-400" />
-                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-amber-500" />
-                </span>
-                <span className="font-bold text-amber-900 dark:text-amber-200 truncate">
-                  {lang === 'en'
-                    ? 'Waiting for Date Server Open Signal...'
-                    : 'ডেট সার্ভার ওপেন সিগনালের অপেক্ষায় আছে...'}
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden="true">
+                    <span className="stage-dot-ping absolute inline-flex h-full w-full rounded-full bg-amber-400" />
+                    <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-amber-500" />
+                  </span>
+                  <span className="font-extrabold text-amber-950 dark:text-amber-200">
+                    {serverSync.liveStatus === 'waiting_login'
+                      ? lang === 'en'
+                        ? 'Live IVAC Sign-In Connected — Waiting for Date Page'
+                        : 'লাইভ IVAC সাইন-ইন যুক্ত আছে — সাইন-ইন করে ডেট পেজে যান'
+                      : serverSync.liveStatus === 'no_slots_yet'
+                      ? lang === 'en'
+                        ? 'Real Live IVAC Checked — No Dates Released Yet'
+                        : 'রিয়াল লাইভ IVAC চেক হয়েছে — এখনো ডেট ছাড়েনি'
+                      : serverSync.liveStatus === 'cloudflare_or_busy'
+                      ? lang === 'en'
+                        ? 'Live IVAC Server Protected / Busy (Cloudflare)'
+                        : 'লাইভ IVAC সার্ভার ব্যস্ত / Cloudflare সুরক্ষা সক্রিয়'
+                      : serverSync.liveStatus === 'offline'
+                      ? lang === 'en'
+                        ? 'Live IVAC Server Unreachable — Retrying'
+                        : 'লাইভ IVAC সার্ভারে সংযোগ পাওয়া যাচ্ছে না — আবার চেষ্টা চলছে'
+                      : lang === 'en'
+                      ? 'Monitoring Real IVAC Server — Waiting for Date Release'
+                      : 'রিয়াল IVAC সার্ভার মনিটরিং চলছে — ডেট ছাড়ার অপেক্ষায়'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-white/80 dark:bg-[#0D1624] px-2 py-0.5 text-[10px] font-mono font-semibold text-amber-900 dark:text-amber-200 tabular-nums">
+                    <Globe className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <span>
+                      {serverSync.httpStatus ? `HTTP ${serverSync.httpStatus}` : 'LIVE'}
+                      {serverSync.latencyMs ? ` · ${serverSync.latencyMs}ms` : ''}
+                      {serverSync.lastCheckedAt ? ` · ${serverSync.lastCheckedAt}` : ''}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onCheckLiveDateServer}
+                    className="inline-flex items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 px-2.5 py-1 text-[11px] font-bold text-amber-950 dark:text-amber-200 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>{lang === 'en' ? 'Check Live Now' : 'এখনই রিয়াল চেক'}</span>
+                  </button>
+                </div>
               </div>
-              <span className="text-[11px] font-mono text-slate-600 dark:text-slate-400 shrink-0 tabular-nums">
-                {serverSync.lastCheckedAt
-                  ? `${lang === 'en' ? 'Checked' : 'চেক'}: ${serverSync.lastCheckedAt}`
-                  : lang === 'en'
-                  ? 'Connecting...'
-                  : 'সংযোগ হচ্ছে...'}
-              </span>
+              <p className="text-[11px] leading-relaxed text-amber-900/90 dark:text-amber-200/85 whitespace-normal break-words">
+                {lang === 'en' ? serverSync.lastNoteEn : serverSync.lastNoteBn}
+              </p>
             </motion.div>
           )}
         </AnimatePresence>
       </section>
 
-      {/* Date Server Update Auto-Detect & Self-Heal Bar */}
-      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5 text-xs min-w-0">
-          <Zap
-            className={`h-4 w-4 shrink-0 ${
-              serverSync.state === 'adapting' || serverSync.state === 'update_detected'
-                ? 'text-amber-500'
-                : 'text-cyan-500'
-            }`}
-          />
-          <span className="font-bold text-slate-900 dark:text-slate-100">
-            {lang === 'en' ? 'Date Server Auto-Heal' : 'ডেট সার্ভার অটো-সমাধান'}
-          </span>
-          <span
-            className={`font-mono font-semibold px-2 py-0.5 rounded border ${
-              serverSync.state === 'adapting' || serverSync.state === 'update_detected'
-                ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300'
-                : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
-            }`}
-          >
-            {syncLabel} · {serverSync.endpointRevision}
-          </span>
-          <span className="text-slate-500 dark:text-slate-400 truncate max-w-[440px]">
-            {lang === 'en' ? serverSync.lastNoteEn : serverSync.lastNoteBn}
-          </span>
+      {/* Date Server Update Auto-Detect & Self-Heal Full Report Panel */}
+      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
+            <Zap
+              className={`h-4 w-4 shrink-0 ${
+                serverSync.state === 'adapting' || serverSync.state === 'update_detected'
+                  ? 'text-amber-500'
+                  : serverSync.serverOpen
+                  ? 'text-emerald-500'
+                  : 'text-cyan-500'
+              }`}
+            />
+            <span className="font-bold text-slate-900 dark:text-slate-100">
+              {lang === 'en' ? 'Date Server Auto-Heal Report' : 'ডেট সার্ভার অটো-সমাধান রিপোর্ট'}
+            </span>
+            <span
+              className={`font-mono font-semibold px-2 py-0.5 rounded border ${
+                serverSync.state === 'adapting' || serverSync.state === 'update_detected'
+                  ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                  : serverSync.serverOpen
+                  ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                  : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+              }`}
+            >
+              {syncLabel} · {serverSync.endpointRevision}
+            </span>
+            <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              {lang === 'en' ? 'Heals:' : 'সমাধান:'} {serverSync.totalAutoHeals}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onCheckLiveDateServer}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-200 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Globe className="h-3.5 w-3.5" />
+              <span>{lang === 'en' ? 'Real Server Check' : 'রিয়াল সার্ভার চেক'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowFullHealReport((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] hover:border-cyan-500/50 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {showFullHealReport ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {showFullHealReport
+                  ? lang === 'en'
+                    ? 'Hide History'
+                    : 'হিস্ট্রি লুকান'
+                  : lang === 'en'
+                  ? `Full Report (${serverSync.reportHistory?.length || 1})`
+                  : `সম্পূর্ণ রিপোর্ট (${serverSync.reportHistory?.length || 1})`}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={onSimulateServerUpdate}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 px-2.5 py-1.5 text-xs font-semibold text-cyan-800 dark:text-cyan-200 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>
+                {lang === 'en' ? 'Simulate Update (Demo)' : 'সার্ভার আপডেট টেস্ট (ডেমো)'}
+              </span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex items-center gap-3 shrink-0">
-          <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            {lang === 'en' ? 'Heals:' : 'সমাধান:'} {serverSync.totalAutoHeals}
-          </span>
-          <button
-            type="button"
-            onClick={onSimulateServerUpdate}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 px-3 py-1.5 text-xs font-semibold text-cyan-800 dark:text-cyan-200 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
+        {/* Always-Visible Complete Untruncated Current Report Box */}
+        <div className="rounded-lg border border-slate-200/90 dark:border-slate-800 bg-slate-50/85 dark:bg-[#070E17] px-3.5 py-2.5 space-y-1.5">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-slate-500 dark:text-slate-400">
             <span>
-              {lang === 'en' ? 'Simulate Server Update' : 'সার্ভার আপডেট টেস্ট'}
+              {lang === 'en' ? 'Source:' : 'সোর্স:'}{' '}
+              <strong className="text-slate-800 dark:text-slate-200">
+                {serverSync.source === 'live_ivac_tab'
+                  ? lang === 'en'
+                    ? 'Live IVAC Browser Tab'
+                    : 'লাইভ IVAC ব্রাউজার ট্যাব'
+                  : serverSync.source === 'live_probe'
+                  ? lang === 'en'
+                    ? 'Chrome Direct Live Check'
+                    : 'ক্রোম সরাসরি লাইভ চেক'
+                  : lang === 'en'
+                  ? 'Real IVAC Server Probe'
+                  : 'রিয়াল IVAC সার্ভার চেক'}
+              </strong>
             </span>
-          </button>
+            {serverSync.httpStatus !== undefined && (
+              <span>
+                HTTP <strong>{serverSync.httpStatus}</strong>
+              </span>
+            )}
+            {serverSync.latencyMs !== undefined && (
+              <span>
+                {lang === 'en' ? 'Latency:' : 'রেসপন্স:'}{' '}
+                <strong>{serverSync.latencyMs}ms</strong>
+              </span>
+            )}
+            {serverSync.lastCheckedAt && (
+              <span>
+                {lang === 'en' ? 'Last Checked:' : 'সর্বশেষ চেক:'}{' '}
+                <strong>{serverSync.lastCheckedAt}</strong>
+              </span>
+            )}
+            {serverSync.portalUrl && (
+              <span className="break-all text-cyan-700 dark:text-cyan-400">
+                {serverSync.portalUrl}
+              </span>
+            )}
+          </div>
+          <p className="text-xs leading-relaxed text-slate-800 dark:text-slate-200 whitespace-normal break-words">
+            {lang === 'en' ? serverSync.lastNoteEn : serverSync.lastNoteBn}
+          </p>
         </div>
+
+        {/* Expandable Complete Report History */}
+        {showFullHealReport && (
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-[#060C14] p-3 space-y-2 max-h-64 overflow-y-auto">
+            <div className="text-[11px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              {lang === 'en'
+                ? 'Complete Date Server Check & Auto-Heal History'
+                : 'সম্পূর্ণ ডেট সার্ভার চেক ও অটো-সমাধান রিপোর্ট হিস্ট্রি'}
+            </div>
+            {(serverSync.reportHistory && serverSync.reportHistory.length > 0
+              ? serverSync.reportHistory
+              : [
+                  {
+                    id: 'current-report',
+                    time: serverSync.lastCheckedAt || '—',
+                    revision: serverSync.endpointRevision,
+                    status: serverSync.liveStatus || serverSync.state,
+                    source: serverSync.source || 'relay_probe',
+                    noteEn: serverSync.lastNoteEn,
+                    noteBn: serverSync.lastNoteBn,
+                  },
+                ]
+            ).map((entry) => (
+              <div
+                key={entry.id}
+                className="rounded-md border border-slate-200/80 dark:border-slate-800/90 bg-white dark:bg-[#0D1624] px-3 py-2 space-y-1"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`rounded px-1.5 py-0.5 font-bold uppercase ${
+                        entry.source === 'demo_sim'
+                          ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                          : entry.status === 'dates_open'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                      }`}
+                    >
+                      {entry.source === 'live_ivac_tab'
+                        ? 'LIVE TAB'
+                        : entry.source === 'live_probe'
+                        ? 'LIVE PROBE'
+                        : entry.source === 'demo_sim'
+                        ? 'DEMO TEST'
+                        : 'SERVER PROBE'}
+                    </span>
+                    <span className="text-slate-600 dark:text-slate-300 font-semibold">
+                      {entry.revision}
+                    </span>
+                    <span className="text-slate-500 dark:text-slate-400">({entry.status})</span>
+                  </div>
+                  <span className="text-slate-500 dark:text-slate-400 tabular-nums">
+                    {entry.time}
+                  </span>
+                </div>
+                <p className="text-xs leading-relaxed text-slate-800 dark:text-slate-200 whitespace-normal break-words">
+                  {lang === 'en' ? entry.noteEn : entry.noteBn}
+                </p>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
       {/* Main Split: Active Profile Control Surface + Live Log */}

@@ -27,7 +27,22 @@ interface ChromeApi {
   };
   storage?: {
     local?: {
+      get?: (keys: string[], cb?: (items: Record<string, unknown>) => void) => Promise<Record<string, unknown>> | void;
       set?: (items: Record<string, unknown>, cb?: () => void) => void;
+    };
+    onChanged?: {
+      addListener?: (
+        cb: (
+          changes: Record<string, {oldValue?: unknown; newValue?: unknown}>,
+          areaName: string
+        ) => void
+      ) => void;
+      removeListener?: (
+        cb: (
+          changes: Record<string, {oldValue?: unknown; newValue?: unknown}>,
+          areaName: string
+        ) => void
+      ) => void;
     };
   };
   tabs?: {
@@ -183,6 +198,10 @@ export function sendExtMessage(payload: Record<string, unknown>): void {
 export function buildExtProfilePayload(profile: ProfileSettings): Record<string, unknown> {
   const mission = IVAC_MISSIONS.find((m) => m.id === profile.missionId);
   const center = mission?.centers.find((c) => c.id === profile.centerId);
+  const additionalBgdrNos = profile.webfiles
+    .slice(1)
+    .map((slot) => slot.extractedApplicant?.bgdrNo || '')
+    .filter(Boolean);
   return {
     id: profile.id,
     label: profile.label,
@@ -192,13 +211,20 @@ export function buildExtProfilePayload(profile: ProfileSettings): Record<string,
     centerName: center?.nameEn || profile.centerId,
     visaCategory: profile.visaCategory,
     bgdrNo: profile.extractedApplicant?.bgdrNo || '',
+    additionalBgdrNos,
     passportNo: profile.extractedApplicant?.passportNo || '',
     applicantName: profile.applicantName,
     dateOfBirth: profile.dateOfBirth || profile.extractedApplicant?.dateOfBirth || '',
     email: profile.email,
     phone: profile.phone,
+    portalPassword: profile.portalPassword || '',
+    portalUserNote: profile.portalUserNote || '',
     preferredDates: profile.preferredDates,
     retryIntervalSec: profile.retryIntervalSec,
+    paymentProvider: profile.paymentProvider,
+    autoSelectMission: profile.autoSelectMission !== false,
+    autoFillOtp: profile.autoFillOtp !== false,
+    autoJumpToPayment: profile.autoJumpToPayment !== false,
     androidPairingCode: profile.androidPairingCode,
   };
 }
@@ -209,18 +235,147 @@ export function syncExtActiveProfile(
 ): void {
   if (!isChromeExtension() || !isExtContextValid()) return;
   const payload = buildExtProfilePayload(profile);
+  const allPairingCodes = Array.from(
+    new Set(
+      [
+        profile.androidPairingCode,
+        ...(allProfiles || []).map((p) => p.androidPairingCode),
+      ]
+        .map((c) => String(c || '').trim().toUpperCase())
+        .filter(Boolean)
+    )
+  );
   const ch = getChrome();
   try {
     ch?.storage?.local?.set?.({
       activeProfileId: profile.id,
       activeProfile: payload,
-      pairingCode: profile.androidPairingCode || '',
+      pairingCode: (profile.androidPairingCode || '').trim().toUpperCase(),
+      allPairingCodes,
+      relayBaseUrl: getPublicOrigin(),
+      autoFillOnLoad: true,
+      autoAdvanceSteps: true,
       ...(allProfiles ? {profiles: allProfiles.map(buildExtProfilePayload)} : {}),
     });
   } catch {
     // Ignore invalidated context
   }
   sendExtMessage({type: 'SYNC_PROFILE_TO_TABS', profile: payload});
+}
+
+export function hitLiveSignIn(profile: ProfileSettings): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  const payload = buildExtProfilePayload(profile);
+  sendExtMessage({
+    type: 'HIT_LIVE_SIGNIN',
+    profileId: profile.id,
+    profile: payload,
+    pairingCode: (profile.androidPairingCode || '').trim().toUpperCase(),
+  });
+}
+
+export interface ExtOtpRecord {
+  id: string;
+  otpCode: string;
+  sender?: string;
+  kind?: 'login' | 'payment';
+  pairingCode?: string;
+  receivedAt?: number;
+}
+
+export interface ExtLiveStepRecord {
+  id: string;
+  step: string;
+  detailEn: string;
+  detailBn: string;
+  level?: 'info' | 'success' | 'warn' | 'otp' | 'slot' | 'payment';
+  ts: number;
+}
+
+export interface ExtLiveSlotEvent {
+  id: string;
+  profileId?: string;
+  date: string;
+  ts: number;
+}
+
+export interface ExtLiveDateServerStatus {
+  source: 'live_ivac_tab' | 'live_probe' | 'relay_probe';
+  reachable: boolean;
+  serverOpen: boolean;
+  liveStatus: 'dates_open' | 'no_slots_yet' | 'waiting_login' | 'cloudflare_or_busy' | 'offline' | 'open_ivac_tab';
+  availableDates: string[];
+  portalUrl: string;
+  httpStatus?: number;
+  latencyMs?: number;
+  checkedAt: number;
+  noteEn: string;
+  noteBn: string;
+}
+
+export async function readExtLiveDateServerStatus(): Promise<ExtLiveDateServerStatus | null> {
+  if (!isChromeExtension() || !isExtContextValid()) return null;
+  const ch = getChrome();
+  if (!ch?.storage?.local?.get) return null;
+  try {
+    const res = await ch.storage.local.get(['liveDateServerStatus']);
+    const val = res?.liveDateServerStatus as ExtLiveDateServerStatus | undefined;
+    return val && typeof val === 'object' ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+export function requestExtLiveDateServerCheck(): void {
+  sendExtMessage({type: 'CHECK_LIVE_DATE_SERVER'});
+}
+
+export function subscribeExtStorageEvents(handlers: {
+  onOtpReceived?: (otp: ExtOtpRecord) => void;
+  onLiveStep?: (step: ExtLiveStepRecord) => void;
+  onLiveSlotFound?: (slot: ExtLiveSlotEvent) => void;
+  onLiveDateServerStatus?: (status: ExtLiveDateServerStatus) => void;
+}): () => void {
+  if (!isChromeExtension() || !isExtContextValid()) return () => {};
+  const ch = getChrome();
+  if (!ch?.storage?.onChanged?.addListener) return () => {};
+
+  const listener = (
+    changes: Record<string, {oldValue?: unknown; newValue?: unknown}>,
+    areaName: string
+  ) => {
+    if (areaName !== 'local') return;
+    const otpVal = changes.lastReceivedOtp?.newValue as ExtOtpRecord | undefined;
+    if (otpVal && otpVal.otpCode && handlers.onOtpReceived) {
+      handlers.onOtpReceived(otpVal);
+    }
+    const stepVal = changes.liveStepEvent?.newValue as ExtLiveStepRecord | undefined;
+    if (stepVal && stepVal.id && handlers.onLiveStep) {
+      handlers.onLiveStep(stepVal);
+    }
+    const slotVal = changes.liveSlotFoundEvent?.newValue as ExtLiveSlotEvent | undefined;
+    if (slotVal && slotVal.id && handlers.onLiveSlotFound) {
+      handlers.onLiveSlotFound(slotVal);
+    }
+    const dsVal = changes.liveDateServerStatus?.newValue as ExtLiveDateServerStatus | undefined;
+    if (dsVal && typeof dsVal === 'object' && handlers.onLiveDateServerStatus) {
+      handlers.onLiveDateServerStatus(dsVal);
+    }
+  };
+
+  try {
+    ch.storage.onChanged.addListener(listener);
+  } catch {
+    return () => {};
+  }
+
+  return () => {
+    try {
+      ch.storage?.onChanged?.removeListener?.(listener);
+    } catch {
+      // Ignore
+    }
+  };
 }
 
 export function openPersistentExtensionWindow(extraQuery = ''): void {

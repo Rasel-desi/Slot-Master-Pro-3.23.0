@@ -1,6 +1,7 @@
 import express, {type Request, type Response} from 'express';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
 import {fileURLToPath} from 'url';
 import crypto from 'crypto';
 import JSZip from 'jszip';
@@ -296,11 +297,111 @@ async function startServer() {
 
   let simCycle = 0;
 
-  app.get('/api/dates/status', (_req: Request, res: Response) => {
+  interface LiveProbeCache {
+    checkedAt: number;
+    portalUrl: string;
+    httpStatus: number;
+    latencyMs: number;
+    reachable: boolean;
+    liveStatus: 'no_slots_yet' | 'waiting_login' | 'cloudflare_or_busy' | 'offline' | 'open_ivac_tab';
+    noteEn: string;
+    noteBn: string;
+  }
+
+  let liveProbeCache: LiveProbeCache | null = null;
+
+  async function probeRealLiveIvacServer(): Promise<LiveProbeCache> {
+    if (liveProbeCache && Date.now() - liveProbeCache.checkedAt < 8000) {
+      return liveProbeCache;
+    }
+    const targetUrl = 'https://appointment.ivacbd.com/signin';
+    const startedAt = Date.now();
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 4500);
+      const resp = await fetch(targetUrl, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        },
+      });
+      clearTimeout(timeoutId);
+      const latencyMs = Math.max(1, Date.now() - startedAt);
+      const httpStatus = resp.status;
+
+      if (httpStatus === 403 || httpStatus === 429 || httpStatus === 503) {
+        liveProbeCache = {
+          checkedAt: Date.now(),
+          portalUrl: targetUrl,
+          httpStatus,
+          latencyMs,
+          reachable: true,
+          liveStatus: 'cloudflare_or_busy',
+          noteEn: `Real IVAC server responded HTTP ${httpStatus} (${latencyMs}ms · Cloudflare/Traffic Guard). Keep appointment.ivacbd.com logged in inside Chrome so the extension reads real open dates directly from your live tab.`,
+          noteBn: `রিয়াল IVAC সার্ভার HTTP ${httpStatus} রেসপন্স দিয়েছে (${latencyMs}ms · Cloudflare/সার্ভার সুরক্ষা)। আসল ডেট ওপেন সিগনাল পেতে ক্রোমে appointment.ivacbd.com লগইন করে খোলা রাখুন—এক্সটেনশন সরাসরি লাইভ ট্যাব থেকে ডেট ওপেন হলেই সিগনাল দেবে।`,
+        };
+      } else if (httpStatus >= 200 && httpStatus < 400) {
+        liveProbeCache = {
+          checkedAt: Date.now(),
+          portalUrl: targetUrl,
+          httpStatus,
+          latencyMs,
+          reachable: true,
+          liveStatus: 'open_ivac_tab',
+          noteEn: `Real IVAC portal online (HTTP ${httpStatus}, ${latencyMs}ms). Sign in on appointment.ivacbd.com in Chrome so the extension detects real date release live.`,
+          noteBn: `রিয়াল IVAC পোর্টাল অনলাইন (HTTP ${httpStatus}, ${latencyMs}ms)। আসল ডেট ছাড়া মাত্র সিগনাল পেতে ক্রোমে appointment.ivacbd.com লগইন করে খোলা রাখুন।`,
+        };
+      } else {
+        liveProbeCache = {
+          checkedAt: Date.now(),
+          portalUrl: targetUrl,
+          httpStatus,
+          latencyMs,
+          reachable: false,
+          liveStatus: 'offline',
+          noteEn: `Real IVAC server returned HTTP ${httpStatus} (${latencyMs}ms). No live dates open right now.`,
+          noteBn: `রিয়াল IVAC সার্ভার থেকে HTTP ${httpStatus} পাওয়া গেছে (${latencyMs}ms)। এই মুহূর্তে কোনো লাইভ ডেট ওপেন নেই।`,
+        };
+      }
+      return liveProbeCache;
+    } catch {
+      const latencyMs = Math.max(1, Date.now() - startedAt);
+      liveProbeCache = {
+        checkedAt: Date.now(),
+        portalUrl: targetUrl,
+        httpStatus: 0,
+        latencyMs,
+        reachable: false,
+        liveStatus: 'offline',
+        noteEn: `Could not reach appointment.ivacbd.com (${latencyMs}ms timeout). Keep the live IVAC tab open in Chrome to detect date release directly.`,
+        noteBn: `appointment.ivacbd.com সার্ভারে সংযোগ পাওয়া যায়নি (${latencyMs}ms)। সরাসরি ডেট ওপেন শনাক্ত করতে ক্রোমে লাইভ IVAC ট্যাব খোলা রাখুন।`,
+      };
+      return liveProbeCache;
+    }
+  }
+
+  app.get('/api/dates/status', async (_req: Request, res: Response) => {
+    const probe = await probeRealLiveIvacServer();
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
-      serverOpen: dateServerState.availableDates.length > 0,
-      ...dateServerState,
+      serverOpen: false,
+      availableDates: [],
+      source: 'relay_probe',
+      portalUrl: probe.portalUrl,
+      httpStatus: probe.httpStatus,
+      latencyMs: probe.latencyMs,
+      liveStatus: probe.liveStatus,
+      schemaVersion: dateServerState.schemaVersion,
+      endpointRevision: probe.httpStatus ? `IVAC HTTP ${probe.httpStatus}` : 'IVAC Live Check',
+      recommendedRetrySec: dateServerState.recommendedRetrySec,
+      lastChangeType: 'initial',
+      noteEn: probe.noteEn,
+      noteBn: probe.noteBn,
+      updatedAt: probe.checkedAt,
     });
   });
 
@@ -923,6 +1024,8 @@ async function startServer() {
     };
 
     walkSrc(path.resolve(__dirname, 'src'));
+    walkSrc(path.resolve(__dirname, 'public/pdfjs-wasm'));
+    walkSrc(path.resolve(__dirname, 'public/pdfjs-iccs'));
     for (const rootFile of ['index.html', 'vite.config.ts']) {
       const p = path.resolve(__dirname, rootFile);
       if (fs.existsSync(p)) {
@@ -958,14 +1061,14 @@ async function startServer() {
   }
 
   async function ensureExtensionDistBuilt(forceRebuild = false): Promise<string> {
-    const distExtDir = path.resolve(__dirname, 'dist-ext');
+    // Build into an isolated OS temp directory so workspace sync never merges stale chunks back in
+    const distExtDir = path.join(os.tmpdir(), 'slot-master-ext-dist');
     const sourceFingerprint = computeExtensionSourceFingerprint();
     if (!forceRebuild && isExtensionDistFresh(distExtDir, sourceFingerprint)) {
       return distExtDir;
     }
     if (!extBuildPromise) {
       extBuildPromise = (async () => {
-        // Always wipe dist-ext before rebuilding so zero stale/duplicate chunks ever survive
         try {
           fs.rmSync(distExtDir, {recursive: true, force: true});
         } catch {
@@ -978,6 +1081,12 @@ async function startServer() {
           await viteBuild({
             configFile: path.resolve(__dirname, 'vite.config.ts'),
             logLevel: 'warn',
+            build: {
+              outDir: distExtDir,
+              emptyOutDir: true,
+              sourcemap: false,
+              assetsInlineLimit: 0,
+            },
           });
           // Remove user-uploaded chat screenshots copied from public/assets/aistudio if present
           const aistudioAssets = path.join(distExtDir, 'assets', 'aistudio');
@@ -1098,7 +1207,7 @@ async function startServer() {
         dateServer: {
           schemaVersion: dateServerState.schemaVersion,
           endpointRevision: dateServerState.endpointRevision,
-          availableDates: dateServerState.availableDates,
+          availableDates: [],
           recommendedRetrySec: dateServerState.recommendedRetrySec,
         },
       });
@@ -1265,7 +1374,7 @@ async function startServer() {
           },
           web_accessible_resources: [
             {
-              resources: ['assets/*', 'icons/*', 'presets/*', 'pdfjs-wasm/*'],
+              resources: ['assets/*', 'icons/*', 'presets/*', 'pdfjs-wasm/*', 'pdfjs-iccs/*'],
               matches: ['<all_urls>'],
             },
           ],

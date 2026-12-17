@@ -43,6 +43,7 @@ import type {
   ActiveTab,
   AndroidOtpEvent,
   AudioConfig,
+  DateServerReportEntry,
   DateServerSnapshot,
   DateServerSyncStatus,
   Language,
@@ -86,11 +87,16 @@ import {
 import {downloadPaymentSlipPng, sharePaymentSlip} from './utils/paymentSlip';
 import {
   buildExtProfilePayload,
+  hitLiveSignIn,
   isChromeExtension,
   loadExtUiState,
+  readExtLiveDateServerStatus,
+  requestExtLiveDateServerCheck,
   saveExtUiState,
   sendExtMessage,
+  subscribeExtStorageEvents,
   syncExtActiveProfile,
+  type ExtLiveDateServerStatus,
 } from './utils/extRuntime';
 import {syncProfileLabel} from './utils/profileLabel';
 import {checkExtensionUpdate, type ExtensionUpdateInfo} from './utils/extUpdater';
@@ -264,13 +270,17 @@ export default function App() {
     availableDates: [],
     serverOpenedAt: null,
     lastChangeType: 'initial',
+    source: isChromeExtension() ? 'live_probe' : 'relay_probe',
+    portalUrl: 'https://appointment.ivacbd.com/signin',
+    liveStatus: 'open_ivac_tab',
     schemaVersion: 1,
-    endpointRevision: 'v3.26-rev1',
+    endpointRevision: 'live-ivac',
     recommendedRetrySec: 2,
     totalAutoHeals: 0,
     lastCheckedAt: null,
-    lastNoteEn: 'Checking date server status...',
-    lastNoteBn: 'ডেট সার্ভারের অবস্থা যাচাই করা হচ্ছে...',
+    lastNoteEn: 'Checking real live IVAC server (appointment.ivacbd.com)...',
+    lastNoteBn: 'রিয়াল লাইভ IVAC সার্ভার (appointment.ivacbd.com) যাচাই করা হচ্ছে...',
+    reportHistory: [],
   });
 
   const [logs, setLogs] = useState<LogEntry[]>([
@@ -319,6 +329,7 @@ export default function App() {
   const langRef = useRef<Language>(lang);
   const appEnabledRef = useRef<boolean>(appEnabled);
   const activeProfileRef = useRef<ProfileSettings>(activeProfile);
+  const lastSignInProfileIdRef = useRef<string | null>(null);
   const dateIdxMapRef = useRef<Record<string, number>>({});
   const seenOtpIdsRef = useRef<Set<string>>(new Set());
   const lastOtpTsByCodeRef = useRef<Record<string, number>>({});
@@ -354,19 +365,6 @@ export default function App() {
       try {
         const info = await checkExtensionUpdate();
         setExtUpdateInfo(info);
-        if (info.ok && info.dateServer?.availableDates?.length) {
-          const nowStr = new Date().toLocaleTimeString();
-          setServerSync((prev) => ({
-            ...prev,
-            serverOpen: true,
-            availableDates: info.dateServer!.availableDates,
-            serverOpenedAt: prev.serverOpenedAt || nowStr,
-            schemaVersion: info.dateServer!.schemaVersion,
-            endpointRevision: info.dateServer!.endpointRevision,
-            recommendedRetrySec: info.dateServer!.recommendedRetrySec,
-            lastCheckedAt: nowStr,
-          }));
-        }
         if (!silent) {
           if (!info.ok) {
             addLog(
@@ -411,19 +409,23 @@ export default function App() {
 
   useEffect(() => {
     if (!isChromeExtension()) return;
-    if (activeRunStatus === 'running') {
+    const runningTarget =
+      profileStates[activeProfile.id]?.status === 'running'
+        ? activeProfile
+        : profiles.find((p) => profileStates[p.id]?.status === 'running') || null;
+    if (runningTarget) {
       sendExtMessage({
         type: 'START_ASSISTANT',
-        profileId: activeProfile.id,
-        profile: buildExtProfilePayload(activeProfile),
-        pairingCode: activeProfile.androidPairingCode,
+        profileId: runningTarget.id,
+        profile: buildExtProfilePayload(runningTarget),
+        pairingCode: runningTarget.androidPairingCode,
       });
     } else if (activeRunStatus === 'paused') {
       sendExtMessage({type: 'PAUSE_ASSISTANT'});
     } else if (activeRunStatus === 'stopped') {
       sendExtMessage({type: 'STOP_ASSISTANT'});
     }
-  }, [activeRunStatus, activeProfile]);
+  }, [activeRunStatus, activeProfile, profiles, profileStates]);
   useEffect(() => {
     selectedIdsRef.current = selectedProfileIds;
   }, [selectedProfileIds]);
@@ -602,6 +604,78 @@ export default function App() {
   const updateProfile = useCallback((updated: ProfileSettings) => {
     setProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
   }, []);
+
+  const handleUpdateProfileCredentials = useCallback(
+    (profileId: string, patch: {phone?: string; portalPassword?: string}) => {
+      setProfiles((prev) =>
+        prev.map((p) => (p.id === profileId ? {...p, ...patch} : p))
+      );
+    },
+    []
+  );
+
+  const handleUpdateProfileOtp = useCallback(
+    (profileId: string, otpCode: string, pushToLive = false) => {
+      const clean = otpCode.replace(/\D/g, '').slice(0, 8);
+      const target = profilesRef.current.find((p) => p.id === profileId);
+      updateProfileState(profileId, (prev) => ({
+        ...prev,
+        loginOtp: clean,
+      }));
+      if (pushToLive && clean.length >= 4) {
+        if (isChromeExtension()) {
+          sendExtMessage({type: 'FILL_OTP_ACTIVE_TAB', otpCode: clean, autoSubmit: true});
+        }
+        addLog(
+          'otp',
+          `Sent OTP ${clean} to live IVAC server for ${target?.label || 'profile'}.`,
+          `${target?.label || 'প্রোফাইল'}-এর OTP ${clean} লাইভ সার্ভারে পাঠানো হয়েছে।`,
+          target
+        );
+      }
+    },
+    [addLog, updateProfileState]
+  );
+
+  const handleHitProfileSignIn = useCallback(
+    (profileId: string) => {
+      const target = profilesRef.current.find((p) => p.id === profileId);
+      if (!target) return;
+      const signInPhone = (target.phone || target.extractedApplicant?.mobileNo || '').trim();
+      const signInId = signInPhone || (target.email || '').trim();
+      if (!signInId) {
+        addLog(
+          'warn',
+          `Enter Mobile Number / Sign-In ID in ${target.label} before hitting Sign-In.`,
+          `সাইন-ইন হিট করার আগে ${target.label}-এ মোবাইল নম্বর / সাইন-ইন আইডি দিন।`,
+          target
+        );
+        return;
+      }
+
+      lastSignInProfileIdRef.current = target.id;
+      setActiveProfileId(target.id);
+      updateProfileState(target.id, (prev) => ({
+        ...prev,
+        stage: 'login',
+        loginOtp: '',
+      }));
+
+      const targetWithPhone = signInPhone && !target.phone ? {...target, phone: signInPhone} : target;
+      if (isChromeExtension()) {
+        syncExtActiveProfile(targetWithPhone, profilesRef.current);
+        hitLiveSignIn(targetWithPhone);
+      }
+
+      addLog(
+        'info',
+        `Manual Sign-In HIT sent to live IVAC server (${signInId}). Waiting for SMS OTP via Android App Webhook...`,
+        `লাইভ সার্ভারে সাইন-ইন হিট করা হয়েছে (${signInId})। মোবাইলে OTP এলেই Android App Webhook দিয়ে এক্সটেনশনে অটো বসে লাইভে ফিলাপ হবে।`,
+        target
+      );
+    },
+    [addLog, updateProfileState]
+  );
 
   const handleAddProfile = useCallback(() => {
     const realCount = profilesRef.current.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID).length;
@@ -1178,27 +1252,39 @@ export default function App() {
       const safeRetry = Math.max(1, Math.min(60, Number(target.retryIntervalSec) || 2));
       const mission =
         IVAC_MISSIONS.find((m) => m.id === target.missionId) || IVAC_MISSIONS[0];
+      const isDemoProfile = Boolean(target.isDemo || target.id === DEMO_PROFILE_ID);
       dateIdxMapRef.current[target.id] = 0;
 
       const nextState: RoundRobinState = {
         ...createInitialRoundRobin(lastSeenVersionRef.current, safeRetry),
         status: 'running',
-        stage: 'login',
+        stage: isDemoProfile ? 'login' : 'slot',
         nextInSec: safeRetry,
         currentDate: target.preferredDates[0] || null,
-        sessionTokenPreview: `session_${Math.random().toString(36).slice(2, 10)}`,
+        sessionTokenPreview: isDemoProfile
+          ? `demo_${Math.random().toString(36).slice(2, 10)}`
+          : 'Live IVAC Tab',
         autoHealedCount: profileStatesRef.current[target.id]?.autoHealedCount || 0,
       };
       profileStatesRef.current = {...profileStatesRef.current, [target.id]: nextState};
       setProfileStates(profileStatesRef.current);
 
-      addLog(
-        'info',
-        `Started workflow for ${target.label} (${mission.nameEn}, interval ${safeRetry}s).`,
-        `${target.label} (${mission.nameBn}, রিট্রাই ${safeRetry}সে.) এর জন্য অটোমেশন শুরু হয়েছে।`,
-        target
-      );
-      runPdfUploadQueue(target.id, false);
+      if (isDemoProfile) {
+        addLog(
+          'info',
+          `Started Demo Hit simulation for ${target.label} (${mission.nameEn}, interval ${safeRetry}s).`,
+          `${target.label} (${mission.nameBn}, রিট্রাই ${safeRetry}সে.) এর জন্য ডেমো হিট চালু হয়েছে।`,
+          target
+        );
+        runPdfUploadQueue(target.id, false);
+      } else {
+        addLog(
+          'info',
+          `Live Date Hit started for ${target.label} (${mission.nameEn}, interval ${safeRetry}s) — demo booking disabled; waiting for real live IVAC slot.`,
+          `${target.label} (${mission.nameBn}, রিট্রাই ${safeRetry}সে.) এর জন্য লাইভ ডেট হিট চালু হয়েছে — অরজিনাল ফাইলে ডেমো বুকিং বন্ধ, আসল লাইভ স্লটের জন্য চেক চলছে।`,
+          target
+        );
+      }
       return true;
     },
     [addLog, runPdfUploadQueue]
@@ -1381,7 +1467,9 @@ export default function App() {
 
       const targetIds =
         cfg.target === 'all'
-          ? profilesRef.current.map((p) => p.id)
+          ? profilesRef.current
+              .filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID)
+              .map((p) => p.id)
           : selectedIdsRef.current;
 
       const firedLabel = now.toLocaleString();
@@ -1538,37 +1626,70 @@ export default function App() {
         snapshot.serverOpen !== false &&
         Array.isArray(snapshot.availableDates) &&
         snapshot.availableDates.length > 0;
+      const appendReportEntry = (
+        prevList: DateServerReportEntry[] | undefined,
+        entry: DateServerReportEntry
+      ): DateServerReportEntry[] => {
+        const list = Array.isArray(prevList) ? prevList : [];
+        const latest = list[0];
+        if (latest && latest.noteEn === entry.noteEn && latest.status === entry.status) {
+          return [{...latest, time: entry.time}, ...list.slice(1)];
+        }
+        return [entry, ...list].slice(0, 20);
+      };
+
       const shouldAlertOpen =
+        !demoOnly &&
         isOpenNow &&
         (!wasServerOpenRef.current ||
           snapshot.lastChangeType === 'slot_opened' ||
           snapshot.lastChangeType === 'dates_updated');
-      wasServerOpenRef.current = isOpenNow;
+      if (!demoOnly) {
+        wasServerOpenRef.current = isOpenNow;
+      }
 
       setServerSync((prev) => ({
         ...prev,
         state: 'update_detected',
-        serverOpen: isOpenNow,
-        availableDates: Array.isArray(snapshot.availableDates) ? snapshot.availableDates : prev.availableDates,
-        serverOpenedAt: isOpenNow ? prev.serverOpenedAt || checkedTime : null,
+        serverOpen: demoOnly ? prev.serverOpen : isOpenNow,
+        availableDates: demoOnly
+          ? prev.availableDates
+          : Array.isArray(snapshot.availableDates)
+          ? snapshot.availableDates
+          : prev.availableDates,
+        serverOpenedAt: demoOnly
+          ? prev.serverOpenedAt
+          : isOpenNow
+          ? prev.serverOpenedAt || checkedTime
+          : null,
         lastChangeType: snapshot.lastChangeType,
+        source: demoOnly ? prev.source : snapshot.source || prev.source,
         schemaVersion: snapshot.schemaVersion,
         endpointRevision: snapshot.endpointRevision,
         recommendedRetrySec: snapshot.recommendedRetrySec,
         lastCheckedAt: checkedTime,
-        lastNoteEn: snapshot.noteEn,
-        lastNoteBn: snapshot.noteBn,
+        lastNoteEn: demoOnly ? `[Demo Test] ${snapshot.noteEn}` : snapshot.noteEn,
+        lastNoteBn: demoOnly ? `[ডেমো টেস্ট] ${snapshot.noteBn}` : snapshot.noteBn,
+        reportHistory: appendReportEntry(prev.reportHistory, {
+          id: `rep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          time: checkedTime,
+          revision: snapshot.endpointRevision,
+          status: demoOnly ? 'demo_test' : snapshot.liveStatus || snapshot.lastChangeType,
+          source: demoOnly ? 'demo_sim' : snapshot.source || 'relay_probe',
+          noteEn: demoOnly ? `[Demo Test] ${snapshot.noteEn}` : snapshot.noteEn,
+          noteBn: demoOnly ? `[ডেমো টেস্ট] ${snapshot.noteBn}` : snapshot.noteBn,
+        }),
       }));
 
-      if (shouldAlertOpen && !demoOnly && appEnabledRef.current) {
+      if (shouldAlertOpen && appEnabledRef.current) {
         playSlotFoundSound(audioRef.current);
         triggerNotification(
           langRef.current === 'en'
-            ? 'Date Server Open!'
-            : 'ডেট সার্ভার ওপেন হয়েছে!',
+            ? 'Live IVAC Date Server Open!'
+            : 'লাইভ ডেট সার্ভার ওপেন হয়েছে!',
           langRef.current === 'en'
-            ? `${snapshot.availableDates.length} date(s) open (${snapshot.endpointRevision}). Click Start to hit slots now.`
-            : `${snapshot.availableDates.length}টি তারিখ ওপেন আছে (${snapshot.endpointRevision})। এখনই ডেট হিট শুরু করুন।`,
+            ? `${snapshot.availableDates.length} real date(s) open (${snapshot.endpointRevision}). Click Start to hit slots now.`
+            : `${snapshot.availableDates.length}টি আসল তারিখ ওপেন আছে (${snapshot.endpointRevision})। এখনই ডেট হিট শুরু করুন।`,
           audioRef.current.browserNotifications
         );
       }
@@ -1705,111 +1826,181 @@ export default function App() {
     [addLog]
   );
 
-  // Poll /api/dates/status every 4s for server open signal & updates
+  const applyLiveDateServerStatus = useCallback(
+    (status: ExtLiveDateServerStatus) => {
+      const checkedStr = new Date(status.checkedAt || Date.now()).toLocaleTimeString();
+      const dates = Array.isArray(status.availableDates) ? status.availableDates : [];
+      const isOpen = Boolean(status.serverOpen && dates.length > 0);
+      const justOpened = !wasServerOpenRef.current && isOpen;
+      wasServerOpenRef.current = isOpen;
+
+      const revLabel =
+        status.source === 'live_ivac_tab'
+          ? 'live-ivac-tab'
+          : status.source === 'live_probe'
+          ? `live-http-${status.httpStatus || 0}`
+          : `relay-http-${status.httpStatus || 0}`;
+
+      setServerSync((prev) => {
+        const list = Array.isArray(prev.reportHistory) ? prev.reportHistory : [];
+        const latest = list[0];
+        const nextEntry: DateServerReportEntry = {
+          id: `live-${status.checkedAt || Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          time: checkedStr,
+          revision: revLabel,
+          status: status.liveStatus,
+          source: status.source,
+          noteEn: status.noteEn,
+          noteBn: status.noteBn,
+        };
+        const nextHistory =
+          latest && latest.noteEn === nextEntry.noteEn && latest.status === nextEntry.status
+            ? [{...latest, time: checkedStr}, ...list.slice(1)]
+            : [nextEntry, ...list].slice(0, 20);
+
+        return {
+          ...prev,
+          serverOpen: isOpen,
+          availableDates: dates,
+          serverOpenedAt: isOpen ? prev.serverOpenedAt || checkedStr : null,
+          source: status.source,
+          portalUrl: status.portalUrl || prev.portalUrl,
+          httpStatus: status.httpStatus,
+          latencyMs: status.latencyMs,
+          liveStatus: status.liveStatus,
+          endpointRevision: revLabel,
+          lastCheckedAt: checkedStr,
+          lastNoteEn: status.noteEn,
+          lastNoteBn: status.noteBn,
+          reportHistory: nextHistory,
+        };
+      });
+
+      if (justOpened && appEnabledRef.current) {
+        playSlotFoundSound(audioRef.current);
+        triggerNotification(
+          langRef.current === 'en' ? 'LIVE IVAC Date Server OPEN!' : 'লাইভ ডেট সার্ভার ওপেন হয়েছে!',
+          langRef.current === 'en'
+            ? `${dates.length} real appointment date(s) released on live IVAC: ${dates.slice(0, 3).join(', ')}`
+            : `লাইভ IVAC সার্ভারে ${dates.length}টি আসল ডেট ছেড়েছে: ${dates.slice(0, 3).join(', ')}`,
+          audioRef.current.browserNotifications
+        );
+        addLog(
+          'slot',
+          `LIVE IVAC Date Server OPEN! ${dates.length} real date(s) detected: ${dates.slice(0, 4).join(', ')}`,
+          `লাইভ IVAC ডেট সার্ভার ওপেন হয়েছে! ${dates.length}টি আসল তারিখ শনাক্ত হয়েছে: ${dates.slice(0, 4).join(', ')}`,
+          {id: 'server', label: 'Live Date Server'}
+        );
+      }
+    },
+    [addLog]
+  );
+
+  const probeRelayDateServer = useCallback(async () => {
+    try {
+      const res = await fetch('/api/dates/status', {cache: 'no-store'});
+      if (!res.ok) {
+        wasServerOpenRef.current = false;
+        const checkedStr = new Date().toLocaleTimeString();
+        setServerSync((prev) => ({
+          ...prev,
+          serverOpen: false,
+          availableDates: [],
+          liveStatus: 'offline',
+          lastCheckedAt: checkedStr,
+          lastNoteEn: `Date server relay probe returned HTTP ${res.status}.`,
+          lastNoteBn: `ডেট সার্ভার চেক HTTP ${res.status} স্ট্যাটাস দিয়েছে।`,
+        }));
+        return;
+      }
+      const data = (await res.json()) as {ok?: boolean} & DateServerSnapshot;
+      if (!data?.ok) return;
+
+      const dates = Array.isArray(data.availableDates) ? data.availableDates : [];
+      const isOpen = Boolean(data.serverOpen && dates.length > 0);
+      applyLiveDateServerStatus({
+        source: data.source === 'live_ivac_tab' || data.source === 'live_probe' ? data.source : 'relay_probe',
+        reachable: data.liveStatus !== 'offline',
+        serverOpen: isOpen,
+        liveStatus: data.liveStatus || (isOpen ? 'dates_open' : 'open_ivac_tab'),
+        availableDates: dates,
+        portalUrl: data.portalUrl || 'https://appointment.ivacbd.com/signin',
+        httpStatus: data.httpStatus,
+        latencyMs: data.latencyMs,
+        checkedAt: data.updatedAt || Date.now(),
+        noteEn: data.noteEn,
+        noteBn: data.noteBn,
+      });
+    } catch {
+      wasServerOpenRef.current = false;
+      const checkedStr = new Date().toLocaleTimeString();
+      setServerSync((prev) => ({
+        ...prev,
+        serverOpen: false,
+        availableDates: [],
+        liveStatus: 'offline',
+        lastCheckedAt: checkedStr,
+        lastNoteEn: 'Could not reach live IVAC date server checker. Check internet connection.',
+        lastNoteBn: 'লাইভ IVAC ডেট সার্ভার চেক করা যায়নি। ইন্টারনেট সংযোগ যাচাই করুন।',
+      }));
+    }
+  }, [applyLiveDateServerStatus]);
+
+  const handleCheckRealDateServer = useCallback(() => {
+    if (isChromeExtension()) {
+      requestExtLiveDateServerCheck();
+      void readExtLiveDateServerStatus().then((cached) => {
+        if (cached) applyLiveDateServerStatus(cached);
+      });
+      addLog(
+        'sync',
+        'Checking real live IVAC server (appointment.ivacbd.com) from Chrome Extension...',
+        'ক্রোম এক্সটেনশন থেকে রিয়াল লাইভ IVAC সার্ভার (appointment.ivacbd.com) চেক করা হচ্ছে...',
+        {id: 'server', label: 'Live Date Server'}
+      );
+    } else {
+      void probeRelayDateServer();
+      addLog(
+        'sync',
+        'Probing real live IVAC server (appointment.ivacbd.com)...',
+        'রিয়াল লাইভ IVAC সার্ভার (appointment.ivacbd.com) চেক করা হচ্ছে...',
+        {id: 'server', label: 'Live Date Server'}
+      );
+    }
+  }, [addLog, applyLiveDateServerStatus, probeRelayDateServer]);
+
+  // Real Live IVAC Date Server Monitoring (NEVER shows fake dates!)
+  // - Inside Chrome Extension: checks live appointment.ivacbd.com / payment.ivacbd.com tab DOM or probes directly from Chrome
+  // - On Web App: probes real live IVAC server via /api/dates/status
   useEffect(() => {
     if (mobileSenderMode || !appEnabled) return;
     let cancelled = false;
 
-    const checkDateServer = async () => {
-      try {
-        const res = await fetch('/api/dates/status', {cache: 'no-store'});
-        if (!res.ok) {
-          if (!cancelled) {
-            wasServerOpenRef.current = false;
-            setServerSync((prev) => ({
-              ...prev,
-              serverOpen: false,
-              lastCheckedAt: new Date().toLocaleTimeString(),
-            }));
-          }
-          return;
+    if (isChromeExtension()) {
+      void readExtLiveDateServerStatus().then((cached) => {
+        if (!cancelled && cached) {
+          applyLiveDateServerStatus(cached);
         }
-        const data = (await res.json()) as {ok?: boolean} & DateServerSnapshot;
-        if (cancelled || !data?.ok) return;
+      });
+      requestExtLiveDateServerCheck();
+      const interval = window.setInterval(() => {
+        requestExtLiveDateServerCheck();
+      }, 6000);
+      return () => {
+        cancelled = true;
+        window.clearInterval(interval);
+      };
+    }
 
-        const nowStr = new Date().toLocaleTimeString();
-        const dates = Array.isArray(data.availableDates) ? data.availableDates : [];
-        const isOpen = data.serverOpen !== false && dates.length > 0;
-
-        if (!serverInitializedRef.current) {
-          serverInitializedRef.current = true;
-          lastSeenVersionRef.current = data.schemaVersion;
-          wasServerOpenRef.current = isOpen;
-          setServerSync((prev) => ({
-            ...prev,
-            serverOpen: isOpen,
-            availableDates: dates,
-            serverOpenedAt: isOpen ? nowStr : null,
-            lastChangeType: data.lastChangeType,
-            schemaVersion: data.schemaVersion,
-            endpointRevision: data.endpointRevision,
-            recommendedRetrySec: data.recommendedRetrySec,
-            lastCheckedAt: nowStr,
-            lastNoteEn: data.noteEn,
-            lastNoteBn: data.noteBn,
-          }));
-          if (isOpen) {
-            addLog(
-              'slot',
-              `Date server is OPEN (${dates.length} dates active, ${data.endpointRevision}). Ready for immediate slot hit.`,
-              `ডেট সার্ভার ওপেন আছে (${dates.length}টি তারিখ সক্রিয়, ${data.endpointRevision})। এখনই ডেট হিট শুরু করা যাবে।`,
-              {id: 'server', label: 'Date Server'}
-            );
-          }
-          return;
-        }
-
-        if (data.schemaVersion > lastSeenVersionRef.current) {
-          applyServerUpdate(data);
-        } else {
-          const justOpened = !wasServerOpenRef.current && isOpen;
-          wasServerOpenRef.current = isOpen;
-          setServerSync((prev) => ({
-            ...prev,
-            serverOpen: isOpen,
-            availableDates: dates,
-            serverOpenedAt: isOpen ? prev.serverOpenedAt || nowStr : null,
-            lastChangeType: data.lastChangeType,
-            lastCheckedAt: nowStr,
-            lastNoteEn: data.noteEn,
-            lastNoteBn: data.noteBn,
-          }));
-          if (justOpened && appEnabledRef.current) {
-            playSlotFoundSound(audioRef.current);
-            triggerNotification(
-              langRef.current === 'en' ? 'Date Server Open!' : 'ডেট সার্ভার ওপেন হয়েছে!',
-              langRef.current === 'en'
-                ? `${dates.length} date(s) open on IVAC date server. Click Start now!`
-                : `আইভ্যাক ডেট সার্ভারে ${dates.length}টি তারিখ ওপেন হয়েছে! এখনই স্টার্ট করুন।`,
-              audioRef.current.browserNotifications
-            );
-            addLog(
-              'slot',
-              `Date Server OPENED! ${dates.length} available dates detected (${data.endpointRevision}).`,
-              `ডেট সার্ভার ওপেন হয়েছে! ${dates.length}টি খালি তারিখ শনাক্ত হয়েছে (${data.endpointRevision})।`,
-              {id: 'server', label: 'Date Server'}
-            );
-          }
-        }
-      } catch {
-        if (!cancelled) {
-          wasServerOpenRef.current = false;
-          setServerSync((prev) => ({
-            ...prev,
-            serverOpen: false,
-            lastCheckedAt: new Date().toLocaleTimeString(),
-          }));
-        }
-      }
-    };
-
-    const interval = window.setInterval(checkDateServer, 4000);
-    checkDateServer();
+    const interval = window.setInterval(() => {
+      if (!cancelled) void probeRelayDateServer();
+    }, 8000);
+    void probeRelayDateServer();
     return () => {
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [addLog, appEnabled, applyServerUpdate, mobileSenderMode]);
+  }, [appEnabled, applyLiveDateServerStatus, mobileSenderMode, probeRelayDateServer]);
 
   const handleSimulateServerUpdate = useCallback(async () => {
     try {
@@ -1872,63 +2063,67 @@ export default function App() {
         const clampedNext = Math.min(prev.nextInSec, safeRetry);
 
         // Respect each profile's own retryIntervalSec countdown on every stage & round-robin tick
-        if (prev.stage === 'login' || prev.stage === 'mission' || prev.stage === 'upload' || prev.stage === 'otp') {
-          if (clampedNext > 1) {
-            nextStates[p.id] = {...prev, nextInSec: clampedNext - 1};
+        const isDemoProfile = Boolean(p.isDemo || p.id === DEMO_PROFILE_ID);
+
+        if (isDemoProfile) {
+          if (prev.stage === 'login' || prev.stage === 'mission' || prev.stage === 'upload' || prev.stage === 'otp') {
+            if (clampedNext > 1) {
+              nextStates[p.id] = {...prev, nextInSec: clampedNext - 1};
+              continue;
+            }
+          }
+
+          if (prev.stage === 'login') {
+            pendingLogs.push({
+              level: 'info',
+              en: '[Demo] Session verified. Selecting mission & center...',
+              bn: '[ডেমো] সেশন যাচাই হয়েছে। মিশন ও সেন্টার নির্বাচন করা হচ্ছে...',
+              profile: p,
+            });
+            nextStates[p.id] = {...prev, stage: 'mission', nextInSec: safeRetry};
+            continue;
+          }
+
+          if (prev.stage === 'mission') {
+            const mission = IVAC_MISSIONS.find((m) => m.id === p.missionId);
+            pendingLogs.push({
+              level: 'success',
+              en: `[Demo] Auto-selected ${mission?.nameEn || 'Dhaka'} mission & center.`,
+              bn: `[ডেমো] ${mission?.nameBn || 'ঢাকা'} মিশন ও সেন্টার স্বয়ংক্রিয়ভাবে নির্বাচিত হয়েছে।`,
+              profile: p,
+            });
+            nextStates[p.id] = {...prev, stage: 'upload', nextInSec: safeRetry};
+            continue;
+          }
+
+          if (prev.stage === 'upload') {
+            nextStates[p.id] = {...prev, stage: 'otp', nextInSec: safeRetry};
+            continue;
+          }
+
+          if (prev.stage === 'otp') {
+            const otp = String(Math.floor(100000 + Math.random() * 899999));
+            shouldPlayOtp = true;
+            pendingLogs.push({
+              level: 'otp',
+              en: `[Demo] OTP sent & auto-filled (${otp}). Starting demo slot round-robin...`,
+              bn: `[ডেমো] OTP পাঠানো হয়েছে ও অটো-ফিলাপ (${otp})। ডেমো স্লট রাউন্ড-রবিন শুরু হচ্ছে...`,
+              profile: p,
+            });
+            nextStates[p.id] = {
+              ...prev,
+              stage: 'slot',
+              loginOtp: otp,
+              currentDate: p.preferredDates[0] || '2026-12-14',
+              currentDateAttempt: 1,
+              attempts: prev.attempts + 1,
+              nextInSec: safeRetry,
+            };
             continue;
           }
         }
 
-        if (prev.stage === 'login') {
-          pendingLogs.push({
-            level: 'info',
-            en: 'Session verified. Selecting mission & center...',
-            bn: 'সেশন যাচাই হয়েছে। মিশন ও সেন্টার নির্বাচন করা হচ্ছে...',
-            profile: p,
-          });
-          nextStates[p.id] = {...prev, stage: 'mission', nextInSec: safeRetry};
-          continue;
-        }
-
-        if (prev.stage === 'mission') {
-          const mission = IVAC_MISSIONS.find((m) => m.id === p.missionId);
-          pendingLogs.push({
-            level: 'success',
-            en: `Auto-selected ${mission?.nameEn || 'Dhaka'} mission & center.`,
-            bn: `${mission?.nameBn || 'ঢাকা'} মিশন ও সেন্টার স্বয়ংক্রিয়ভাবে নির্বাচিত হয়েছে।`,
-            profile: p,
-          });
-          nextStates[p.id] = {...prev, stage: 'upload', nextInSec: safeRetry};
-          continue;
-        }
-
-        if (prev.stage === 'upload') {
-          nextStates[p.id] = {...prev, stage: 'otp', nextInSec: safeRetry};
-          continue;
-        }
-
-        if (prev.stage === 'otp') {
-          const otp = String(Math.floor(100000 + Math.random() * 899999));
-          shouldPlayOtp = true;
-          pendingLogs.push({
-            level: 'otp',
-            en: `OTP sent & auto-filled (${otp}). Starting slot round-robin...`,
-            bn: `OTP পাঠানো হয়েছে ও অটো-ফিলাপ (${otp})। স্লট রাউন্ড-রবিন শুরু হচ্ছে...`,
-            profile: p,
-          });
-          nextStates[p.id] = {
-            ...prev,
-            stage: 'slot',
-            loginOtp: otp,
-            currentDate: p.preferredDates[0] || '2026-12-14',
-            currentDateAttempt: 1,
-            attempts: prev.attempts + 1,
-            nextInSec: safeRetry,
-          };
-          continue;
-        }
-
-        if (prev.stage === 'slot') {
+        if (prev.stage === 'slot' || !isDemoProfile) {
           const dates = p.preferredDates;
           if (dates.length === 0) {
             nextStates[p.id] = {...prev, status: 'paused'};
@@ -1936,7 +2131,7 @@ export default function App() {
           }
 
           if (clampedNext > 1) {
-            nextStates[p.id] = {...prev, nextInSec: clampedNext - 1};
+            nextStates[p.id] = {...prev, stage: 'slot', nextInSec: clampedNext - 1};
             continue;
           }
 
@@ -1948,15 +2143,15 @@ export default function App() {
           const completedCycle = idx === dates.length - 1;
           dateIdxMapRef.current[p.id] = (idx + 1) % dates.length;
 
-          // After 6 attempts demonstrate slot discovery on this profile only; other profiles continue!
-          if (nextAttempt >= 6 && prev.attempts < 6) {
+          // Demo slot hit & demo booking are strictly restricted to the Demo Sandbox Profile ONLY!
+          if (isDemoProfile && nextAttempt >= 6 && prev.attempts < 6) {
             const chosenTime = TIME_SLOTS[idx % TIME_SLOTS.length];
             shouldPlaySlot = true;
             slotNotifications.push({label: p.label, date, time: chosenTime});
             pendingLogs.push({
               level: 'slot',
-              en: `Slot found on ${date} (${chosenTime})! Paused ${p.label} at payment — other running profiles continue.`,
-              bn: `${date} (${chosenTime}) তারিখে স্লট পাওয়া গেছে! ${p.label} পেমেন্ট ধাপে প্রস্তুত — বাকি প্রোফাইলগুলো চলছে।`,
+              en: `[Demo] Slot found on ${date} (${chosenTime})! Paused Demo Sandbox at payment.`,
+              bn: `[ডেমো] ${date} (${chosenTime}) তারিখে ডেমো স্লট পাওয়া গেছে! ডেমো প্রোফাইল পেমেন্ট ধাপে প্রস্তুত।`,
               profile: p,
             });
             nextStates[p.id] = {
@@ -1976,12 +2171,17 @@ export default function App() {
 
           pendingLogs.push({
             level: 'info',
-            en: `Checking ${date} (attempt ${nextAttempt}, interval ${safeRetry}s) — no slot open yet.`,
-            bn: `${date} তারিখ চেক করা হচ্ছে (চেষ্টা ${nextAttempt}, রিট্রাই ${safeRetry}সে.) — এখনো খালি নেই।`,
+            en: isDemoProfile
+              ? `[Demo] Checking ${date} (attempt ${nextAttempt}, interval ${safeRetry}s) — no slot open yet.`
+              : `Live monitoring ${date} on IVAC tab (attempt ${nextAttempt}, interval ${safeRetry}s) — waiting for real open slot.`,
+            bn: isDemoProfile
+              ? `[ডেমো] ${date} তারিখ চেক করা হচ্ছে (চেষ্টা ${nextAttempt}, রিট্রাই ${safeRetry}সে.) — এখনো খালি নেই।`
+              : `লাইভ সার্ভারে ${date} তারিখ চেক চলছে (চেষ্টা ${nextAttempt}, রিট্রাই ${safeRetry}সে.) — আসল স্লট ওপেন হলেই বুকিং ধাপে যাবে।`,
             profile: p,
           });
           nextStates[p.id] = {
             ...prev,
+            stage: 'slot',
             attempts: nextAttempt,
             cycle: completedCycle ? prev.cycle + 1 : prev.cycle,
             currentDate: date,
@@ -2106,62 +2306,152 @@ export default function App() {
   };
 
   const handleIncomingAndroidOtp = useCallback(
-    (evt: AndroidOtpEvent) => {
-      setOtpEvents((prev) => [evt, ...prev].slice(0, 30));
-      triggerOtpAlert(evt.otpCode, evt.kind, activeProfileRef.current);
-      if (isChromeExtension() && evt.otpCode) {
-        sendExtMessage({type: 'FILL_OTP_ACTIVE_TAB', otpCode: evt.otpCode});
+    (evt: AndroidOtpEvent, fromExtStorage = false, pairingCode?: string) => {
+      setOtpEvents((prev) => [evt, ...prev.filter((x) => x.id !== evt.id)].slice(0, 30));
+
+      const normalizedCode = (pairingCode || '').trim().toUpperCase();
+      const signInTarget = lastSignInProfileIdRef.current
+        ? profilesRef.current.find((p) => p.id === lastSignInProfileIdRef.current)
+        : undefined;
+      const pairingTarget = normalizedCode
+        ? profilesRef.current.find(
+            (p) => (p.androidPairingCode || '').trim().toUpperCase() === normalizedCode
+          )
+        : undefined;
+      const targetProfile = signInTarget || pairingTarget || activeProfileRef.current;
+
+      triggerOtpAlert(evt.otpCode, evt.kind, targetProfile);
+      if (isChromeExtension() && evt.otpCode && !fromExtStorage) {
+        sendExtMessage({type: 'FILL_OTP_ACTIVE_TAB', otpCode: evt.otpCode, autoSubmit: true});
       }
     },
     [triggerOtpAlert]
   );
 
-  // Real-time Android OTP Relay Polling (/api/otp/latest)
+  // Inside Chrome Extension: receive real-time OTPs & live IVAC step logs directly from background.js/content.js
   useEffect(() => {
-    const code = activeProfile.androidPairingCode;
-    if (!appEnabled || !liveSyncEnabled || mobileSenderMode || !code) return;
+    if (!isChromeExtension()) return;
+    return subscribeExtStorageEvents({
+      onOtpReceived: (otpRec) => {
+        if (!otpRec.otpCode) return;
+        const dedupId = otpRec.id || `ext-${otpRec.otpCode}-${otpRec.receivedAt || 0}`;
+        if (seenOtpIdsRef.current.has(dedupId)) return;
+        seenOtpIdsRef.current.add(dedupId);
+        handleIncomingAndroidOtp(
+          {
+            id: dedupId,
+            sender: otpRec.sender || 'Android',
+            rawSms: `OTP ${otpRec.otpCode} (Auto-synced to live IVAC tab)`,
+            otpCode: otpRec.otpCode,
+            kind: otpRec.kind === 'payment' ? 'payment' : 'login',
+            receivedAt: new Date(otpRec.receivedAt || Date.now()).toLocaleTimeString(),
+          },
+          true,
+          otpRec.pairingCode
+        );
+      },
+      onLiveStep: (stepRec) => {
+        if (!stepRec.detailEn && !stepRec.detailBn) return;
+        addLog(
+          stepRec.level || 'info',
+          stepRec.detailEn,
+          stepRec.detailBn,
+          {id: 'live-ivac', label: 'Live IVAC'}
+        );
+      },
+      onLiveSlotFound: (slotEvt) => {
+        if (!slotEvt.date) return;
+        const target =
+          (slotEvt.profileId
+            ? profilesRef.current.find((p) => p.id === slotEvt.profileId)
+            : undefined) ||
+          profilesRef.current.find(
+            (p) => !p.isDemo && p.id !== DEMO_PROFILE_ID && profileStatesRef.current[p.id]?.status === 'running'
+          ) ||
+          activeProfileRef.current;
+        if (target) {
+          triggerSlotFound(slotEvt.date, target);
+        }
+      },
+      onLiveDateServerStatus: (status) => {
+        applyLiveDateServerStatus(status);
+      },
+    });
+  }, [addLog, applyLiveDateServerStatus, handleIncomingAndroidOtp, triggerSlotFound]);
 
-    if (lastOtpTsByCodeRef.current[code] === undefined) {
-      lastOtpTsByCodeRef.current[code] = Date.now() - 10_000;
+  const allPairingCodesKey = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          profiles
+            .map((p) => (p.androidPairingCode || '').trim().toUpperCase())
+            .filter(Boolean)
+        )
+      )
+        .sort()
+        .join(','),
+    [profiles]
+  );
+
+  // Real-time Android OTP Relay Polling (/api/otp/latest) across ALL profiles' pairing codes
+  useEffect(() => {
+    const codes = allPairingCodesKey ? allPairingCodesKey.split(',').filter(Boolean) : [];
+    if (!appEnabled || !liveSyncEnabled || mobileSenderMode || codes.length === 0) return;
+
+    for (const code of codes) {
+      if (lastOtpTsByCodeRef.current[code] === undefined) {
+        lastOtpTsByCodeRef.current[code] = Date.now() - 120_000;
+      }
     }
 
     let cancelled = false;
+    const inExt = isChromeExtension();
     const poll = async () => {
       try {
-        const sinceTs = lastOtpTsByCodeRef.current[code] || 0;
-        const url = `/api/otp/latest?pairingCode=${encodeURIComponent(
-          code
-        )}&since=${sinceTs}`;
-        const res = await fetch(url);
-        if (!res.ok) {
-          if (!cancelled) setLastSyncStatus('error');
-          return;
-        }
-        const data = await res.json();
-        if (cancelled) return;
-        setLastSyncStatus('connected');
+        for (const code of codes) {
+          if (cancelled) return;
+          const sinceTs = lastOtpTsByCodeRef.current[code] || 0;
+          const url = `/api/otp/latest?pairingCode=${encodeURIComponent(
+            code
+          )}&since=${sinceTs}`;
+          const res = await fetch(url, {cache: 'no-store'});
+          if (!res.ok) {
+            if (!cancelled) setLastSyncStatus('error');
+            continue;
+          }
+          const data = await res.json();
+          if (cancelled) return;
+          setLastSyncStatus('connected');
 
-        if (data?.ok && Array.isArray(data.messages) && data.messages.length > 0) {
-          const fresh = [...data.messages].reverse();
-          for (const msg of fresh) {
-            if (seenOtpIdsRef.current.has(msg.id)) continue;
-            seenOtpIdsRef.current.add(msg.id);
-            if (msg.receivedAt > (lastOtpTsByCodeRef.current[code] || 0)) {
-              lastOtpTsByCodeRef.current[code] = msg.receivedAt;
+          if (data?.ok && Array.isArray(data.messages) && data.messages.length > 0) {
+            const fresh = [...data.messages].reverse();
+            for (const msg of fresh) {
+              if (seenOtpIdsRef.current.has(msg.id)) continue;
+              seenOtpIdsRef.current.add(msg.id);
+              if (msg.receivedAt > (lastOtpTsByCodeRef.current[code] || 0)) {
+                lastOtpTsByCodeRef.current[code] = msg.receivedAt;
+              }
+              handleIncomingAndroidOtp(
+                {
+                  id: msg.id,
+                  sender: msg.sender || 'Android',
+                  rawSms: msg.preview || `OTP ${msg.otpCode}`,
+                  otpCode: msg.otpCode,
+                  kind: msg.kind === 'payment' ? 'payment' : 'login',
+                  receivedAt: new Date(msg.receivedAt).toLocaleTimeString(),
+                },
+                false,
+                code
+              );
+              // Inside Chrome Extension, background.js owns /api/otp/ack so popup never steals OTP from live tabs
+              if (!inExt) {
+                fetch('/api/otp/ack', {
+                  method: 'POST',
+                  headers: {'Content-Type': 'application/json'},
+                  body: JSON.stringify({pairingCode: code, id: msg.id}),
+                }).catch(() => {});
+              }
             }
-            handleIncomingAndroidOtp({
-              id: msg.id,
-              sender: msg.sender || 'Android',
-              rawSms: msg.preview || `OTP ${msg.otpCode}`,
-              otpCode: msg.otpCode,
-              kind: msg.kind === 'payment' ? 'payment' : 'login',
-              receivedAt: new Date(msg.receivedAt).toLocaleTimeString(),
-            });
-            fetch('/api/otp/ack', {
-              method: 'POST',
-              headers: {'Content-Type': 'application/json'},
-              body: JSON.stringify({pairingCode: code, id: msg.id}),
-            }).catch(() => {});
           }
         }
       } catch {
@@ -2169,13 +2459,13 @@ export default function App() {
       }
     };
 
-    const timer = window.setInterval(poll, 2500);
+    const timer = window.setInterval(poll, 2000);
     poll();
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeProfile.androidPairingCode, appEnabled, handleIncomingAndroidOtp, liveSyncEnabled, mobileSenderMode]);
+  }, [allPairingCodesKey, appEnabled, handleIncomingAndroidOtp, liveSyncEnabled, mobileSenderMode]);
 
   const linkedCredential = useMemo(
     () => vaultCredentials.find((c) => c.id === activeProfile.vaultCredentialId) || null,
@@ -2303,6 +2593,10 @@ export default function App() {
             onShareSlip={handleShareSlip}
             onAddProfile={handleAddProfile}
             onSimulateServerUpdate={handleSimulateServerUpdate}
+            onCheckLiveDateServer={handleCheckRealDateServer}
+            onUpdateProfileCredentials={handleUpdateProfileCredentials}
+            onUpdateProfileOtp={handleUpdateProfileOtp}
+            onHitProfileSignIn={handleHitProfileSignIn}
             onStart={handleStart}
             onPauseResume={handlePauseResume}
             onStop={handleStop}
@@ -2349,7 +2643,18 @@ export default function App() {
                   : 'পিন অটো-ফিলাপ হয়েছে (বাস্তব ব্যবহারের জন্য ভল্টে পিন সেভ করুন)।'
               );
             }}
-            onAutoFillPaymentOtp={() => triggerOtpAlert(undefined, 'payment')}
+            onAutoFillPaymentOtp={() => {
+              if (activeProfile.isDemo || activeProfile.id === DEMO_PROFILE_ID) {
+                triggerOtpAlert(undefined, 'payment', demoProfile);
+              } else {
+                addLog(
+                  'info',
+                  'Waiting for real payment SMS OTP from Android Bridge (demo OTP disabled for original profiles).',
+                  'অরজিনাল প্রোফাইলে ডেমো OTP বন্ধ — Android Bridge থেকে আসল পেমেন্ট SMS OTP আসার সাথে সাথে অটো বসবে।',
+                  activeProfile
+                );
+              }
+            }}
             onConfirmPayment={() => handleConfirmPayment()}
             onConfirmPaymentForProfile={(profileId) => handleConfirmPayment(profileId)}
             onClearLogs={() => setLogs([])}
@@ -2368,12 +2673,15 @@ export default function App() {
               lang={lang}
               profiles={profiles}
               activeProfile={activeProfile}
+              activeProfileState={profileStates[activeProfile.id]}
               vaultCredentials={vaultCredentials}
               onSelectProfile={setActiveProfileId}
               onAddProfile={handleAddProfile}
               onDuplicateProfile={handleDuplicateProfile}
               onDeleteProfile={handleDeleteProfile}
               onUpdateProfile={updateProfile}
+              onUpdateProfileOtp={handleUpdateProfileOtp}
+              onHitProfileSignIn={handleHitProfileSignIn}
               onImportProfiles={handleImportProfiles}
               onRunPdfUploadQueue={runPdfUploadQueue}
               onDownloadSlip={handleDownloadSlip}

@@ -3415,7 +3415,7 @@ loadOptions();
 
 export function getExtensionBackgroundJs(relayOrigin: string): string {
   return `const DEFAULT_RELAY_BASE_URL = '${relayOrigin}';
-const FAST_POLL_MS = 2000;
+const FAST_POLL_MS = 1500;
 let fastPollTimer = null;
 let isPollingNow = false;
 
@@ -3474,6 +3474,9 @@ function updateBadge(state) {
     } else if (state === 'hit') {
       chrome.action.setBadgeText({ text: 'HIT' });
       chrome.action.setBadgeBackgroundColor({ color: '#16a34a' });
+    } else if (state === 'open') {
+      chrome.action.setBadgeText({ text: 'OPEN' });
+      chrome.action.setBadgeBackgroundColor({ color: '#059669' });
     } else {
       chrome.action.setBadgeText({ text: '' });
     }
@@ -3553,6 +3556,7 @@ async function getRelayConfig() {
     store = await chrome.storage.local.get([
       'appEnabled',
       'pairingCode',
+      'allPairingCodes',
       'relayBaseUrl',
       'autoOtpSync',
       'lastOtpTs',
@@ -3561,7 +3565,10 @@ async function getRelayConfig() {
   } catch (_e) {
     store = {};
   }
-  let code = store.pairingCode || '';
+  let code = String(store.pairingCode || '').trim().toUpperCase();
+  let allCodes = Array.isArray(store.allPairingCodes)
+    ? store.allPairingCodes.map((c) => String(c || '').trim().toUpperCase()).filter(Boolean)
+    : [];
   let relayBaseUrl = (store.relayBaseUrl || '').replace(/\\/+$/, '');
 
   if (!code || !relayBaseUrl) {
@@ -3571,6 +3578,12 @@ async function getRelayConfig() {
         code = String(cfg.defaultPairingCode).trim().toUpperCase();
         await chrome.storage.local.set({ pairingCode: code }).catch(() => {});
       }
+      if (cfg.profilePairingCodes && typeof cfg.profilePairingCodes === 'object') {
+        const extra = Object.values(cfg.profilePairingCodes)
+          .map((c) => String(c || '').trim().toUpperCase())
+          .filter(Boolean);
+        allCodes = Array.from(new Set([...allCodes, ...extra]));
+      }
       if (!relayBaseUrl && cfg.relayBaseUrl) {
         relayBaseUrl = String(cfg.relayBaseUrl).trim().replace(/\\/+$/, '');
         await chrome.storage.local.set({ relayBaseUrl }).catch(() => {});
@@ -3578,9 +3591,11 @@ async function getRelayConfig() {
     } catch (_e) {}
   }
 
+  const mergedCodes = Array.from(new Set([code, ...allCodes].filter(Boolean)));
   return {
     appEnabled: store.appEnabled !== false,
-    pairingCode: code,
+    pairingCode: code || mergedCodes[0] || '',
+    allPairingCodes: mergedCodes,
     relayBaseUrl: relayBaseUrl || DEFAULT_RELAY_BASE_URL,
     autoOtpSync: store.autoOtpSync !== false,
     lastOtpTs: Number(store.lastOtpTs || 0),
@@ -3675,11 +3690,15 @@ async function findTargetWebTab(preferPortal) {
   }
 }
 
-async function injectOtpIntoActiveTab(otpCode) {
+async function injectOtpIntoActiveTab(otpCode, autoSubmit) {
   const cleanOtp = String(otpCode || '').trim();
   if (!cleanOtp) return { ok: false, error: 'Empty OTP' };
 
-  const portalHits = await broadcastToPortalTabs({ type: 'EXT_FILL_OTP', otp: cleanOtp });
+  const portalHits = await broadcastToPortalTabs({
+    type: 'EXT_FILL_OTP',
+    otp: cleanOtp,
+    autoSubmit: autoSubmit !== false,
+  });
 
   try {
     const tab = await findTargetWebTab(false);
@@ -3887,35 +3906,50 @@ async function pollAndroidOtp() {
   isPollingNow = true;
   try {
     const cfg = await getRelayConfig();
-    if (!cfg.appEnabled || !cfg.autoOtpSync || !cfg.pairingCode) return { ok: true };
+    if (!cfg.appEnabled || !cfg.autoOtpSync || cfg.allPairingCodes.length === 0) return { ok: true };
 
-    const url = \`\${cfg.relayBaseUrl}/api/otp/latest?pairingCode=\${encodeURIComponent(cfg.pairingCode)}&since=\${cfg.lastOtpTs}\`;
-    const resp = await fetch(url, { cache: 'no-store' });
-    const ct = (resp.headers.get('content-type') || '').toLowerCase();
-    if (!resp.ok || !ct.includes('application/json')) {
-      const errMsg = ct.includes('text/html')
-        ? 'Relay URL redirected (use ais-pre URL)'
-        : \`Relay HTTP \${resp.status}\`;
-      await chrome.storage.local.set({ relayStatus: 'error', relayError: errMsg });
-      return { ok: false, error: errMsg };
+    const sinceBase = cfg.lastOtpTs > 0 ? cfg.lastOtpTs : Date.now() - 120000;
+    let latestMatched = null;
+    let matchedCode = cfg.pairingCode;
+
+    for (const code of cfg.allPairingCodes) {
+      const url = \`\${cfg.relayBaseUrl}/api/otp/latest?pairingCode=\${encodeURIComponent(code)}&since=\${sinceBase}\`;
+      const resp = await fetch(url, { cache: 'no-store' });
+      const ct = (resp.headers.get('content-type') || '').toLowerCase();
+      if (!resp.ok || !ct.includes('application/json')) {
+        const errMsg = ct.includes('text/html')
+          ? 'Relay URL redirected (use ais-pre URL)'
+          : \`Relay HTTP \${resp.status}\`;
+        await chrome.storage.local.set({ relayStatus: 'error', relayError: errMsg });
+        return { ok: false, error: errMsg };
+      }
+
+      const data = await resp.json();
+      await chrome.storage.local.set({ relayStatus: 'connected', relayError: '' });
+
+      if (data.ok && Array.isArray(data.messages) && data.messages.length > 0) {
+        const candidate = data.messages[0];
+        if (candidate && candidate.otpCode && (!candidate.id || candidate.id !== cfg.lastOtpId)) {
+          if (!latestMatched || Number(candidate.receivedAt || 0) >= Number(latestMatched.receivedAt || 0)) {
+            latestMatched = candidate;
+            matchedCode = code;
+          }
+        }
+      }
     }
 
-    const data = await resp.json();
-    await chrome.storage.local.set({ relayStatus: 'connected', relayError: '' });
-
-    if (!data.ok || !Array.isArray(data.messages) || data.messages.length === 0) {
+    if (!latestMatched) {
       return { ok: true };
     }
 
-    const latest = data.messages[0];
-    if (latest.id && latest.id === cfg.lastOtpId) return { ok: true };
-
-    const nextTs = Math.max(cfg.lastOtpTs, Number(latest.receivedAt || Date.now()));
+    const latest = latestMatched;
+    const nextTs = Math.max(sinceBase, Number(latest.receivedAt || Date.now()));
     const otpRecord = {
-      id: latest.id,
-      otpCode: latest.otpCode,
+      id: latest.id || \`otp-\${latest.otpCode}-\${nextTs}\`,
+      otpCode: String(latest.otpCode).trim(),
       sender: latest.sender || 'Android',
       kind: latest.kind || 'login',
+      pairingCode: matchedCode,
       receivedAt: nextTs,
     };
 
@@ -3925,7 +3959,7 @@ async function pollAndroidOtp() {
 
     await chrome.storage.local.set({
       lastOtpTs: nextTs,
-      lastOtpId: latest.id || '',
+      lastOtpId: otpRecord.id,
       lastReceivedOtp: otpRecord,
       otpHistory: nextHist,
     });
@@ -3942,21 +3976,21 @@ async function pollAndroidOtp() {
 
     await safeNotify(
       latest.kind === 'payment' ? 'Payment OTP Received' : 'Login OTP Received',
-      \`OTP \${latest.otpCode} from \${latest.sender || 'Android'} — Auto-filled!\`,
+      \`OTP \${otpRecord.otpCode} from \${otpRecord.sender} — Auto-filled on live page!\`,
       2
     );
 
-    await appendBgLog(\`OTP \${latest.otpCode} received (\${latest.sender || 'Android'}) & filled.\`);
-    await injectOtpIntoActiveTab(latest.otpCode);
+    await appendBgLog(\`OTP \${otpRecord.otpCode} received (\${otpRecord.sender}) & auto-filled.\`);
+    await injectOtpIntoActiveTab(otpRecord.otpCode, true);
 
     if (latest.id) {
       fetch(\`\${cfg.relayBaseUrl}/api/otp/ack\`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pairingCode: cfg.pairingCode, id: latest.id }),
+        body: JSON.stringify({ pairingCode: matchedCode, id: latest.id }),
       }).catch(() => {});
     }
-    return { ok: true, otpCode: latest.otpCode };
+    return { ok: true, otpCode: otpRecord.otpCode };
   } catch (err) {
     const errMsg = err?.message || 'Network error';
     try {
@@ -4021,9 +4055,78 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (existing && existing.id) {
         await chrome.tabs.update(existing.id, { active: true });
       } else {
-        await chrome.tabs.create({ url: 'https://payment.ivacbd.com/' });
+        await chrome.tabs.create({ url: 'https://appointment.ivacbd.com/signin' });
       }
       return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'HIT_LIVE_SIGNIN') {
+    return runMessageAsync(async () => {
+      const prof = msg.profile || null;
+      const pairCode = String(msg.pairingCode || prof?.androidPairingCode || '').trim().toUpperCase();
+      const prev = await chrome.storage.local.get(['allPairingCodes']);
+      const mergedCodes = Array.from(
+        new Set([...(Array.isArray(prev.allPairingCodes) ? prev.allPairingCodes : []), pairCode].filter(Boolean))
+      );
+      await chrome.storage.local.set({
+        appEnabled: true,
+        autoOtpSync: true,
+        ...(prof ? { activeProfile: prof } : {}),
+        ...(msg.profileId ? { activeProfileId: msg.profileId, lastSignInProfileId: msg.profileId } : {}),
+        ...(pairCode ? { pairingCode: pairCode } : {}),
+        ...(mergedCodes.length > 0 ? { allPairingCodes: mergedCodes } : {}),
+      });
+      startFastPoll();
+
+      const tabs = await chrome.tabs.query({});
+      let targetTab =
+        tabs.find((t) => t.id && t.url && t.url.includes('appointment.ivacbd.com')) ||
+        tabs.find((t) => t.id && t.url && t.url.includes('ivacbd.com')) ||
+        null;
+
+      let newlyCreated = false;
+      if (targetTab && targetTab.id) {
+        await chrome.tabs.update(targetTab.id, { active: true });
+        if (targetTab.windowId) {
+          await chrome.windows.update(targetTab.windowId, { focused: true }).catch(() => {});
+        }
+      } else {
+        targetTab = await chrome.tabs.create({ url: 'https://appointment.ivacbd.com/signin', active: true });
+        newlyCreated = true;
+      }
+
+      if (!targetTab?.id) {
+        return { ok: false, error: 'Could not open appointment.ivacbd.com/signin tab' };
+      }
+
+      if (newlyCreated || targetTab.status !== 'complete') {
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            try { chrome.tabs.onUpdated.removeListener(onUpd); } catch (_e) {}
+            resolve(null);
+          }, 9000);
+          function onUpd(tid, info) {
+            if (tid === targetTab.id && info.status === 'complete') {
+              clearTimeout(timer);
+              try { chrome.tabs.onUpdated.removeListener(onUpd); } catch (_e) {}
+              setTimeout(resolve, 450);
+            }
+          }
+          try {
+            chrome.tabs.onUpdated.addListener(onUpd);
+          } catch (_e) {
+            clearTimeout(timer);
+            setTimeout(resolve, 1200);
+          }
+        });
+      }
+
+      const res = await sendToTabWithAutoInject(targetTab.id, {
+        type: 'EXT_HIT_SIGNIN',
+        profile: prof,
+      });
+      return { ok: true, tabId: targetTab.id, ...(res || {}) };
     }, sendResponse);
   }
 
@@ -4106,7 +4209,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === 'FILL_OTP_ACTIVE_TAB') {
-    return runMessageAsync(() => injectOtpIntoActiveTab(msg.otpCode), sendResponse);
+    return runMessageAsync(async () => {
+      const cleanOtp = String(msg.otpCode || '').trim();
+      if (cleanOtp) {
+        const ts = Date.now();
+        await chrome.storage.local
+          .set({
+            lastReceivedOtp: {
+              id: \`manual-\${cleanOtp}-\${ts}\`,
+              otpCode: cleanOtp,
+              sender: 'Extension',
+              kind: 'login',
+              receivedAt: ts,
+            },
+          })
+          .catch(() => {});
+      }
+      return injectOtpIntoActiveTab(cleanOtp, msg.autoSubmit !== false);
+    }, sendResponse);
   }
 
   if (msg.type === 'FILL_PIN_ACTIVE_TAB') {
@@ -4138,9 +4258,29 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return runMessageAsync(async () => {
       await broadcastToPortalTabs({
         type: 'EXT_SETTINGS_UPDATED',
-        autoFillOnLoad: Boolean(msg.autoFillOnLoad),
+        autoFillOnLoad: msg.autoFillOnLoad !== false,
+        autoAdvanceSteps: msg.autoAdvanceSteps !== false,
         showFloatingHud: msg.showFloatingHud !== false,
       });
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'REPORT_LIVE_STEP') {
+    return runMessageAsync(async () => {
+      const ts = Date.now();
+      const stepEvent = {
+        id: \`step-\${ts}-\${Math.random().toString(36).slice(2, 6)}\`,
+        step: String(msg.step || 'auto'),
+        detailEn: String(msg.detailEn || ''),
+        detailBn: String(msg.detailBn || msg.detailEn || ''),
+        level: msg.level || 'info',
+        ts,
+      };
+      await chrome.storage.local.set({ liveStepEvent: stepEvent }).catch(() => {});
+      if (stepEvent.detailEn) {
+        await appendBgLog(stepEvent.detailEn);
+      }
       return { ok: true };
     }, sendResponse);
   }
@@ -4159,9 +4299,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'SLOT_FOUND') {
     return runMessageAsync(async () => {
       updateBadge('hit');
+      const s = await chrome.storage.local.get(['telegramConfig', 'activeProfile']);
+      const ts = Date.now();
       await chrome.storage.local.set({
         ivacState: 'paused',
         stageLabel: \`Slot Found: \${msg.date || 'Available'}\`,
+        liveSlotFoundEvent: {
+          id: \`slot-\${ts}-\${Math.random().toString(36).slice(2, 6)}\`,
+          profileId: s.activeProfile?.id || '',
+          date: String(msg.date || 'Available'),
+          ts,
+        },
       });
       await safeNotify(
         'Appointment Slot Found!',
@@ -4169,7 +4317,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         2
       );
       await appendBgLog(\`SLOT FOUND: \${msg.date || 'Available'} — Paused for payment!\`);
-      const s = await chrome.storage.local.get(['telegramConfig', 'activeProfile']);
       if (s.telegramConfig?.enabled) {
         await sendTelegramAlert(
           s.telegramConfig,
@@ -4177,6 +4324,127 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         );
       }
       return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'REPORT_LIVE_DATE_SERVER_STATUS' && msg.status) {
+    return runMessageAsync(async () => {
+      const prevStore = await chrome.storage.local.get(['liveDateServerStatus']);
+      const prevOpen = Boolean(prevStore.liveDateServerStatus?.serverOpen);
+      const nextStatus = {
+        source: 'live_ivac_tab',
+        reachable: msg.status.reachable !== false,
+        serverOpen: Boolean(msg.status.serverOpen) && Array.isArray(msg.status.availableDates) && msg.status.availableDates.length > 0,
+        liveStatus: msg.status.liveStatus || 'no_slots_yet',
+        availableDates: Array.isArray(msg.status.availableDates) ? msg.status.availableDates.slice(0, 20) : [],
+        portalUrl: String(msg.status.portalUrl || 'https://appointment.ivacbd.com/'),
+        httpStatus: Number(msg.status.httpStatus || 200),
+        latencyMs: Number(msg.status.latencyMs || 0),
+        checkedAt: Date.now(),
+        noteEn: String(msg.status.noteEn || ''),
+        noteBn: String(msg.status.noteBn || msg.status.noteEn || ''),
+      };
+      await chrome.storage.local.set({ liveDateServerStatus: nextStatus });
+
+      if (nextStatus.serverOpen && !prevOpen) {
+        updateBadge('open');
+        await safeNotify(
+          'Live Date Server OPEN!',
+          \`\${nextStatus.availableDates.length} real date(s) opened on \${nextStatus.portalUrl}: \${nextStatus.availableDates.slice(0, 3).join(', ')}\`,
+          2
+        );
+        await appendBgLog(\`LIVE DATE SERVER OPEN (\${nextStatus.availableDates.length} dates): \${nextStatus.availableDates.slice(0, 4).join(', ')}\`);
+      } else if (!nextStatus.serverOpen && prevOpen) {
+        const s = await chrome.storage.local.get(['appEnabled', 'ivacState']);
+        updateBadge(s.appEnabled === false ? 'off' : s.ivacState || 'idle');
+      }
+      return { ok: true, status: nextStatus };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'CHECK_LIVE_DATE_SERVER') {
+    return runMessageAsync(async () => {
+      const tabs = await chrome.tabs.query({});
+      const ivacTabs = tabs.filter((t) => t.id && t.url && (t.url.includes('ivacbd.com') || t.url.includes('indianvisa-bangladesh.nic.in')));
+
+      if (ivacTabs.length > 0) {
+        for (const tab of ivacTabs) {
+          const res = await sendToTabWithAutoInject(tab.id, { type: 'EXT_SCAN_DATE_SERVER' });
+          if (res && res.ok && res.status) {
+            const prevStore = await chrome.storage.local.get(['liveDateServerStatus']);
+            const prevOpen = Boolean(prevStore.liveDateServerStatus?.serverOpen);
+            const nextStatus = {
+              source: 'live_ivac_tab',
+              reachable: true,
+              serverOpen: Boolean(res.status.serverOpen) && Array.isArray(res.status.availableDates) && res.status.availableDates.length > 0,
+              liveStatus: res.status.liveStatus || 'no_slots_yet',
+              availableDates: Array.isArray(res.status.availableDates) ? res.status.availableDates.slice(0, 20) : [],
+              portalUrl: tab.url || res.status.portalUrl || 'https://appointment.ivacbd.com/',
+              httpStatus: 200,
+              latencyMs: Number(res.status.latencyMs || 0),
+              checkedAt: Date.now(),
+              noteEn: String(res.status.noteEn || ''),
+              noteBn: String(res.status.noteBn || res.status.noteEn || ''),
+            };
+            await chrome.storage.local.set({ liveDateServerStatus: nextStatus });
+            if (nextStatus.serverOpen && !prevOpen) {
+              updateBadge('open');
+              await safeNotify(
+                'Live Date Server OPEN!',
+                \`\${nextStatus.availableDates.length} real date(s) opened on IVAC portal!\`,
+                2
+              );
+            }
+            return { ok: true, status: nextStatus };
+          }
+        }
+      }
+
+      // No active IVAC tab: perform direct live HTTP probe from Chrome
+      const probeUrl = 'https://appointment.ivacbd.com/signin';
+      const t0 = Date.now();
+      try {
+        const resp = await fetch(probeUrl, { method: 'GET', cache: 'no-store' });
+        const latencyMs = Math.max(1, Date.now() - t0);
+        const httpStatus = resp.status;
+        const isCf = httpStatus === 403 || httpStatus === 429 || httpStatus === 503;
+        const nextStatus = {
+          source: 'live_probe',
+          reachable: httpStatus > 0 && httpStatus < 500,
+          serverOpen: false,
+          liveStatus: isCf ? 'cloudflare_or_busy' : httpStatus >= 200 && httpStatus < 400 ? 'open_ivac_tab' : 'offline',
+          availableDates: [],
+          portalUrl: probeUrl,
+          httpStatus,
+          latencyMs,
+          checkedAt: Date.now(),
+          noteEn: isCf
+            ? \`Live IVAC server HTTP \${httpStatus} (\${latencyMs}ms · Cloudflare/Busy). Open & sign in on appointment.ivacbd.com to monitor real date release live.\`
+            : \`Live IVAC portal reachable (HTTP \${httpStatus}, \${latencyMs}ms). Open & sign in on appointment.ivacbd.com so the extension triggers Date Open Signal the moment real dates appear.\`,
+          noteBn: isCf
+            ? \`লাইভ IVAC সার্ভার HTTP \${httpStatus} (\${latencyMs}ms · Cloudflare/ব্যস্ত)। আসল ডেট ছাড়া মাত্র সিগনাল পেতে ক্রোমে appointment.ivacbd.com লগইন করে খোলা রাখুন।\`
+            : \`লাইভ IVAC পোর্টাল অনলাইন (HTTP \${httpStatus}, \${latencyMs}ms)। ডেট ছাড়া মাত্র এক্সটেনশনে ওপেন সিগনাল পেতে appointment.ivacbd.com লগইন করে খোলা রাখুন।\`,
+        };
+        await chrome.storage.local.set({ liveDateServerStatus: nextStatus });
+        return { ok: true, status: nextStatus };
+      } catch (err) {
+        const latencyMs = Math.max(1, Date.now() - t0);
+        const nextStatus = {
+          source: 'live_probe',
+          reachable: false,
+          serverOpen: false,
+          liveStatus: 'offline',
+          availableDates: [],
+          portalUrl: probeUrl,
+          httpStatus: 0,
+          latencyMs,
+          checkedAt: Date.now(),
+          noteEn: \`Could not reach appointment.ivacbd.com (\${err?.message || 'network error'}). No dates open.\`,
+          noteBn: \`appointment.ivacbd.com সার্ভারে সংযোগ পাওয়া যায়নি (\${err?.message || 'নেটওয়ার্ক সমস্যা'})। কোনো ডেট ওপেন নেই।\`,
+        };
+        await chrome.storage.local.set({ liveDateServerStatus: nextStatus });
+        return { ok: true, status: nextStatus };
+      }
     }, sendResponse);
   }
 
@@ -4189,7 +4457,8 @@ ensureAlarmAndFastPoll().catch(() => {});
 }
 
 export function getExtensionContentJs(): string {
-  return `// Slot Master Pro 3.26.0 Content Script (IVAC & Bangladesh Payment Gateways)
+  return `// Slot Master Pro 3.26.0 Live Auto-Fill, Auto-Login, Auto-OTP & Multi-Step Content Script
+// Works on appointment.ivacbd.com/signin, payment.ivacbd.com, indianvisa-bangladesh.nic.in & BD Payment Gateways
 (function () {
   if (window.__SLOT_MASTER_PRO_LOADED__) return;
   window.__SLOT_MASTER_PRO_LOADED__ = true;
@@ -4202,12 +4471,22 @@ export function getExtensionContentJs(): string {
   let contextAlive = true;
   let appEnabled = true;
   let showFloatingHud = true;
-  let autoFillOnLoad = false;
+  let autoFillOnLoad = true;
+  let autoAdvanceSteps = true;
   let currentState = 'idle';
   let activeProfile = null;
+  let activePairingCode = '';
   let pendingOtp = null;
   let pendingOtpExpiresAt = 0;
+  let lastSubmittedOtp = '';
+  let lastUsedOtpId = '';
+  let lastAdvanceAt = 0;
+  let lastAdvanceSig = '';
+  let lastCaptchaNoticeAt = 0;
+  let lastHudHint = 'Initializing...';
   let checkTimer = null;
+  let autoFlowTimer = null;
+  let mutationDebounceTimer = null;
   let hudRefs = null;
   let hudHost = null;
   let hudFlashTimer = null;
@@ -4222,21 +4501,33 @@ export function getExtensionContentJs(): string {
     }
   }
 
+  function setHudHint(text) {
+    lastHudHint = String(text || '');
+    if (hudRefs?.hint) {
+      hudRefs.hint.textContent = lastHudHint;
+    }
+  }
+
   function teardownDeadContext() {
     contextAlive = false;
     stopLoop();
+    if (autoFlowTimer) {
+      clearInterval(autoFlowTimer);
+      autoFlowTimer = null;
+    }
+    if (mutationDebounceTimer) {
+      clearTimeout(mutationDebounceTimer);
+      mutationDebounceTimer = null;
+    }
     try {
       if (observer) {
         observer.disconnect();
         observer = null;
       }
     } catch (_e) {}
-    if (hudRefs?.status) {
-      hudRefs.status.textContent = 'RELOAD TAB';
-    }
-    if (hudRefs?.dot) {
-      hudRefs.dot.style.background = '#f59e0b';
-    }
+    if (hudRefs?.status) hudRefs.status.textContent = 'RELOAD TAB';
+    if (hudRefs?.dot) hudRefs.dot.style.background = '#f59e0b';
+    setHudHint('Extension updated — reload this tab (F5)');
   }
 
   async function safeStorageGet(keys) {
@@ -4303,61 +4594,344 @@ export function getExtensionContentJs(): string {
     }
   }
 
+  function reportLiveStep(step, detailEn, detailBn, level) {
+    safeSendMessage({
+      type: 'REPORT_LIVE_STEP',
+      step,
+      detailEn,
+      detailBn,
+      level: level || 'info',
+    });
+  }
+
   function setNativeValue(el, value) {
     if (!el) return;
+    const strVal = String(value ?? '');
+    try {
+      el.focus({ preventScroll: true });
+    } catch (_e) {}
     const proto = Object.getPrototypeOf(el);
     const desc =
       Object.getOwnPropertyDescriptor(proto, 'value') ||
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value') ||
-      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
-    if (desc && desc.set) desc.set.call(el, value);
-    else el.value = value;
-    el.dispatchEvent(new Event('input', { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value') ||
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+    if (desc && desc.set) desc.set.call(el, strVal);
+    else el.value = strVal;
+    try {
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, data: strVal, inputType: 'insertText' }));
+    } catch (_e) {
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
     el.dispatchEvent(new Event('change', { bubbles: true }));
     el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+    try {
+      el.dispatchEvent(new Event('blur', { bubbles: true }));
+    } catch (_e) {}
     el.style.outline = '2px solid #10b981';
     setTimeout(() => { el.style.outline = ''; }, 2400);
   }
 
   function isVisible(el) {
     if (!el || el.disabled || el.readOnly) return false;
+    if (el.type === 'hidden') return false;
+    if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
     const style = window.getComputedStyle(el);
-    return style.display !== 'none' && style.visibility !== 'hidden' && el.offsetParent !== null;
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
   }
 
-  function fillOtpInDocument(rawOtp) {
-    const cleanOtp = String(rawOtp || '').trim();
-    if (!cleanOtp) return false;
+  function getFieldContext(el) {
+    if (!el) return '';
+    const parts = [
+      el.name || '',
+      el.id || '',
+      el.placeholder || '',
+      el.type || '',
+      el.getAttribute('aria-label') || '',
+      el.getAttribute('autocomplete') || '',
+      el.getAttribute('inputmode') || '',
+      el.getAttribute('data-field') || '',
+      el.getAttribute('data-testid') || '',
+    ];
+    try {
+      if (el.labels && el.labels.length > 0) {
+        for (const l of Array.from(el.labels)) {
+          if (l && l.textContent) parts.push(l.textContent);
+        }
+      }
+      if (el.id) {
+        const lbl = document.querySelector(\`label[for="\${CSS.escape(el.id)}"]\`);
+        if (lbl && lbl.textContent) parts.push(lbl.textContent);
+      }
+      const ariaBy = el.getAttribute('aria-labelledby');
+      if (ariaBy) {
+        ariaBy.split(/\\s+/).forEach((refId) => {
+          const refEl = document.getElementById(refId);
+          if (refEl && refEl.textContent) parts.push(refEl.textContent);
+        });
+      }
+      const closestLabel = el.closest('label');
+      if (closestLabel && closestLabel.textContent) parts.push(closestLabel.textContent);
 
-    const singleBoxes = Array.from(document.querySelectorAll('input[maxlength="1"]')).filter(isVisible);
+      // Walk UP up to 4 ancestor wrappers (for React/Next.js/Tailwind/MUI/Vue forms)
+      // Stop before crossing into a container holding multiple distinct fields.
+      let parent = el.parentElement;
+      for (let depth = 0; depth < 4 && parent && parent.tagName !== 'FORM' && parent.tagName !== 'BODY'; depth++) {
+        const fieldCount = parent.querySelectorAll('input:not([type="hidden"]), select, textarea, [role="combobox"]').length;
+        if (fieldCount > 2) break;
+        const lbls = parent.querySelectorAll('label, .form-label, .control-label, [class*="label" i], legend, span, p');
+        for (const node of Array.from(lbls)) {
+          if (node.contains(el)) continue;
+          const t = String(node.textContent || '').trim();
+          if (t && t.length <= 75) parts.push(t);
+        }
+        const prev = parent.previousElementSibling;
+        if (prev && (prev.tagName === 'LABEL' || prev.tagName === 'SPAN' || prev.tagName === 'P' || prev.tagName === 'DIV')) {
+          const pt = String(prev.textContent || '').trim();
+          if (pt && pt.length <= 75 && !prev.querySelector('input,select,textarea')) {
+            parts.push(pt);
+          }
+        }
+        parent = parent.parentElement;
+      }
+
+      const prevSib = el.previousElementSibling;
+      if (prevSib && prevSib.textContent && prevSib.textContent.length <= 75) {
+        parts.push(prevSib.textContent);
+      }
+    } catch (_e) {}
+    return parts.join(' ').replace(/\\s+/g, ' ').trim().toLowerCase();
+  }
+
+  function hasBdPhonePrefix(el) {
+    try {
+      let node = el?.parentElement;
+      for (let i = 0; i < 2 && node; i++) {
+        const txt = String(node.textContent || '').replace(/\\s+/g, '');
+        if (txt.includes('+880') || txt.startsWith('880')) return true;
+        node = node.parentElement;
+      }
+    } catch (_e) {}
+    return false;
+  }
+
+  function hasUnsolvedCaptcha() {
+    const turnstile = document.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [data-sitekey]');
+    if (turnstile && document.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile')) {
+      const resp = document.querySelector('input[name="cf-turnstile-response"]');
+      if (!resp || !String(resp.value || '').trim()) return true;
+    }
+    const recaptcha = document.querySelector('iframe[src*="recaptcha/api2/anchor"], .g-recaptcha');
+    if (recaptcha) {
+      const resp = document.querySelector('textarea[name="g-recaptcha-response"]');
+      if (!resp || !String(resp.value || '').trim()) return true;
+    }
+    const hcaptcha = document.querySelector('iframe[src*="hcaptcha.com"], .h-captcha');
+    if (hcaptcha) {
+      const resp = document.querySelector('textarea[name="h-captcha-response"]');
+      if (!resp || !String(resp.value || '').trim()) return true;
+    }
+    return false;
+  }
+
+  function findOtpInputs() {
+    // 1. Multi-box OTP inputs (4-8 single-char inputs)
+    const singleBoxes = Array.from(
+      document.querySelectorAll('input[maxlength="1"], input[aria-label*="digit" i], input[data-testid*="otp" i]')
+    ).filter((el) => isVisible(el) && el.type !== 'checkbox' && el.type !== 'radio');
     if (singleBoxes.length >= 4 && singleBoxes.length <= 8) {
-      cleanOtp.split('').forEach((ch, idx) => {
-        if (singleBoxes[idx]) setNativeValue(singleBoxes[idx], ch);
-      });
-      return true;
+      return { kind: 'boxes', inputs: singleBoxes };
     }
 
+    // 2. Modern Radix/Shadcn input-otp or explicit OTP attributes
     const selectors = [
+      'input[data-input-otp="true"]',
+      'input[data-input-otp]',
       'input[autocomplete="one-time-code"]',
       'input[name*="otp" i]',
       'input[id*="otp" i]',
       'input[placeholder*="otp" i]',
       'input[name*="verification" i]',
       'input[id*="verification" i]',
+      'input[placeholder*="verification" i]',
+      'input[placeholder*="passcode" i]',
+      'input[name*="passcode" i]',
+      'input[placeholder*="enter code" i]',
+      'input[placeholder*="6-digit" i]',
+      'input[placeholder*="6 digit" i]',
       'input[placeholder*="code" i]',
       'input[name*="code" i]',
+      'input[inputmode="numeric"][maxlength="6"]',
+      'input[inputmode="numeric"][maxlength="4"]',
       'input[type="tel"][maxlength="6"]',
       'input[type="number"][maxlength="6"]',
     ];
     for (const sel of selectors) {
-      const input = Array.from(document.querySelectorAll(sel)).find(isVisible);
-      if (input) {
-        input.focus();
-        setNativeValue(input, cleanOtp);
-        return true;
+      const input = Array.from(document.querySelectorAll(sel)).find((el) => {
+        if (!el || el.disabled || el.readOnly) return false;
+        // input-otp often keeps opacity 0 but remains interactive inside container
+        const isInputOtp = el.hasAttribute('data-input-otp');
+        if (!isInputOtp && !isVisible(el)) return false;
+        const ctx = getFieldContext(el);
+        return (
+          !ctx.includes('postal') &&
+          !ctx.includes('zip') &&
+          !ctx.includes('country') &&
+          !ctx.includes('coupon') &&
+          !ctx.includes('captcha')
+        );
+      });
+      if (input) return { kind: 'single', inputs: [input] };
+    }
+
+    // 3. Fallback: label-based OTP field match
+    const allInputs = Array.from(
+      document.querySelectorAll('input[type="text"], input[type="tel"], input[type="number"], input:not([type])')
+    ).filter(isVisible);
+    for (const el of allInputs) {
+      const ctx = getFieldContext(el);
+      if (
+        (ctx.includes('otp') ||
+          ctx.includes('one time') ||
+          ctx.includes('one-time') ||
+          ctx.includes('verification code') ||
+          ctx.includes('verify code') ||
+          ctx.includes('enter code') ||
+          ctx.includes('sms code') ||
+          ctx.includes('ওটিপি') ||
+          ctx.includes('কোড')) &&
+        !ctx.includes('postal') &&
+        !ctx.includes('zip') &&
+        !ctx.includes('captcha')
+      ) {
+        return { kind: 'single', inputs: [el] };
       }
     }
-    return false;
+    return null;
+  }
+
+  function hasEmptyOtpField() {
+    const found = findOtpInputs();
+    if (!found) return false;
+    return found.inputs.some((el) => !String(el.value || '').trim());
+  }
+
+  function findActionButton(positiveKeywords) {
+    const negativeKeywords = [
+      'cancel',
+      'back',
+      'previous',
+      'logout',
+      'log out',
+      'sign out',
+      'sign up',
+      'signup',
+      'register',
+      'create account',
+      'forgot',
+      'reset',
+      'clear',
+      'delete',
+      'remove',
+      'resend',
+      'close',
+      'edit',
+    ];
+    const candidates = Array.from(
+      document.querySelectorAll('button, input[type="submit"], input[type="button"], a.btn, [role="button"]')
+    ).filter((el) => {
+      if (!isVisible(el)) return false;
+      if (el.closest('#slot-master-pro-hud')) return false;
+      return true;
+    });
+
+    for (const kw of positiveKeywords) {
+      for (const btn of candidates) {
+        const txt = String(btn.innerText || btn.textContent || btn.value || btn.getAttribute('aria-label') || '')
+          .replace(/\\s+/g, ' ')
+          .trim()
+          .toLowerCase();
+        if (!txt || txt.length > 60) continue;
+        if (negativeKeywords.some((neg) => txt.includes(neg))) continue;
+        if (txt === kw || txt.includes(kw)) return { btn, label: txt };
+      }
+    }
+    return null;
+  }
+
+  function tryClickOtpSubmit(cleanOtp) {
+    if (!appEnabled || !autoAdvanceSteps) return false;
+    if (activeProfile && activeProfile.autoFillOtp === false) return false;
+    if (cleanOtp && lastSubmittedOtp === cleanOtp) return false;
+    if (hasUnsolvedCaptcha()) {
+      flashHud('SOLVE CAPTCHA');
+      setHudHint('OTP filled — solve Captcha to auto-verify');
+      return false;
+    }
+
+    const target = findActionButton([
+      'verify otp',
+      'submit otp',
+      'confirm otp',
+      'verify & sign in',
+      'verify & login',
+      'verify & continue',
+      'verify',
+      'sign in',
+      'signin',
+      'log in',
+      'login',
+      'confirm',
+      'submit',
+      'proceed',
+      'continue',
+      'next',
+    ]);
+    if (!target) return false;
+
+    lastSubmittedOtp = cleanOtp || 'submitted';
+    lastAdvanceAt = Date.now();
+    setTimeout(() => {
+      try {
+        target.btn.click();
+        flashHud('OTP VERIFY');
+        setHudHint(\`OTP filled · clicked "\${target.label}"\`);
+        reportLiveStep(
+          'otp_submit',
+          \`Auto-filled OTP and clicked "\${target.label}".\`,
+          \`OTP অটো-ফিলাপ করে "\${target.label}" বাটনে ক্লিক করা হয়েছে।\`,
+          'otp'
+        );
+      } catch (_e) {}
+    }, 320);
+    return true;
+  }
+
+  function fillOtpInDocument(rawOtp, allowAutoSubmit) {
+    const cleanOtp = String(rawOtp || '').trim();
+    if (!cleanOtp) return false;
+
+    const found = findOtpInputs();
+    if (!found) return false;
+
+    if (found.kind === 'boxes') {
+      cleanOtp.split('').forEach((ch, idx) => {
+        if (found.inputs[idx]) setNativeValue(found.inputs[idx], ch);
+      });
+    } else {
+      setNativeValue(found.inputs[0], cleanOtp);
+    }
+
+    flashHud('OTP OK');
+    setHudHint(\`Filled OTP \${cleanOtp}\`);
+    if (allowAutoSubmit !== false) {
+      tryClickOtpSubmit(cleanOtp);
+    }
+    return true;
   }
 
   function selectBestOption(selectEl, keywords) {
@@ -4365,13 +4939,23 @@ export function getExtensionContentJs(): string {
     const cleanKeys = keywords
       .filter(Boolean)
       .map((k) => String(k).toLowerCase().trim())
-      .filter((k) => k.length >= 3);
+      .filter((k) => k.length >= 2);
     if (cleanKeys.length === 0) return false;
 
+    const curOpt = selectEl.options[selectEl.selectedIndex];
+    if (curOpt && curOpt.value) {
+      const curText = (curOpt.textContent || '').toLowerCase();
+      const curVal = (curOpt.value || '').toLowerCase();
+      if (!curText.includes('select') && cleanKeys.some((k) => curText.includes(k) || curVal.includes(k))) {
+        return false;
+      }
+    }
+
     for (const opt of Array.from(selectEl.options)) {
-      const text = (opt.textContent || '').toLowerCase();
-      const val = (opt.value || '').toLowerCase();
-      if (!val || text.includes('select')) continue;
+      if (opt.disabled) continue;
+      const text = (opt.textContent || '').toLowerCase().trim();
+      const val = (opt.value || '').toLowerCase().trim();
+      if (!val || text.includes('select') || text.includes('choose')) continue;
       if (cleanKeys.some((k) => text.includes(k) || val.includes(k))) {
         setNativeValue(selectEl, opt.value);
         return true;
@@ -4380,48 +4964,290 @@ export function getExtensionContentJs(): string {
     return false;
   }
 
-  function fillProfileFields(profile) {
-    if (!profile) return 0;
-    let filled = 0;
+  function trySelectCustomDropdowns(profile) {
+    if (!profile || profile.autoSelectMission === false) return 0;
+    let changed = 0;
+    const combos = Array.from(
+      document.querySelectorAll('button[role="combobox"], [aria-haspopup="listbox"], .vs__dropdown-toggle, .ant-select-selector, .MuiSelect-select')
+    ).filter((el) => isVisible(el) && !el.closest('#slot-master-pro-hud'));
 
-    const selects = Array.from(document.querySelectorAll('select')).filter(isVisible);
-    for (const sel of selects) {
-      const hint = \`\${sel.name || ''} \${sel.id || ''} \${sel.getAttribute('aria-label') || ''}\`.toLowerCase();
-      const firstOpt = (sel.options[0]?.textContent || '').toLowerCase();
-      const ctx = \`\${hint} \${firstOpt}\`;
+    for (const combo of combos) {
+      const triedAt = Number(combo.getAttribute('data-sm-tried') || 0);
+      if (Date.now() - triedAt < 4000) continue;
 
-      if (ctx.includes('mission') || ctx.includes('high_com')) {
-        if (selectBestOption(sel, [profile.missionName, profile.missionId])) filled++;
+      const curTxt = String(combo.textContent || '').trim().toLowerCase();
+      const ctx = \`\${getFieldContext(combo)} \${curTxt}\`;
+      let keywords = [];
+
+      if (ctx.includes('mission') || ctx.includes('high com')) {
+        keywords = [profile.missionName, profile.missionId];
       } else if (ctx.includes('ivac') || ctx.includes('center') || ctx.includes('centre')) {
-        const centerClean = String(profile.centerName || '').replace(/ivac/i, '').trim();
-        if (selectBestOption(sel, [profile.centerName, centerClean, profile.centerId, profile.missionId])) filled++;
-      } else if (ctx.includes('visa') || ctx.includes('type') || ctx.includes('category')) {
-        if (selectBestOption(sel, [profile.visaCategory])) filled++;
+        const cleanCenter = String(profile.centerName || '').replace(/ivac/i, '').trim();
+        keywords = [profile.centerName, cleanCenter, profile.centerId, profile.missionId];
+      } else if (ctx.includes('visa') || ctx.includes('category')) {
+        keywords = [
+          profile.visaCategory,
+          ...String(profile.visaCategory || '')
+            .split(/[/()\\-,]+/)
+            .map((s) => s.trim())
+            .filter((s) => s.length >= 3),
+        ];
+      }
+      const cleanKeys = keywords.filter(Boolean).map((k) => String(k).toLowerCase().trim()).filter((k) => k.length >= 2);
+      if (cleanKeys.length === 0) continue;
+      if (!curTxt.includes('select') && !curTxt.includes('choose') && cleanKeys.some((k) => curTxt.includes(k))) {
+        continue;
+      }
+
+      combo.setAttribute('data-sm-tried', String(Date.now()));
+      try {
+        combo.click();
+        setTimeout(() => {
+          const opts = Array.from(
+            document.querySelectorAll('[role="option"], .vs__dropdown-option, .ant-select-item-option, [data-radix-collection-item]')
+          ).filter(isVisible);
+          for (const opt of opts) {
+            const ot = String(opt.textContent || '').trim().toLowerCase();
+            if (ot && cleanKeys.some((k) => ot.includes(k))) {
+              opt.click();
+              break;
+            }
+          }
+        }, 180);
+        changed++;
+      } catch (_e) {}
+    }
+    return changed;
+  }
+
+  function formatDobForInput(el, isoDob) {
+    const clean = String(isoDob || '').trim();
+    if (!clean) return '';
+    if (el.type === 'date') return clean;
+    const m = clean.match(/^(\\d{4})-(\\d{2})-(\\d{2})$/);
+    if (!m) return clean;
+    const ctx = getFieldContext(el);
+    if (ctx.includes('dd/mm/yyyy') || ctx.includes('dd-mm-yyyy')) {
+      return ctx.includes('dd-mm-yyyy') ? \`\${m[3]}-\${m[2]}-\${m[1]}\` : \`\${m[3]}/\${m[2]}/\${m[1]}\`;
+    }
+    return clean;
+  }
+
+  function normalizePhoneForInput(el, phone) {
+    const digits = String(phone || '').replace(/\\D/g, '');
+    if (!digits) return '';
+    const maxLen = Number(el.getAttribute('maxlength') || 0);
+    const hasPrefix = hasBdPhonePrefix(el);
+    const ctx = getFieldContext(el);
+    const placeholderStarts1 = /^1[3-9]/.test(String(el.placeholder || '').replace(/\\D/g, ''));
+
+    if ((hasPrefix || maxLen === 10 || placeholderStarts1) && digits.startsWith('01') && digits.length === 11) {
+      return digits.slice(1);
+    }
+    if ((hasPrefix || maxLen === 10 || placeholderStarts1) && digits.startsWith('8801') && digits.length === 13) {
+      return digits.slice(3);
+    }
+    if (digits.startsWith('8801') && (!maxLen || maxLen <= 11) && !ctx.includes('+880')) {
+      return digits.slice(2);
+    }
+    return digits;
+  }
+
+  function selectPaymentProviderOnPage(profile) {
+    if (!profile || !profile.paymentProvider) return false;
+    const prov = String(profile.paymentProvider).toLowerCase();
+    const keyMap = {
+      bkash: ['bkash', 'b-kash'],
+      nagad: ['nagad'],
+      rocket: ['rocket', 'dbbl'],
+      upay: ['upay'],
+      card: ['visa', 'mastercard', 'debit', 'credit', 'card'],
+    };
+    const keys = keyMap[prov] || [prov];
+
+    const radios = Array.from(document.querySelectorAll('input[type="radio"]')).filter((r) => !r.disabled);
+    for (const r of radios) {
+      const ctx = \`\${getFieldContext(r)} \${r.value || ''}\`.toLowerCase();
+      if (keys.some((k) => ctx.includes(k))) {
+        if (!r.checked) {
+          r.click();
+          r.dispatchEvent(new Event('change', { bubbles: true }));
+          return true;
+        }
+        return false;
       }
     }
 
-    const fieldRules = [
-      { value: profile.bgdrNo, selectors: ['input[name*="webfile" i]', 'input[id*="webfile" i]', 'input[placeholder*="BGDR" i]', 'input[name*="bgdr" i]'] },
-      { value: profile.applicantName, selectors: ['input[name*="full_name" i]', 'input[name*="applicant" i]', 'input[id*="name" i]', 'input[placeholder*="Full Name" i]'] },
-      { value: profile.passportNo, selectors: ['input[name*="passport" i]', 'input[id*="passport" i]', 'input[placeholder*="passport" i]'] },
-      { value: profile.dateOfBirth, selectors: ['input[name*="dob" i]', 'input[name*="birth" i]', 'input[id*="dob" i]', 'input[id*="birth" i]', 'input[type="date"]'] },
-      { value: profile.email, selectors: ['input[type="email"]', 'input[name*="email" i]', 'input[id*="email" i]'] },
-      { value: profile.phone, selectors: ['input[type="tel"]', 'input[name*="mobile" i]', 'input[name*="phone" i]', 'input[id*="mobile" i]'] },
-    ];
+    const payCards = Array.from(
+      document.querySelectorAll('[data-payment], [data-gateway], .payment-method, .gateway-card, button, label')
+    ).filter((el) => isVisible(el) && !el.closest('#slot-master-pro-hud'));
+    for (const card of payCards) {
+      const text = \`\${card.textContent || ''} \${card.getAttribute('data-payment') || ''} \${card.getAttribute('data-gateway') || ''}\`.toLowerCase();
+      const imgAlt = (card.querySelector('img')?.alt || '').toLowerCase();
+      const combined = \`\${text} \${imgAlt}\`;
+      if (combined.length < 80 && keys.some((k) => combined.includes(k))) {
+        if (!card.classList.contains('active') && !card.classList.contains('selected')) {
+          card.click();
+          return true;
+        }
+      }
+    }
+    return false;
+  }
 
-    for (const rule of fieldRules) {
-      if (!rule.value) continue;
-      for (const sel of rule.selectors) {
-        const el = Array.from(document.querySelectorAll(sel)).find(isVisible);
-        if (el && !el.value) {
-          setNativeValue(el, String(rule.value));
+  function fillProfileFields(profile) {
+    if (!profile) return { filled: 0, missingPassword: false };
+    let filled = 0;
+    let missingPassword = false;
+
+    // 1. Cascading <select> dropdowns (Mission -> IVAC Center -> Visa Category)
+    if (profile.autoSelectMission !== false) {
+      const selects = Array.from(document.querySelectorAll('select')).filter(isVisible);
+      for (const sel of selects) {
+        const firstOpt = (sel.options[0]?.textContent || '').toLowerCase();
+        const ctx = \`\${getFieldContext(sel)} \${firstOpt}\`;
+
+        if (ctx.includes('mission') || ctx.includes('high com') || ctx.includes('high_com')) {
+          if (selectBestOption(sel, [profile.missionName, profile.missionId])) filled++;
+        } else if (ctx.includes('ivac') || ctx.includes('center') || ctx.includes('centre')) {
+          const centerClean = String(profile.centerName || '').replace(/ivac/i, '').trim();
+          if (selectBestOption(sel, [profile.centerName, centerClean, profile.centerId, profile.missionId])) filled++;
+        } else if (ctx.includes('visa') || ctx.includes('type') || ctx.includes('category')) {
+          const visaTokens = String(profile.visaCategory || '')
+            .split(/[/()\\-,]+/)
+            .map((s) => s.trim())
+            .filter((s) => s.length >= 3);
+          if (selectBestOption(sel, [profile.visaCategory, ...visaTokens])) filled++;
+        }
+      }
+      filled += trySelectCustomDropdowns(profile);
+    }
+
+    // 2. All visible text/email/tel/password/date inputs matched by attribute OR ancestor label text
+    const inputs = Array.from(
+      document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="file"])')
+    ).filter((el) => isVisible(el) && !el.closest('#slot-master-pro-hud'));
+
+    const extraBgdrs = Array.isArray(profile.additionalBgdrNos) ? profile.additionalBgdrNos : [];
+    let extraBgdrCursor = 0;
+    const onSignInPage = /signin|sign-in|login|log-in|auth/i.test(location.pathname);
+
+    for (const el of inputs) {
+      const ctx = getFieldContext(el);
+
+      // Skip OTP / Captcha / Search inputs in profile fill
+      if (
+        el.hasAttribute('data-input-otp') ||
+        ctx.includes('otp') ||
+        ctx.includes('verification code') ||
+        ctx.includes('passcode') ||
+        ctx.includes('captcha') ||
+        ctx.includes('search')
+      ) {
+        continue;
+      }
+
+      // Handle Password input on appointment.ivacbd.com/signin
+      if (el.type === 'password' || (ctx.includes('password') && !ctx.includes('otp') && !ctx.includes('pin'))) {
+        if (!String(el.value || '').trim()) {
+          if (profile.portalPassword) {
+            setNativeValue(el, profile.portalPassword);
+            filled++;
+          } else {
+            missingPassword = true;
+          }
+        }
+        continue;
+      }
+
+      if (String(el.value || '').trim()) continue;
+
+      if (
+        profile.bgdrNo &&
+        (ctx.includes('webfile') || ctx.includes('web file') || ctx.includes('bgdr') || ctx.includes('application id'))
+      ) {
+        const isRepeat = ctx.includes('repeat') || ctx.includes('confirm') || ctx.includes('re-enter') || ctx.includes('again');
+        const isAdditional = ctx.includes('family') || ctx.includes('member') || ctx.includes('additional') || ctx.includes('2') || ctx.includes('3') || ctx.includes('4');
+        if (isAdditional && !isRepeat && extraBgdrs[extraBgdrCursor]) {
+          setNativeValue(el, extraBgdrs[extraBgdrCursor++]);
+        } else {
+          setNativeValue(el, profile.bgdrNo);
+        }
+        filled++;
+        continue;
+      }
+
+      if (profile.passportNo && ctx.includes('passport')) {
+        setNativeValue(el, profile.passportNo);
+        filled++;
+        continue;
+      }
+
+      if (profile.dateOfBirth && (el.type === 'date' || ctx.includes('dob') || ctx.includes('birth'))) {
+        setNativeValue(el, formatDobForInput(el, profile.dateOfBirth));
+        filled++;
+        continue;
+      }
+
+      if (profile.email && (el.type === 'email' || ctx.includes('email') || ctx.includes('e-mail'))) {
+        setNativeValue(el, profile.email);
+        filled++;
+        continue;
+      }
+
+      if (
+        profile.phone &&
+        (el.type === 'tel' ||
+          ctx.includes('mobile') ||
+          ctx.includes('phone') ||
+          ctx.includes('contact') ||
+          ctx.includes('01x') ||
+          ctx.includes('880') ||
+          (onSignInPage && (ctx.includes('username') || ctx.includes('login') || ctx.includes('number') || inputs.length <= 2)))
+      ) {
+        setNativeValue(el, normalizePhoneForInput(el, profile.phone));
+        filled++;
+        continue;
+      }
+
+      if (
+        profile.applicantName &&
+        (ctx.includes('full name') || ctx.includes('full_name') || ctx.includes('applicant') || (ctx.includes('name') && !ctx.includes('file') && !ctx.includes('user') && !ctx.includes('father') && !ctx.includes('mother')))
+      ) {
+        setNativeValue(el, profile.applicantName);
+        filled++;
+        continue;
+      }
+    }
+
+    // 3. Auto-check consent / terms / declaration checkboxes when auto-advancing
+    if (autoAdvanceSteps) {
+      const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]')).filter(
+        (cb) => isVisible(cb) && !cb.checked && !cb.closest('#slot-master-pro-hud')
+      );
+      for (const cb of checkboxes) {
+        const ctx = getFieldContext(cb);
+        if (
+          ctx.includes('agree') ||
+          ctx.includes('terms') ||
+          ctx.includes('confirm') ||
+          ctx.includes('declaration') ||
+          ctx.includes('accept') ||
+          ctx.includes('remember') ||
+          cb.required
+        ) {
+          cb.click();
           filled++;
-          break;
         }
       }
     }
 
-    return filled;
+    // 4. Auto-select payment gateway option if on payment screen
+    if (selectPaymentProviderOnPage(profile)) {
+      filled++;
+    }
+
+    return { filled, missingPassword };
   }
 
   function attachPdfToFileInput(slotIndex, fileName, base64) {
@@ -4437,7 +5263,10 @@ export function getExtensionContentJs(): string {
         (el) => !el.disabled
       );
       const pdfInputs = allInputs.filter(
-        (el) => (el.accept || '').toLowerCase().includes('pdf') || (el.name || '').toLowerCase().includes('pdf') || (el.name || '').toLowerCase().includes('webfile')
+        (el) =>
+          (el.accept || '').toLowerCase().includes('pdf') ||
+          (el.name || '').toLowerCase().includes('pdf') ||
+          (el.name || '').toLowerCase().includes('webfile')
       );
       const pool = pdfInputs.length > 0 ? pdfInputs : allInputs;
       if (pool.length === 0) return { ok: false, error: 'No PDF file upload input found on this page' };
@@ -4454,31 +5283,419 @@ export function getExtensionContentJs(): string {
     }
   }
 
+  function selectAvailableTimeSlot() {
+    const timeSelects = Array.from(document.querySelectorAll('select')).filter((sel) => {
+      if (!isVisible(sel)) return false;
+      const ctx = \`\${getFieldContext(sel)} \${sel.options[0]?.textContent || ''}\`.toLowerCase();
+      return ctx.includes('time') || ctx.includes('slot') || ctx.includes('hour');
+    });
+    for (const sel of timeSelects) {
+      for (const opt of Array.from(sel.options)) {
+        if (opt.disabled) continue;
+        const txt = (opt.textContent || '').toLowerCase().trim();
+        if (!opt.value || txt.includes('select') || txt.includes('no slot') || txt.includes('unavailable')) continue;
+        setNativeValue(sel, opt.value);
+        return opt.textContent.trim();
+      }
+    }
+
+    const slotButtons = Array.from(
+      document.querySelectorAll('input[type="radio"][name*="time" i], input[type="radio"][name*="slot" i], button[data-time], button[data-slot]')
+    ).filter((el) => isVisible(el) && !el.disabled && !el.closest('#slot-master-pro-hud'));
+    if (slotButtons.length > 0) {
+      slotButtons[0].click();
+      return slotButtons[0].getAttribute('data-time') || slotButtons[0].value || slotButtons[0].textContent?.trim() || 'Available Slot';
+    }
+
+    // Modern time slot buttons/chips matching HH:MM
+    const chipBtns = Array.from(document.querySelectorAll('button, [role="radio"], [role="option"]')).filter((el) => {
+      if (!isVisible(el) || el.disabled || el.closest('#slot-master-pro-hud')) return false;
+      const t = String(el.textContent || '').trim();
+      return t.length <= 32 && /\\b\\d{1,2}:\\d{2}\\b/.test(t);
+    });
+    if (chipBtns.length > 0) {
+      chipBtns[0].click();
+      return String(chipBtns[0].textContent || '').trim();
+    }
+    return null;
+  }
+
   function checkForAvailableSlots(profile) {
     const preferred = Array.isArray(profile?.preferredDates) ? profile.preferredDates : [];
     const dateControls = Array.from(
-      document.querySelectorAll('select[name*="date" i] option, select[id*="date" i] option, button[data-date], td[data-date]')
+      document.querySelectorAll(
+        'select[name*="date" i] option, select[id*="date" i] option, button[data-date], td[data-date], button[name="day"]:not([disabled]), .rdp-day:not([disabled]), [role="gridcell"] button:not([disabled]), .flatpickr-day:not(.flatpickr-disabled), .react-datepicker__day:not(.react-datepicker__day--disabled), .datepicker-days td.day:not(.disabled), .ant-picker-cell:not(.ant-picker-cell-disabled), [data-available="true"]'
+      )
     );
     for (const el of dateControls) {
-      if (el.disabled || el.classList.contains('disabled')) continue;
-      const text = (el.getAttribute('data-date') || el.value || el.textContent || '').trim();
-      if (!text || text.toLowerCase().includes('select')) continue;
-      if (preferred.length === 0 || preferred.some((d) => text.includes(d))) {
+      if (el.disabled || el.classList.contains('disabled') || el.classList.contains('flatpickr-disabled')) continue;
+      if (el.closest && el.closest('#slot-master-pro-hud')) continue;
+      const text = (el.getAttribute('data-date') || el.getAttribute('aria-label') || el.value || el.textContent || '').trim();
+      if (!text || text.toLowerCase().includes('select') || text.toLowerCase().includes('no date')) continue;
+      const dayTokens = preferred.map((d) => String(d).slice(-2).replace(/^0/, ''));
+      const matched =
+        preferred.length === 0 ||
+        preferred.some((d) => text.includes(d)) ||
+        (text.length <= 2 && dayTokens.includes(text));
+      if (matched) {
         if (el.tagName === 'OPTION' && el.parentElement && el.parentElement.tagName === 'SELECT') {
           setNativeValue(el.parentElement, el.value);
         } else {
           el.style.outline = '3px solid #10b981';
+          try { el.click(); } catch (_e) {}
         }
-        return text;
+        const timeChosen = selectAvailableTimeSlot();
+        return timeChosen ? \`\${text} (\${timeChosen})\` : text;
       }
     }
     return null;
   }
 
-  function hasHumanVerificationChallenge() {
-    return Boolean(
-      document.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], .cf-turnstile')
+  function hasUnfilledRequiredFields() {
+    const required = Array.from(document.querySelectorAll('input[required], select[required], textarea[required], input[aria-required="true"], select[aria-required="true"]')).filter(
+      (el) => isVisible(el) && !el.closest('#slot-master-pro-hud')
     );
+    for (const el of required) {
+      if (el.type === 'checkbox' || el.type === 'radio') {
+        if (!el.checked) return true;
+      } else if (!String(el.value || '').trim()) {
+        return true;
+      }
+    }
+    // Also check if a visible password input on /signin is still empty
+    const emptyPass = Array.from(document.querySelectorAll('input[type="password"]')).find(
+      (el) => isVisible(el) && !el.closest('#slot-master-pro-hud') && !String(el.value || '').trim()
+    );
+    if (emptyPass) return true;
+    return false;
+  }
+
+  async function tryConsumeStoredOtp() {
+    if (!hasEmptyOtpField()) return false;
+    const store = await safeStorageGet(['lastReceivedOtp']);
+    if (!store || !store.lastReceivedOtp || !store.lastReceivedOtp.otpCode) return false;
+    const rec = store.lastReceivedOtp;
+    const ageMs = Date.now() - Number(rec.receivedAt || 0);
+    if (ageMs > 3 * 60 * 1000) return false;
+    const recId = rec.id || \`\${rec.otpCode}-\${rec.receivedAt || 0}\`;
+    if (recId === lastUsedOtpId) return false;
+
+    const ok = fillOtpInDocument(rec.otpCode, true);
+    if (ok) {
+      lastUsedOtpId = recId;
+      pendingOtp = null;
+      return true;
+    }
+    return false;
+  }
+
+  function isSignInScreen() {
+    if (/signin|sign-in|login|log-in|auth/i.test(String(location.pathname || ''))) return true;
+    const hasPass = Array.from(document.querySelectorAll('input[type="password"]')).some(
+      (el) => isVisible(el) && !el.closest('#slot-master-pro-hud')
+    );
+    return hasPass && Boolean(findActionButton(['sign in', 'signin', 'log in', 'login', 'send otp', 'get otp']));
+  }
+
+  function executeManualSignInHit(profile) {
+    if (!profile) return { ok: false, filled: 0, clicked: false, reason: 'No profile' };
+    activeProfile = profile;
+    updateHud();
+
+    const inputs = Array.from(
+      document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="file"])')
+    ).filter((el) => isVisible(el) && !el.closest('#slot-master-pro-hud'));
+
+    let filled = 0;
+    let missingPassword = false;
+    let phoneOrEmailFilled = false;
+
+    for (const el of inputs) {
+      const ctx = getFieldContext(el);
+      if (
+        el.hasAttribute('data-input-otp') ||
+        ctx.includes('otp') ||
+        ctx.includes('verification code') ||
+        ctx.includes('passcode') ||
+        ctx.includes('captcha') ||
+        ctx.includes('search')
+      ) {
+        continue;
+      }
+
+      if (el.type === 'password' || (ctx.includes('password') && !ctx.includes('otp') && !ctx.includes('pin'))) {
+        if (profile.portalPassword) {
+          setNativeValue(el, profile.portalPassword);
+          filled++;
+        } else {
+          missingPassword = true;
+        }
+        continue;
+      }
+
+      if (profile.phone && (el.type === 'tel' || ctx.includes('mobile') || ctx.includes('phone') || ctx.includes('01x') || hasBdPhonePrefix(el))) {
+        const formatted = normalizePhoneForInput(el, profile.phone);
+        if (formatted) {
+          setNativeValue(el, formatted);
+          filled++;
+          phoneOrEmailFilled = true;
+        }
+        continue;
+      }
+
+      if (profile.email && (el.type === 'email' || ctx.includes('email') || ctx.includes('e-mail'))) {
+        setNativeValue(el, profile.email);
+        filled++;
+        phoneOrEmailFilled = true;
+        continue;
+      }
+
+      if (!phoneOrEmailFilled && (el.type === 'text' || el.type === 'number' || !el.type)) {
+        const signInId = profile.phone ? normalizePhoneForInput(el, profile.phone) : profile.email || '';
+        if (signInId) {
+          setNativeValue(el, signInId);
+          filled++;
+          phoneOrEmailFilled = true;
+        }
+      }
+    }
+
+    if (hasUnsolvedCaptcha()) {
+      flashHud('SOLVE CAPTCHA');
+      setHudHint('Credentials filled — solve Captcha then Sign-In hits');
+      reportLiveStep(
+        'manual_signin_captcha',
+        \`Manual Sign-In hit filled \${filled} field(s) for \${profile.label}. Solve Captcha to continue.\`,
+        \`\${profile.label} এর সাইন-ইন তথ্য (\${filled}টি ফিল্ড) বসানো হয়েছে। ক্যাপচা ক্লিক করে সাইন-ইন সম্পন্ন করুন।\`,
+        'warn'
+      );
+      return { ok: true, filled, clicked: false, missingPassword, needsCaptcha: true };
+    }
+
+    const signInBtn = findActionButton([
+      'sign in',
+      'signin',
+      'log in',
+      'login',
+      'send otp',
+      'get otp',
+      'request otp',
+      'continue',
+      'submit',
+    ]);
+
+    if (signInBtn) {
+      try {
+        signInBtn.btn.click();
+        flashHud('SIGN-IN HIT');
+        setHudHint(\`Hit "\${signInBtn.label}" · waiting SMS OTP...\`);
+        reportLiveStep(
+          'manual_signin_hit',
+          \`Manual Sign-In HIT on \${location.hostname} for \${profile.label} (clicked "\${signInBtn.label}"). Waiting for Android Webhook OTP...\`,
+          \`\${profile.label} এর সাইন-ইন লাইভ সার্ভারে হিট করা হয়েছে ("\${signInBtn.label}")। মোবাইল থেকে Android Webhook OTP আসার অপেক্ষায়...\`,
+          'success'
+        );
+        return { ok: true, filled, clicked: true, buttonLabel: signInBtn.label, missingPassword };
+      } catch (_e) {}
+    }
+
+    flashHud(filled > 0 ? \`FILLED (\${filled})\` : 'NO SIGN-IN');
+    setHudHint(missingPassword ? 'Enter IVAC Password in Profile' : 'Filled Sign-In fields on live page');
+    return { ok: filled > 0, filled, clicked: false, missingPassword };
+  }
+
+  function tryAutoAdvanceStep(profile) {
+    if (!appEnabled || !autoAdvanceSteps || !isTopFrame) return false;
+    if (Date.now() - lastAdvanceAt < 2500) return false;
+
+    // NEVER auto-hit Sign-In on login/signin screen! Sign-In happens ONLY when user clicks Hit Sign-In.
+    // Exception: once an OTP box is visible AND already filled by Android webhook, allow Verify OTP.
+    if (isSignInScreen()) {
+      const otpInputFilled = Array.from(document.querySelectorAll('input')).some((el) => {
+        if (!isVisible(el) || el.closest('#slot-master-pro-hud')) return false;
+        const ctx = getFieldContext(el);
+        const isOtp = el.hasAttribute('data-input-otp') || ctx.includes('otp') || ctx.includes('verification code') || el.getAttribute('maxlength') === '1';
+        return isOtp && String(el.value || '').trim().length > 0;
+      });
+      if (!otpInputFilled) {
+        return false;
+      }
+    }
+
+    if (hasUnsolvedCaptcha()) {
+      setHudHint('Solve Captcha — auto continues right after');
+      if (Date.now() - lastCaptchaNoticeAt > 12000) {
+        lastCaptchaNoticeAt = Date.now();
+        flashHud('SOLVE CAPTCHA');
+        reportLiveStep(
+          'captcha',
+          'Captcha detected on IVAC page — solve once and automation will continue automatically.',
+          'IVAC পেজে ক্যাপচা এসেছে — একবার ক্যাপচা ক্লিক করলেই অটোমেশন নিজে থেকে পরবর্তী ধাপে এগিয়ে যাবে।',
+          'warn'
+        );
+      }
+      return false;
+    }
+
+    if (hasEmptyOtpField()) {
+      setHudHint(\`Waiting SMS OTP\${activePairingCode ? ' (' + activePairingCode + ')' : ''}...\`);
+      return false;
+    }
+
+    if (hasUnfilledRequiredFields()) {
+      return false;
+    }
+
+    const sig = \`\${location.pathname}|\${location.search}|\${document.querySelectorAll('input,select').length}\`;
+    if (sig === lastAdvanceSig && Date.now() - lastAdvanceAt < 5000) {
+      return false;
+    }
+
+    const target = findActionButton([
+      'verify otp',
+      'submit otp',
+      'verify & sign in',
+      'verify & continue',
+      'save and next',
+      'save & next',
+      'save and continue',
+      'save & continue',
+      'confirm & move',
+      'confirm and move',
+      'book appointment',
+      'book slot',
+      'confirm booking',
+      'proceed to payment',
+      'pay now',
+      'get time',
+      'check slot',
+      'check availability',
+      'next',
+      'continue',
+      'proceed',
+      'submit',
+    ]);
+
+    if (!target) return false;
+
+    if ((target.label.includes('pay') || target.label.includes('payment')) && profile && profile.autoJumpToPayment === false) {
+      return false;
+    }
+
+    lastAdvanceAt = Date.now();
+    lastAdvanceSig = sig;
+    try {
+      target.btn.click();
+      flashHud('AUTO NEXT');
+      setHudHint(\`Auto clicked "\${target.label}"\`);
+      reportLiveStep(
+        'auto_advance',
+        \`Auto-progressed on IVAC page: clicked "\${target.label}".\`,
+        \`লাইভ সার্ভারে স্বয়ংক্রিয়ভাবে "\${target.label}" ধাপে এগিয়ে যাওয়া হয়েছে।\`,
+        'success'
+      );
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  async function ensureActiveProfileLoaded() {
+    if (activeProfile) return activeProfile;
+    const store = await safeStorageGet(['activeProfile', 'profiles', 'pairingCode']);
+    if (store?.pairingCode) activePairingCode = String(store.pairingCode);
+    if (store?.activeProfile) {
+      activeProfile = store.activeProfile;
+      updateHud();
+      return activeProfile;
+    }
+    if (Array.isArray(store?.profiles) && store.profiles.length > 0) {
+      activeProfile = store.profiles[0];
+      updateHud();
+      return activeProfile;
+    }
+    try {
+      const resp = await fetch(chrome.runtime.getURL('presets/profiles.json'));
+      if (resp.ok) {
+        const list = await resp.json();
+        if (Array.isArray(list) && list.length > 0) {
+          activeProfile = list[0];
+          updateHud();
+          return activeProfile;
+        }
+      }
+    } catch (_e) {}
+    return null;
+  }
+
+  async function runAutoAssistPass() {
+    if (!contextAlive || !appEnabled || !isContextValid()) return;
+    const prof = await ensureActiveProfileLoaded();
+
+    // 1. Always check pending or freshly received Android Webhook OTP first & auto-fill live server!
+    if (pendingOtp && Date.now() < pendingOtpExpiresAt) {
+      if (fillOtpInDocument(pendingOtp, true)) {
+        pendingOtp = null;
+        return;
+      }
+    }
+    if (await tryConsumeStoredOtp()) {
+      return;
+    }
+
+    if (!isIvacSite) return;
+    // Report real live IVAC date-server status (open/closed/waiting_login) to background.js
+    pushLiveDateServerReport(false);
+    if (!prof) {
+      setHudHint('Open Extension once to sync profile');
+      return;
+    }
+
+    // NEVER auto-sign-in on login/signin screen! Wait for user to click "Hit Sign-In" in Extension.
+    if (isSignInScreen()) {
+      if (hasEmptyOtpField()) {
+        setHudHint(\`Waiting Android OTP\${activePairingCode ? ' (' + activePairingCode + ')' : ''}...\`);
+      } else {
+        setHudHint('Manual Sign-In — Click "Hit Sign-In" in Extension');
+      }
+      return;
+    }
+
+    // 2. Auto-fill visible post-login form/cascading dropdowns & checkboxes
+    if (autoFillOnLoad || currentState === 'running') {
+      const res = fillProfileFields(prof);
+      if (res.filled > 0) {
+        flashHud(\`FILLED (\${res.filled})\`);
+        setHudHint(\`Auto-filled \${res.filled} field(s)\`);
+        reportLiveStep(
+          'auto_fill',
+          \`Auto-filled \${res.filled} field(s) on \${location.hostname}.\`,
+          \`\${location.hostname} পেজে \${res.filled}টি তথ্য অটো-ফিলাপ হয়েছে।\`,
+          'info'
+        );
+      }
+    }
+
+    // 3. Check for open appointment dates & time slots
+    const foundSlot = checkForAvailableSlots(prof);
+    if (foundSlot) {
+      if (currentState === 'running') {
+        currentState = 'paused';
+        stopLoop();
+      }
+      safeSendMessage({ type: 'SLOT_FOUND', date: foundSlot });
+      flashHud('SLOT HIT!');
+      setHudHint(\`Slot hit: \${foundSlot}\`);
+      if (prof.autoJumpToPayment !== false) {
+        setTimeout(() => tryAutoAdvanceStep(prof), 450);
+      }
+      return;
+    }
+
+    // 4. Auto-progress to next step after Sign-In when enabled
+    if (autoAdvanceSteps && (currentState === 'running' || autoFillOnLoad)) {
+      tryAutoAdvanceStep(prof);
+    }
   }
 
   async function runCheckCycle() {
@@ -4491,31 +5708,20 @@ export function getExtensionContentJs(): string {
 
       const store = await safeStorageGet(['attempts', 'cycle', 'activeProfile']);
       if (!store) return;
-      const prof = activeProfile || store.activeProfile;
+      const prof = activeProfile || store.activeProfile || (await ensureActiveProfileLoaded());
+      if (prof) activeProfile = prof;
+
       const nextAttempts = Number(store.attempts || 0) + 1;
       const nextCycle = Math.floor((nextAttempts - 1) / Math.max(1, (prof?.preferredDates || []).length || 1)) + 1;
 
-      if (pendingOtp && Date.now() < pendingOtpExpiresAt) {
-        if (fillOtpInDocument(pendingOtp)) pendingOtp = null;
-      }
+      await runAutoAssistPass();
 
-      fillProfileFields(prof);
-
-      if (hasHumanVerificationChallenge()) {
+      if (hasUnsolvedCaptcha()) {
         await safeStorageSet({
           attempts: nextAttempts,
           cycle: nextCycle,
           stageLabel: 'Manual Captcha Required',
         });
-        updateHud(nextAttempts);
-        return;
-      }
-
-      const found = checkForAvailableSlots(prof);
-      if (found) {
-        currentState = 'paused';
-        stopLoop();
-        safeSendMessage({ type: 'SLOT_FOUND', date: found });
         updateHud(nextAttempts);
         return;
       }
@@ -4532,6 +5738,150 @@ export function getExtensionContentJs(): string {
     } catch (_e) {
       if (!isContextValid()) teardownDeadContext();
     }
+  }
+
+  let lastDateReportAt = 0;
+  let lastDateReportOpen = null;
+
+  function scanLiveDateServerStatus() {
+    const started = Date.now();
+    const pathLower = String(location.pathname || '').toLowerCase();
+    const bodyText = String(document.body?.innerText || '').toLowerCase();
+
+    if (/signin|sign-in|login|log-in|signup|register|forgot/i.test(pathLower)) {
+      return {
+        reachable: true,
+        serverOpen: false,
+        liveStatus: 'waiting_login',
+        availableDates: [],
+        portalUrl: location.href,
+        httpStatus: 200,
+        latencyMs: Math.max(1, Date.now() - started),
+        noteEn: \`Connected to live \${location.hostname} (Sign-In screen). Sign in and open the appointment date page so live date release is detected instantly.\`,
+        noteBn: \`লাইভ \${location.hostname} (সাইন-ইন পেজ) সংযুক্ত আছে। সাইন-ইন করে ডেট/স্লট পেজে গেলেই সার্ভার ডেট ছাড়া মাত্র ওপেন সিগনাল দেবে।\`,
+      };
+    }
+
+    if (
+      bodyText.includes('attention required') ||
+      bodyText.includes('just a moment') ||
+      bodyText.includes('service unavailable') ||
+      bodyText.includes('too many requests') ||
+      bodyText.includes('server busy')
+    ) {
+      return {
+        reachable: true,
+        serverOpen: false,
+        liveStatus: 'cloudflare_or_busy',
+        availableDates: [],
+        portalUrl: location.href,
+        httpStatus: 503,
+        latencyMs: Math.max(1, Date.now() - started),
+        noteEn: \`Live \${location.hostname} showing Cloudflare or high-traffic busy page — waiting for server recovery.\`,
+        noteBn: \`লাইভ \${location.hostname} পেজে Cloudflare বা সার্ভার ব্যস্ততা দেখাচ্ছে — সার্ভার স্বাভাবিক হওয়ার অপেক্ষায় আছে।\`,
+      };
+    }
+
+    // Collect ONLY genuinely enabled appointment dates (excluding DOB inputs)
+    const foundDates = [];
+    const seen = new Set();
+    const addDateToken = (raw) => {
+      const clean = String(raw || '').trim();
+      if (!clean) return;
+      const lower = clean.toLowerCase();
+      if (
+        lower.includes('select') ||
+        lower.includes('choose') ||
+        lower.includes('no date') ||
+        lower.includes('no slot') ||
+        lower.includes('unavailable')
+      ) {
+        return;
+      }
+      const isoMatch = clean.match(/\\b(\\d{4}-\\d{2}-\\d{2})\\b/);
+      const dmyMatch = clean.match(/\\b(\\d{1,2}[/-]\\d{1,2}[/-]\\d{4})\\b/);
+      const labelVal = isoMatch ? isoMatch[1] : dmyMatch ? dmyMatch[1] : clean.length <= 24 ? clean : '';
+      if (labelVal && !seen.has(labelVal)) {
+        seen.add(labelVal);
+        foundDates.push(labelVal);
+      }
+    };
+
+    const dateSelects = Array.from(document.querySelectorAll('select')).filter((sel) => {
+      if (!isVisible(sel) || sel.closest('#slot-master-pro-hud')) return false;
+      const ctx = \`\${getFieldContext(sel)} \${sel.options[0]?.textContent || ''}\`.toLowerCase();
+      return (ctx.includes('date') || ctx.includes('appointment')) && !ctx.includes('birth') && !ctx.includes('dob') && !ctx.includes('issue') && !ctx.includes('expiry');
+    });
+    for (const sel of dateSelects) {
+      for (const opt of Array.from(sel.options)) {
+        if (opt.disabled || !opt.value) continue;
+        addDateToken(opt.textContent || opt.value);
+      }
+    }
+
+    const calendarCells = Array.from(
+      document.querySelectorAll(
+        'button[data-date], td[data-date], button[name="day"]:not([disabled]), .rdp-day:not([disabled]), [role="gridcell"] button:not([disabled]), .flatpickr-day:not(.flatpickr-disabled), .react-datepicker__day:not(.react-datepicker__day--disabled), .datepicker-days td.day:not(.disabled), .ant-picker-cell:not(.ant-picker-cell-disabled), [data-available="true"]'
+      )
+    ).filter((el) => {
+      if (!isVisible(el) || el.disabled || el.closest('#slot-master-pro-hud')) return false;
+      if (el.classList.contains('disabled') || el.classList.contains('flatpickr-disabled')) return false;
+      return true;
+    });
+    for (const cell of calendarCells) {
+      addDateToken(cell.getAttribute('data-date') || cell.getAttribute('aria-label') || cell.textContent);
+    }
+
+    if (foundDates.length > 0) {
+      return {
+        reachable: true,
+        serverOpen: true,
+        liveStatus: 'dates_open',
+        availableDates: foundDates.slice(0, 20),
+        portalUrl: location.href,
+        httpStatus: 200,
+        latencyMs: Math.max(1, Date.now() - started),
+        noteEn: \`LIVE DATE SERVER OPEN on \${location.hostname}! \${foundDates.length} real date(s) available: \${foundDates.slice(0, 4).join(', ')}.\`,
+        noteBn: \`লাইভ \${location.hostname} সার্ভারে ডেট ওপেন হয়েছে! \${foundDates.length}টি আসল তারিখ খালি পাওয়া গেছে: \${foundDates.slice(0, 4).join(', ')}।\`,
+      };
+    }
+
+    const noSlotExplicit =
+      bodyText.includes('no slot') ||
+      bodyText.includes('no appointment') ||
+      bodyText.includes('slot not available') ||
+      bodyText.includes('currently unavailable') ||
+      bodyText.includes('slots are full');
+
+    return {
+      reachable: true,
+      serverOpen: false,
+      liveStatus: 'no_slots_yet',
+      availableDates: [],
+      portalUrl: location.href,
+      httpStatus: 200,
+      latencyMs: Math.max(1, Date.now() - started),
+      noteEn: noSlotExplicit
+        ? \`Live \${location.hostname} checked — server currently says NO slots available yet. Monitoring live...\`: \`Connected to live \${location.hostname} — no open appointment dates detected on this screen yet.\`,
+      noteBn: noSlotExplicit
+        ? \`লাইভ \${location.hostname} চেক করা হয়েছে — সার্ভারে এখনো কোনো স্লট ছাড়া হয়নি। লাইভ মনিটরিং চলছে...\`: \`লাইভ \${location.hostname} সংযুক্ত আছে — এই পেজে এখনো কোনো খালি ডেট শনাক্ত হয়নি।\`,
+    };
+  }
+
+  function pushLiveDateServerReport(force) {
+    if (!isTopFrame || !isIvacSite || !contextAlive || !isContextValid()) return;
+    const now = Date.now();
+    const snap = scanLiveDateServerStatus();
+    if (!force && snap.serverOpen === lastDateReportOpen && now - lastDateReportAt < 4500) {
+      return;
+    }
+    lastDateReportAt = now;
+    lastDateReportOpen = snap.serverOpen;
+    if (snap.serverOpen) {
+      flashHud('DATE OPEN!');
+      setHudHint(\`LIVE OPEN: \${snap.availableDates.slice(0, 3).join(', ')}\`);
+    }
+    safeSendMessage({ type: 'REPORT_LIVE_DATE_SERVER_STATUS', status: snap });
   }
 
   function startLoop() {
@@ -4551,6 +5901,13 @@ export function getExtensionContentJs(): string {
     }
   }
 
+  function flashHud(text) {
+    if (!hudRefs?.status) return;
+    hudRefs.status.textContent = text;
+    if (hudFlashTimer) clearTimeout(hudFlashTimer);
+    hudFlashTimer = setTimeout(() => updateHud(), 2200);
+  }
+
   function updateHud(attemptsCount) {
     if (!hudHost) return;
     hudHost.style.display = showFloatingHud ? 'block' : 'none';
@@ -4566,6 +5923,8 @@ export function getExtensionContentJs(): string {
       ? '#10b981'
       : currentState === 'paused'
       ? '#f59e0b'
+      : autoAdvanceSteps
+      ? '#06b6d4'
       : '#64748b';
     hudRefs.status.textContent = !appEnabled
       ? 'OFF'
@@ -4575,50 +5934,61 @@ export function getExtensionContentJs(): string {
       ? 'PAUSED'
       : currentState === 'stopped'
       ? 'STOPPED'
+      : autoAdvanceSteps
+      ? 'AUTO ON'
       : 'READY';
     hudRefs.profile.textContent = activeProfile?.label || 'Slot Master Pro';
+    if (hudRefs.autoBtn) {
+      hudRefs.autoBtn.textContent = autoAdvanceSteps ? 'Auto: ON' : 'Auto: OFF';
+      hudRefs.autoBtn.style.borderColor = autoAdvanceSteps ? '#10b981' : '#334155';
+      hudRefs.autoBtn.style.color = autoAdvanceSteps ? '#34d399' : '#94a3b8';
+    }
+    if (hudRefs.hint && lastHudHint) {
+      hudRefs.hint.textContent = lastHudHint;
+    }
   }
 
   function mountFloatingHud() {
     if (!isTopFrame || !isIvacSite) return;
-    // Always replace any stale HUD left behind by a previous extension reload so buttons bind to the fresh context
     const existingHud = document.getElementById('slot-master-pro-hud');
-    if (existingHud) {
-      existingHud.remove();
-    }
+    if (existingHud) existingHud.remove();
+
     hudHost = document.createElement('div');
     hudHost.id = 'slot-master-pro-hud';
     hudHost.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;';
     const shadow = hudHost.attachShadow({ mode: 'open' });
     shadow.innerHTML = \`
       <style>
-        .box{font-family:system-ui,sans-serif;background:#0b1524;color:#f1f5f9;border:1px solid #1e3a5f;border-radius:14px;padding:10px 12px;box-shadow:0 12px 30px rgba(0,0,0,.45);min-width:250px;font-size:12px;}
-        .top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;}
+        .box{font-family:system-ui,sans-serif;background:#0b1524;color:#f1f5f9;border:1px solid #1e3a5f;border-radius:14px;padding:10px 12px;box-shadow:0 12px 30px rgba(0,0,0,.45);min-width:280px;max-width:340px;font-size:12px;}
+        .top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;}
         .title{display:flex;align-items:center;gap:6px;font-weight:700;font-size:12px;}
         .dot{width:8px;height:8px;border-radius:999px;background:#64748b;}
         .badge{font-size:10px;font-weight:700;padding:2px 7px;border-radius:999px;background:rgba(16,185,129,.18);color:#34d399;}
+        .hint{font-size:10.5px;color:#94a3b8;margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
         .btns{display:flex;gap:5px;flex-wrap:wrap;}
         button{border:1px solid #334155;background:#111c2b;color:#e2e8f0;border-radius:999px;padding:5px 9px;font-size:11px;font-weight:700;cursor:pointer;}
         button:hover{border-color:#10b981;color:#fff;}
         .run{background:#059669;border-color:#34d399;color:#fff;}
         .stop{background:rgba(244,63,94,.16);border-color:#f43f5e;color:#fda4af;}
         .min{padding:2px 7px;font-size:11px;}
-        .collapsed .btns{display:none;}
+        .collapsed .btns,.collapsed .hint{display:none;}
       </style>
       <div class="box" id="hudBox">
         <div class="top">
           <div class="title"><span class="dot" id="hudDot"></span><span id="hudProfile">Slot Master Pro</span></div>
           <div style="display:flex;align-items:center;gap:5px;">
-            <span class="badge" id="hudStatus">READY</span>
+            <span class="badge" id="hudStatus">AUTO ON</span>
             <button type="button" class="min" id="hudMin">−</button>
           </div>
         </div>
+        <div class="hint" id="hudHint">Ready on \${location.hostname}</div>
         <div class="btns">
           <button type="button" class="run" id="hudStart">Start</button>
           <button type="button" id="hudPause">Pause</button>
           <button type="button" class="stop" id="hudStop">Stop</button>
           <button type="button" id="hudFill">Fill Form</button>
           <button type="button" id="hudOtp">Fill OTP</button>
+          <button type="button" id="hudAuto">Auto: ON</button>
         </div>
       </div>
     \`;
@@ -4629,34 +5999,46 @@ export function getExtensionContentJs(): string {
       dot: shadow.getElementById('hudDot'),
       profile: shadow.getElementById('hudProfile'),
       status: shadow.getElementById('hudStatus'),
+      hint: shadow.getElementById('hudHint'),
+      autoBtn: shadow.getElementById('hudAuto'),
     };
 
-    function flashHud(text) {
-      if (!hudRefs?.status) return;
-      hudRefs.status.textContent = text;
-      if (hudFlashTimer) clearTimeout(hudFlashTimer);
-      hudFlashTimer = setTimeout(() => updateHud(), 2000);
-    }
-
     shadow.getElementById('hudMin').addEventListener('click', () => box.classList.toggle('collapsed'));
-    shadow.getElementById('hudStart').addEventListener('click', () => {
-      if (!safeSendMessage({ type: 'START_ASSISTANT', profile: activeProfile })) {
+    shadow.getElementById('hudStart').addEventListener('click', async () => {
+      autoAdvanceSteps = true;
+      autoFillOnLoad = true;
+      const prof = await ensureActiveProfileLoaded();
+      safeStorageSet({ autoAdvanceSteps: true, autoFillOnLoad: true });
+      if (!safeSendMessage({ type: 'START_ASSISTANT', profile: prof })) {
         flashHud('RELOAD TAB');
+      } else {
+        runAutoAssistPass().catch(() => {});
       }
     });
     shadow.getElementById('hudPause').addEventListener('click', () => {
-      if (!safeSendMessage({ type: 'PAUSE_ASSISTANT' })) {
-        flashHud('RELOAD TAB');
-      }
+      if (!safeSendMessage({ type: 'PAUSE_ASSISTANT' })) flashHud('RELOAD TAB');
     });
     shadow.getElementById('hudStop').addEventListener('click', () => {
-      if (!safeSendMessage({ type: 'STOP_ASSISTANT' })) {
-        flashHud('RELOAD TAB');
-      }
+      if (!safeSendMessage({ type: 'STOP_ASSISTANT' })) flashHud('RELOAD TAB');
     });
-    shadow.getElementById('hudFill').addEventListener('click', () => {
-      const count = fillProfileFields(activeProfile);
-      flashHud(count > 0 ? \`FILLED (\${count})\` : 'NO FIELDS');
+    shadow.getElementById('hudFill').addEventListener('click', async () => {
+      const prof = await ensureActiveProfileLoaded();
+      if (!prof) {
+        flashHud('NO PROFILE');
+        setHudHint('Open Extension once to sync your profile');
+        return;
+      }
+      const res = fillProfileFields(prof);
+      if (res.filled > 0) {
+        flashHud(\`FILLED (\${res.filled})\`);
+        setHudHint(res.missingPassword ? \`Filled \${res.filled} · enter IVAC password\` : \`Filled \${res.filled} field(s)\`);
+      } else if (res.missingPassword) {
+        flashHud('NEED PASS');
+        setHudHint('Add IVAC Password in Profile (or type here)');
+      } else {
+        flashHud('NO FIELDS');
+        setHudHint('Fields already filled or unrecognized on page');
+      }
     });
     shadow.getElementById('hudOtp').addEventListener('click', async () => {
       try {
@@ -4666,40 +6048,84 @@ export function getExtensionContentJs(): string {
           return;
         }
         if (s.lastReceivedOtp?.otpCode) {
-          const ok = fillOtpInDocument(s.lastReceivedOtp.otpCode);
+          const ok = fillOtpInDocument(s.lastReceivedOtp.otpCode, true);
           flashHud(ok ? 'OTP OK' : 'NO OTP BOX');
+          if (!ok) setHudHint(\`Last OTP \${s.lastReceivedOtp.otpCode} — no OTP box visible\`);
         } else {
           flashHud('NO OTP');
+          setHudHint(\`No SMS OTP yet\${activePairingCode ? ' (Pair: ' + activePairingCode + ')' : ''}\`);
         }
       } catch (_e) {
         flashHud('RELOAD TAB');
       }
     });
+    shadow.getElementById('hudAuto').addEventListener('click', () => {
+      autoAdvanceSteps = !autoAdvanceSteps;
+      safeStorageSet({ autoAdvanceSteps });
+      setHudHint(autoAdvanceSteps ? 'Auto-progression enabled' : 'Manual mode (Auto OFF)');
+      updateHud();
+    });
     updateHud();
+  }
+
+  function scheduleAutoPass() {
+    if (!contextAlive || !appEnabled) return;
+    if (mutationDebounceTimer) clearTimeout(mutationDebounceTimer);
+    mutationDebounceTimer = setTimeout(() => {
+      runAutoAssistPass().catch(() => {});
+    }, 260);
   }
 
   observer = new MutationObserver(() => {
     if (!contextAlive) return;
     if (pendingOtp && Date.now() < pendingOtpExpiresAt) {
-      if (fillOtpInDocument(pendingOtp)) pendingOtp = null;
+      if (fillOtpInDocument(pendingOtp, true)) {
+        pendingOtp = null;
+        return;
+      }
     }
+    scheduleAutoPass();
   });
   observer.observe(document.documentElement, { childList: true, subtree: true });
 
   if (isContextValid()) {
     try {
+      chrome.storage?.onChanged?.addListener((changes, areaName) => {
+        if (!contextAlive || areaName !== 'local') return;
+        if (changes.activeProfile?.newValue) {
+          activeProfile = changes.activeProfile.newValue;
+          updateHud();
+          scheduleAutoPass();
+        }
+        if (changes.pairingCode?.newValue) {
+          activePairingCode = String(changes.pairingCode.newValue);
+        }
+        if (changes.lastReceivedOtp?.newValue?.otpCode) {
+          const rec = changes.lastReceivedOtp.newValue;
+          const recId = rec.id || \`\${rec.otpCode}-\${rec.receivedAt || 0}\`;
+          if (recId !== lastUsedOtpId) {
+            pendingOtp = String(rec.otpCode).trim();
+            pendingOtpExpiresAt = Date.now() + 120000;
+            if (fillOtpInDocument(pendingOtp, true)) {
+              lastUsedOtpId = recId;
+              pendingOtp = null;
+            }
+          }
+        }
+      });
+    } catch (_e) {}
+
+    try {
       chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (!msg || !msg.type) return false;
         const reply = (payload) => {
-          try {
-            sendResponse(payload);
-          } catch (_e) {}
+          try { sendResponse(payload); } catch (_e) {}
         };
 
         if (msg.type === 'EXT_FILL_OTP' && msg.otp) {
           pendingOtp = String(msg.otp).trim();
-          pendingOtpExpiresAt = Date.now() + 60000;
-          const filled = fillOtpInDocument(pendingOtp);
+          pendingOtpExpiresAt = Date.now() + 120000;
+          const filled = fillOtpInDocument(pendingOtp, msg.autoSubmit !== false);
           if (filled) pendingOtp = null;
           reply({ ok: true, filled });
           return false;
@@ -4707,18 +6133,21 @@ export function getExtensionContentJs(): string {
 
         if (msg.type === 'EXT_FILL_PROFILE' && msg.profile) {
           activeProfile = msg.profile;
-          const filledCount = fillProfileFields(msg.profile);
+          const res = fillProfileFields(msg.profile);
           updateHud();
-          reply({ ok: true, filledCount });
+          reply({ ok: true, filledCount: res.filled, missingPassword: res.missingPassword });
+          return false;
+        }
+
+        if (msg.type === 'EXT_HIT_SIGNIN' && msg.profile) {
+          const res = executeManualSignInHit(msg.profile);
+          reply(res);
           return false;
         }
 
         if (msg.type === 'EXT_ATTACH_PDF' && msg.base64) {
           const res = attachPdfToFileInput(msg.slotIndex, msg.fileName, msg.base64);
-          if (res.ok && hudRefs?.status) {
-            hudRefs.status.textContent = 'PDF OK';
-            setTimeout(() => updateHud(), 2000);
-          }
+          if (res.ok) flashHud('PDF OK');
           reply(res);
           return false;
         }
@@ -4726,15 +6155,23 @@ export function getExtensionContentJs(): string {
         if (msg.type === 'EXT_PROFILE_UPDATED' && msg.profile) {
           activeProfile = msg.profile;
           updateHud();
+          scheduleAutoPass();
           reply({ ok: true });
           return false;
         }
 
         if (msg.type === 'EXT_SETTINGS_UPDATED') {
-          autoFillOnLoad = Boolean(msg.autoFillOnLoad);
+          autoFillOnLoad = msg.autoFillOnLoad !== false;
+          if (typeof msg.autoAdvanceSteps === 'boolean') autoAdvanceSteps = msg.autoAdvanceSteps;
           showFloatingHud = msg.showFloatingHud !== false;
           updateHud();
           reply({ ok: true });
+          return false;
+        }
+
+        if (msg.type === 'EXT_SCAN_DATE_SERVER') {
+          const status = scanLiveDateServerStatus();
+          reply({ ok: true, status });
           return false;
         }
 
@@ -4762,8 +6199,8 @@ export function getExtensionContentJs(): string {
     const { action, payload } = event.data;
     if (action === 'FILL_OTP' && payload?.otp) {
       pendingOtp = String(payload.otp).trim();
-      pendingOtpExpiresAt = Date.now() + 60000;
-      if (fillOtpInDocument(pendingOtp)) pendingOtp = null;
+      pendingOtpExpiresAt = Date.now() + 120000;
+      if (fillOtpInDocument(pendingOtp, true)) pendingOtp = null;
     }
     if (action === 'RETRY_UPLOAD') {
       const fileInput = document.querySelector('input[type="file"][accept*="pdf" i], input[type="file"]');
@@ -4776,20 +6213,43 @@ export function getExtensionContentJs(): string {
       'appEnabled',
       'ivacState',
       'activeProfile',
+      'profiles',
+      'pairingCode',
       'showFloatingHud',
       'autoFillOnLoad',
+      'autoAdvanceSteps',
+      'lastReceivedOtp',
     ]);
     if (!store) return;
     appEnabled = store.appEnabled !== false;
     currentState = store.ivacState || 'idle';
-    activeProfile = store.activeProfile || null;
+    activeProfile = store.activeProfile || (Array.isArray(store.profiles) ? store.profiles[0] : null) || null;
+    activePairingCode = String(store.pairingCode || activeProfile?.androidPairingCode || '');
     showFloatingHud = store.showFloatingHud !== false;
-    autoFillOnLoad = Boolean(store.autoFillOnLoad);
+    autoFillOnLoad = store.autoFillOnLoad !== false;
+    autoAdvanceSteps = store.autoAdvanceSteps !== false;
+
     mountFloatingHud();
-    if (appEnabled && autoFillOnLoad && activeProfile) {
-      setTimeout(() => fillProfileFields(activeProfile), 900);
+    if (isIvacSite) {
+      setTimeout(() => pushLiveDateServerReport(true), 700);
     }
-    if (appEnabled && currentState === 'running') startLoop();
+    if (!activeProfile) {
+      await ensureActiveProfileLoaded();
+    }
+
+    if (appEnabled) {
+      setTimeout(() => runAutoAssistPass().catch(() => {}), 450);
+      autoFlowTimer = setInterval(() => {
+        if (!contextAlive || !appEnabled) return;
+        if (currentState !== 'running') {
+          runAutoAssistPass().catch(() => {});
+        }
+      }, 2000);
+    }
+
+    if (appEnabled && currentState === 'running') {
+      startLoop();
+    }
   })().catch(() => {});
 })();
 `;

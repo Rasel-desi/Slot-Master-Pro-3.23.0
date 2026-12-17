@@ -71,6 +71,7 @@ export interface ProfileSettings {
   dateOfBirth?: string;
   email: string;
   phone: string;
+  portalPassword?: string;
   portalUserNote: string;
   missionId: string;
   centerId: string;
@@ -213,6 +214,16 @@ export interface AndroidOtpEvent {
   receivedAt: string;
 }
 
+export interface DateServerReportEntry {
+  id: string;
+  time: string;
+  revision: string;
+  status: string;
+  source?: 'live_ivac_tab' | 'live_probe' | 'relay_probe' | 'demo_sim';
+  noteEn: string;
+  noteBn: string;
+}
+
 export interface DateServerSnapshot {
   schemaVersion: number;
   endpointRevision: string;
@@ -220,6 +231,11 @@ export interface DateServerSnapshot {
   availableDates: string[];
   recommendedRetrySec: number;
   lastChangeType: 'initial' | 'dates_updated' | 'endpoint_shifted' | 'session_refresh' | 'slot_opened';
+  source?: 'live_ivac_tab' | 'live_probe' | 'relay_probe' | 'demo_sim';
+  portalUrl?: string;
+  httpStatus?: number;
+  latencyMs?: number;
+  liveStatus?: 'dates_open' | 'no_slots_yet' | 'waiting_login' | 'cloudflare_or_busy' | 'offline' | 'open_ivac_tab';
   noteEn: string;
   noteBn: string;
   updatedAt: number;
@@ -231,6 +247,11 @@ export interface DateServerSyncStatus {
   availableDates: string[];
   serverOpenedAt: string | null;
   lastChangeType?: DateServerSnapshot['lastChangeType'];
+  source?: DateServerSnapshot['source'];
+  portalUrl?: string;
+  httpStatus?: number;
+  latencyMs?: number;
+  liveStatus?: DateServerSnapshot['liveStatus'];
   schemaVersion: number;
   endpointRevision: string;
   recommendedRetrySec: number;
@@ -238,6 +259,7 @@ export interface DateServerSyncStatus {
   lastCheckedAt: string | null;
   lastNoteEn: string;
   lastNoteBn: string;
+  reportHistory?: DateServerReportEntry[];
 }
 
 export interface RoundRobinState {

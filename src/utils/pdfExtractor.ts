@@ -5,20 +5,25 @@ import {IVAC_MISSIONS, VISA_CATEGORIES} from '../data/ivacCatalog';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
-function resolvePdfWasmUrl(): string {
+function resolvePdfAssetDir(dirName: string): string {
+  const cleanDir = dirName.replace(/^\/+|\/+$/g, '');
   try {
     const ch = (globalThis as unknown as {chrome?: {runtime?: {getURL?: (p: string) => string}}})
       .chrome;
-    if (typeof window !== 'undefined' && window.location.protocol === 'chrome-extension:' && ch?.runtime?.getURL) {
-      return ch.runtime.getURL('pdfjs-wasm/');
+    if (
+      typeof window !== 'undefined' &&
+      window.location.protocol === 'chrome-extension:' &&
+      ch?.runtime?.getURL
+    ) {
+      return ch.runtime.getURL(`${cleanDir}/`);
     }
     if (typeof window !== 'undefined' && /^https?:$/i.test(window.location.protocol)) {
-      return new URL('/pdfjs-wasm/', window.location.origin).href;
+      return new URL(`/${cleanDir}/`, window.location.origin).href;
     }
   } catch {
     // Fall back to relative path
   }
-  return './pdfjs-wasm/';
+  return `./${cleanDir}/`;
 }
 
 let pdfWorkerPrewarmed = false;
@@ -1450,9 +1455,13 @@ async function renderPdfPageAndText(
   imageCandidates: ExtractedImageCandidate[];
 }> {
   const buffer = await fileOrBlob.arrayBuffer();
+  const isExtContext =
+    typeof window !== 'undefined' && window.location.protocol === 'chrome-extension:';
   const loadingTask = pdfjsLib.getDocument({
     data: buffer,
-    wasmUrl: resolvePdfWasmUrl(),
+    wasmUrl: resolvePdfAssetDir('pdfjs-wasm'),
+    iccUrl: resolvePdfAssetDir('pdfjs-iccs'),
+    useWorkerFetch: !isExtContext,
     verbosity: pdfjsLib.VerbosityLevel.ERRORS,
   });
   try {

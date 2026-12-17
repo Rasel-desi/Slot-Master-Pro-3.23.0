@@ -1,7 +1,7 @@
-import {Copy, Crop, Download, Eye, FileText, FileUp, Loader2, Pencil, Plus, Printer, RefreshCw, Search, Share2, ShieldCheck, Trash2, CheckCircle2, AlertCircle, CalendarDays, Upload, X, Zap} from 'lucide-react';
+import {Copy, Crop, Download, Eye, FileText, FileUp, Loader2, LogIn, Pencil, Plus, Printer, RefreshCw, Search, Send, Share2, ShieldCheck, Smartphone, Trash2, CheckCircle2, AlertCircle, CalendarDays, Upload, X, Zap} from 'lucide-react';
 import {COPY} from '../data/i18n';
 import {createDefaultProfile, DEFAULT_AVAILABLE_DATES, DEMO_PROFILE_ID, INDIAN_VISA_PRESETS, IVAC_MISSIONS, PAYMENT_PROVIDERS, VISA_CATEGORIES} from '../data/ivacCatalog';
-import type {Language, PaymentProvider, ProfileSettings, VaultCredential, WebfileSlot} from '../types';
+import type {Language, PaymentProvider, ProfileSettings, RoundRobinState, VaultCredential, WebfileSlot} from '../types';
 import {formatBytes, savePdfFile, getPdfFile, deletePdfFile} from '../utils/pdfStore';
 import {computeBlobSha256, extractApplicantFromPdf, matchProfileFieldsFromApplicant, normalizeDateToIso, prewarmPdfWorker} from '../utils/pdfExtractor';
 import {syncProfileLabel} from '../utils/profileLabel';
@@ -15,12 +15,15 @@ interface ProfilesManagerProps {
   lang: Language;
   profiles: ProfileSettings[];
   activeProfile: ProfileSettings;
+  activeProfileState?: RoundRobinState;
   vaultCredentials: VaultCredential[];
   onSelectProfile: (id: string) => void;
   onAddProfile: () => void;
   onDuplicateProfile: (id: string) => void;
   onDeleteProfile: (id: string) => void;
   onUpdateProfile: (profile: ProfileSettings) => void;
+  onUpdateProfileOtp?: (profileId: string, otpCode: string, pushToLive?: boolean) => void;
+  onHitProfileSignIn?: (profileId: string) => void;
   onImportProfiles: (imported: ProfileSettings[]) => void;
   onRunPdfUploadQueue: (profileId: string, onlyFailed?: boolean) => void;
   onDownloadSlip: (profile: ProfileSettings) => void;
@@ -32,12 +35,15 @@ export function ProfilesManager({
   lang,
   profiles,
   activeProfile,
+  activeProfileState,
   vaultCredentials,
   onSelectProfile,
   onAddProfile,
   onDuplicateProfile,
   onDeleteProfile,
   onUpdateProfile,
+  onUpdateProfileOtp,
+  onHitProfileSignIn,
   onImportProfiles,
   onRunPdfUploadQueue,
   onDownloadSlip,
@@ -933,7 +939,14 @@ export function ProfilesManager({
                         <p className="text-xs text-slate-600 dark:text-slate-400 truncate mt-0.5">
                           {p.applicantName || (lang === 'en' ? 'Unnamed applicant' : 'নাম দেওয়া হয়নি')}
                         </p>
-                        <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                        <p className="mt-0.5 flex items-center gap-1 text-[11px] font-mono font-semibold tabular-nums text-cyan-700 dark:text-cyan-300 truncate">
+                          <Smartphone className="h-3 w-3 shrink-0 text-cyan-600 dark:text-cyan-400" />
+                          <span className="truncate">
+                            {(p.phone || p.extractedApplicant?.mobileNo || '').trim() ||
+                              (lang === 'en' ? 'No mobile number' : 'মোবাইল নম্বর নেই')}
+                          </span>
+                        </p>
+                        <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                           {lang === 'en' ? mission?.nameEn : mission?.nameBn} · {p.preferredDates.length} {lang === 'en' ? 'dates' : 'তারিখ'} · {pdfReady}/{pdfTotal || 4} PDF
                         </p>
                       </div>
@@ -1089,12 +1102,21 @@ export function ProfilesManager({
               <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
                 {lang === 'en' ? 'Profile Details & Mission Auto-Selection' : 'প্রোফাইল তথ্য ও স্বয়ংক্রিয় মিশন নির্বাচন'}
               </h3>
-              <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-[#070E17] px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200">
-                <span className="text-slate-500 dark:text-slate-400">
-                  {lang === 'en' ? 'Label:' : 'প্রোফাইল লেবেল:'}
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/35 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-mono font-bold tabular-nums text-cyan-800 dark:text-cyan-200">
+                  <Smartphone className="h-3.5 w-3.5 shrink-0 text-cyan-600 dark:text-cyan-400" />
+                  <span>
+                    {(activeProfile.phone || activeProfile.extractedApplicant?.mobileNo || '').trim() ||
+                      (lang === 'en' ? 'No mobile number' : 'মোবাইল নম্বর নেই')}
+                  </span>
                 </span>
-                <span className="truncate max-w-[260px]">{activeProfile.label || (lang === 'en' ? 'Untitled' : 'নামহীন')}</span>
-              </span>
+                <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-[#070E17] px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {lang === 'en' ? 'Label:' : 'প্রোফাইল লেবেল:'}
+                  </span>
+                  <span className="truncate max-w-[260px]">{activeProfile.label || (lang === 'en' ? 'Untitled' : 'নামহীন')}</span>
+                </span>
+              </div>
             </div>
 
             {/* Quick-Fill Indian Visa Application Preset Selector */}
@@ -1314,6 +1336,82 @@ export function ProfilesManager({
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
                 />
               </label>
+
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  {lang === 'en'
+                    ? 'IVAC Sign-In Password (Manual Hit Only)'
+                    : 'IVAC সাইন-ইন পাসওয়ার্ড (শুধু হিট করলে লগইন)'}
+                </span>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={activeProfile.portalPassword || ''}
+                  onChange={(e) => handleField('portalPassword', e.target.value)}
+                  placeholder={
+                    lang === 'en'
+                      ? 'Password for appointment.ivacbd.com/signin'
+                      : 'appointment.ivacbd.com/signin পাসওয়ার্ড'
+                  }
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] px-3 py-2 text-sm font-mono text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+                />
+              </label>
+
+              <div className="space-y-1.5">
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  {lang === 'en'
+                    ? 'Sign-In OTP (Auto via Android Webhook) & Manual Hit'
+                    : 'সাইন-ইন OTP (Android Webhook অটো) ও ম্যানুয়াল হিট'}
+                </span>
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1 min-w-0">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={activeProfileState?.loginOtp || ''}
+                      onChange={(e) =>
+                        onUpdateProfileOtp?.(activeProfile.id, e.target.value, false)
+                      }
+                      placeholder={
+                        lang === 'en'
+                          ? 'Auto-filled from Android Webhook'
+                          : 'Android Webhook থেকে অটো আসবে'
+                      }
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] px-3 py-2 pr-9 text-sm font-mono font-bold tracking-widest tabular-nums text-slate-900 dark:text-slate-100 placeholder:tracking-normal placeholder:font-normal focus:border-emerald-500 focus:outline-none"
+                    />
+                    {(activeProfileState?.loginOtp || '').length >= 4 && onUpdateProfileOtp && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateProfileOtp(
+                            activeProfile.id,
+                            activeProfileState?.loginOtp || '',
+                            true
+                          )
+                        }
+                        title={
+                          lang === 'en'
+                            ? 'Send OTP to live IVAC server'
+                            : 'OTP লাইভ সার্ভারে বসান'
+                        }
+                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15 cursor-pointer"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  {onHitProfileSignIn && (
+                    <button
+                      type="button"
+                      onClick={() => onHitProfileSignIn(activeProfile.id)}
+                      className="inline-flex h-[38px] items-center gap-1.5 rounded-lg bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 px-3 text-xs font-bold text-white shadow-xs cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <LogIn className="h-3.5 w-3.5 shrink-0" />
+                      <span>{lang === 'en' ? 'Hit Sign-In' : 'সাইন-ইন হিট'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
 
               <label className="space-y-1.5">
                 <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
