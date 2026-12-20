@@ -9,6 +9,7 @@ import {
   Wifi,
   ExternalLink,
   Radio,
+  RefreshCw,
 } from 'lucide-react';
 import {useState} from 'react';
 import {COPY} from '../data/i18n';
@@ -18,13 +19,32 @@ import {usePWAInstall} from '../hooks/usePWAInstall';
 
 interface AndroidBridgePanelProps {
   lang: Language;
+  profiles: ProfileSettings[];
   activeProfile: ProfileSettings;
+  onSelectProfile: (id: string) => void;
+  onUpdateProfile: (profile: ProfileSettings) => void;
   otpEvents: AndroidOtpEvent[];
   liveSyncEnabled: boolean;
   onToggleLiveSync: () => void;
   lastSyncStatus: 'connected' | 'polling' | 'error';
   onIncomingOtp: (event: AndroidOtpEvent) => void;
   onOpenMobileSender: () => void;
+  onLog: (
+    level: 'info' | 'success' | 'warn' | 'error',
+    messageEn: string,
+    messageBn: string
+  ) => void;
+}
+
+function createCryptoPairingCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < 6; i++) {
+    out += chars[bytes[i] % chars.length];
+  }
+  return `${out.slice(0, 3)}-${out.slice(3)}`;
 }
 
 function parseSmsOtp(sender: string, rawSms: string): {otpCode: string; kind: 'login' | 'payment'} | null {
@@ -51,13 +71,17 @@ function parseSmsOtp(sender: string, rawSms: string): {otpCode: string; kind: 'l
 
 export function AndroidBridgePanel({
   lang,
+  profiles,
   activeProfile,
+  onSelectProfile,
+  onUpdateProfile,
   otpEvents,
   liveSyncEnabled,
   onToggleLiveSync,
   lastSyncStatus,
   onIncomingOtp,
   onOpenMobileSender,
+  onLog,
 }: AndroidBridgePanelProps) {
   const t = COPY[lang];
   const {isInstallable, isInstalled, install} = usePWAInstall();
@@ -270,23 +294,61 @@ export function AndroidBridgePanel({
             </button>
           </div>
 
-          {/* Pairing Code */}
-          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#070E17] p-4 space-y-2">
-            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              {lang === 'en' ? 'Active Profile Pairing Code' : 'প্রোফাইল পেয়ারিং কোড'} ({activeProfile.label})
+          {/* Pairing Code with Profile Selector & Regenerate */}
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#070E17] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                {lang === 'en' ? 'Active Profile Pairing Code' : 'প্রোফাইল পেয়ারিং কোড'}
+              </div>
+              {profiles.length > 1 && (
+                <select
+                  value={activeProfile.id}
+                  onChange={(e) => onSelectProfile(e.target.value)}
+                  aria-label={lang === 'en' ? 'Select profile for pairing code' : 'প্রোফাইল নির্বাচন করুন'}
+                  className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2 py-1 text-[11px] font-semibold text-slate-800 dark:text-slate-200 max-w-[180px] truncate"
+                >
+                  {profiles.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-2xl font-bold font-mono tracking-widest text-emerald-600 dark:text-emerald-400 tabular-nums">
                 {activeProfile.androidPairingCode}
               </span>
-              <button
-                type="button"
-                onClick={copyPairing}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                {copiedCode ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-                <span>{copiedCode ? (lang === 'en' ? 'Copied' : 'কপি') : lang === 'en' ? 'Copy' : 'কপি'}</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={copyPairing}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  {copiedCode ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                  <span>{copiedCode ? (lang === 'en' ? 'Copied' : 'কপি') : lang === 'en' ? 'Copy' : 'কপি'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextCode = createCryptoPairingCode();
+                    onUpdateProfile({
+                      ...activeProfile,
+                      androidPairingCode: nextCode,
+                    });
+                    onLog(
+                      'success',
+                      `Generated new pairing code (${nextCode}) for ${activeProfile.label}.`,
+                      `${activeProfile.label} এর জন্য নতুন পেয়ারিং কোড তৈরি হয়েছে (${nextCode})।`
+                    );
+                  }}
+                  title={lang === 'en' ? 'Generate new pairing code' : 'নতুন পেয়ারিং কোড তৈরি করুন'}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>{lang === 'en' ? 'New' : 'নতুন'}</span>
+                </button>
+              </div>
             </div>
           </div>
 

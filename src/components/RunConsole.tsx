@@ -21,7 +21,6 @@ import {
   ReceiptText,
   Pencil,
   User,
-  Radio,
   ChevronDown,
   ChevronUp,
   Globe,
@@ -30,17 +29,22 @@ import {
   Eye,
   EyeOff,
   Send,
+  Siren,
+  VolumeX,
 } from 'lucide-react';
 import {useMemo, useState} from 'react';
 import {AnimatePresence, motion} from 'motion/react';
 import {COPY} from '../data/i18n';
 import {IVAC_MISSIONS, PAYMENT_PROVIDERS} from '../data/ivacCatalog';
+import {matchProfileFieldsFromApplicant} from '../utils/pdfExtractor';
 import {DateDemoChecker} from './DateDemoChecker';
+import {ProfileOtpTimerBar} from './ProfileOtpTimerBar';
 import {ScheduleTimerBar} from './ScheduleTimerBar';
 import type {
   AutomationStage,
   DateServerSyncStatus,
   Language,
+  LiveOtpTimerState,
   LogEntry,
   ProfileSettings,
   RoundRobinState,
@@ -77,26 +81,27 @@ interface RunConsoleProps {
   onCheckLiveDateServer: () => void;
   onUpdateProfileCredentials: (
     profileId: string,
-    patch: {phone?: string; portalPassword?: string}
+    patch: {phone?: string; portalPassword?: string; autoFillOtp?: boolean}
   ) => void;
   onUpdateProfileOtp: (profileId: string, otpCode: string, pushToLive?: boolean) => void;
   onHitProfileSignIn: (profileId: string) => void;
-  onStart: () => void;
-  onPauseResume: () => void;
-  onStop: () => void;
+  onHitSelectedSignIn: () => void;
+  onResendProfileOtp: (profileId: string) => void;
+  liveOtpTimer: LiveOtpTimerState | null;
+  otpTimerNow: number;
   onTriggerOtpAlert: () => void;
   onTriggerSlotFound: (dateOverride?: string, timeSlotOverride?: string) => void;
   onTestConfirmPayment: () => void;
-  onTriggerPdfRetry: () => void;
   onProceedToPayment: () => void;
   onAutoFillPaymentPin: () => void;
   onAutoFillPaymentOtp: () => void;
   onConfirmPayment: () => void;
   onConfirmPaymentForProfile: (profileId: string) => void;
   onClearLogs: () => void;
-  onOpenProfiles: () => void;
   onEditProfile: (profileId: string) => void;
   onOpenVault: () => void;
+  sirenActive?: boolean;
+  onStopSiren?: () => void;
   schedule: ScheduleConfig;
   onScheduleChange: (next: ScheduleConfig) => void;
   onLog: (level: LogEntry['level'], en: string, bn: string) => void;
@@ -224,6 +229,10 @@ export function RunConsole({
   onUpdateProfileCredentials,
   onUpdateProfileOtp,
   onHitProfileSignIn,
+  onHitSelectedSignIn,
+  onResendProfileOtp,
+  liveOtpTimer,
+  otpTimerNow,
   onTriggerOtpAlert,
   onTriggerSlotFound,
   onTestConfirmPayment,
@@ -235,6 +244,8 @@ export function RunConsole({
   onClearLogs,
   onEditProfile,
   onOpenVault,
+  sirenActive = false,
+  onStopSiren,
   schedule,
   onScheduleChange,
   onLog,
@@ -429,6 +440,24 @@ export function RunConsole({
                 : lang === 'en'
                 ? 'Select All'
                 : 'সব নির্বাচন'}
+            </button>
+            <button
+              type="button"
+              onClick={onHitSelectedSignIn}
+              disabled={selectedProfileIds.length === 0}
+              title={
+                lang === 'en'
+                  ? 'Hit Sign-In simultaneously across multiple live IVAC tabs for all selected profiles'
+                  : 'নির্বাচিত সব প্রোফাইলের জন্য একসাথে একাধিক লাইভ IVAC ট্যাবে সাইন-ইন হিট করুন'
+              }
+              className="inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 dark:from-sky-500 dark:to-indigo-500 dark:hover:from-sky-400 dark:hover:to-indigo-400 px-3 py-1.5 text-xs font-bold text-white shadow-xs cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+            >
+              <LogIn className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {lang === 'en'
+                  ? `Multi Sign-In (${selectedProfileIds.length})`
+                  : `মাল্টি সাইন-ইন (${selectedProfileIds.length})`}
+              </span>
             </button>
             <button
               type="button"
@@ -766,6 +795,38 @@ export function RunConsole({
                               (lang === 'en' ? 'No mobile number' : 'মোবাইল নম্বর নেই')}
                           </span>
                         </div>
+                        {(() => {
+                          const mainInfo =
+                            p.webfiles?.[0]?.extractedApplicant ||
+                            (p.extractedApplicant?.sourceSlotIndex === 0 ? p.extractedApplicant : null);
+                          if (!mainInfo) return null;
+                          const matchedMainVisa = matchProfileFieldsFromApplicant(mainInfo);
+                          const mainVisaText = mainInfo.visaCategory
+                            ? lang === 'bn' && matchedMainVisa?.visaLabelBn
+                              ? matchedMainVisa.visaLabelBn
+                              : matchedMainVisa?.visaLabelEn || mainInfo.visaCategory
+                            : null;
+                          if (!mainVisaText && !mainInfo.bgdrNo && !mainInfo.passportNo) return null;
+                          return (
+                            <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px]">
+                              {mainVisaText && (
+                                <span className="rounded bg-emerald-500/12 border border-emerald-500/30 px-1.5 py-0.5 text-[9px] font-bold text-emerald-700 dark:text-emerald-300 leading-none">
+                                  {mainVisaText}
+                                </span>
+                              )}
+                              {mainInfo.bgdrNo && (
+                                <span className="font-mono text-slate-600 dark:text-slate-400">
+                                  {mainInfo.bgdrNo}
+                                </span>
+                              )}
+                              {mainInfo.passportNo && (
+                                <span className="font-mono text-slate-600 dark:text-slate-400">
+                                  PP: {mainInfo.passportNo}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </div>
 
                       <button
@@ -845,6 +906,84 @@ export function RunConsole({
                   })}
                 </div>
 
+                {/* Additional Uploaded PDFs (#2-#4) with Photo, Visa Category & Extracted Details (PDF #1 already shown above) */}
+                {(() => {
+                  const extraSlots = p.webfiles.filter((w) => w.slotIndex > 0 && Boolean(w.fileName));
+                  if (extraSlots.length === 0) return null;
+                  return (
+                    <div className="relative z-10 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.04] dark:bg-[#07111E] p-2 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[10px] font-bold text-emerald-800 dark:text-emerald-300">
+                        <span className="inline-flex items-center gap-1">
+                          <FileText className="h-3 w-3 shrink-0" />
+                          <span>
+                            {lang === 'en'
+                              ? `Additional PDFs (+${extraSlots.length})`
+                              : `অতিরিক্ত PDF (+${extraSlots.length})`}
+                          </span>
+                        </span>
+                      </div>
+                      <div className="space-y-1">
+                        {extraSlots.map((w) => {
+                          const info =
+                            w.extractedApplicant ||
+                            (p.extractedApplicant?.sourceSlotIndex === w.slotIndex
+                              ? p.extractedApplicant
+                              : null);
+                          const matchedVisa = info ? matchProfileFieldsFromApplicant(info) : null;
+                          const visaText = info?.visaCategory
+                            ? lang === 'bn' && matchedVisa?.visaLabelBn
+                              ? matchedVisa.visaLabelBn
+                              : matchedVisa?.visaLabelEn || info.visaCategory
+                            : null;
+                          return (
+                            <div
+                              key={w.slotIndex}
+                              className="flex items-start gap-2 rounded-md border border-slate-200/80 dark:border-slate-800 bg-white/85 dark:bg-[#0B1524] px-2 py-1.5 text-[10px]"
+                            >
+                              <div className="w-8 h-10 rounded border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-[#070E17] overflow-hidden shrink-0 flex items-center justify-center">
+                                {info?.photoDataUrl ? (
+                                  <img
+                                    src={info.photoDataUrl}
+                                    alt={info.fullName || w.fileName || `PDF #${w.slotIndex + 1}`}
+                                    className="h-full w-full object-cover object-top"
+                                  />
+                                ) : (
+                                  <User className="h-3.5 w-3.5 text-slate-400 dark:text-slate-600" />
+                                )}
+                              </div>
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="flex items-center justify-between gap-1.5 min-w-0">
+                                  <div className="flex items-center gap-1 min-w-0">
+                                    <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400 shrink-0">
+                                      #{w.slotIndex + 1}
+                                    </span>
+                                    <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                      {info?.fullName || w.fileName}
+                                    </span>
+                                  </div>
+                                  {visaText && (
+                                    <span className="shrink-0 rounded bg-emerald-500/12 border border-emerald-500/30 px-1.5 py-0.5 text-[9px] font-bold text-emerald-700 dark:text-emerald-300 leading-none">
+                                      {visaText}
+                                    </span>
+                                  )}
+                                </div>
+                                {info && (
+                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[9.5px] text-slate-600 dark:text-slate-400 tabular-nums">
+                                    {info.bgdrNo && <span>{info.bgdrNo}</span>}
+                                    {info.passportNo && <span>PP: {info.passportNo}</span>}
+                                    {info.mobileNo && <span>{info.mobileNo}</span>}
+                                    {info.email && <span className="truncate max-w-[160px]">{info.email}</span>}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {/* Per-Profile Manual Sign-In, Password & Auto-Webhook OTP Box */}
                 <div
                   className="relative z-10 rounded-lg border border-slate-200/90 dark:border-slate-800 bg-slate-50/85 dark:bg-[#070F1A]/90 p-2.5 space-y-2"
@@ -864,10 +1003,35 @@ export function RunConsole({
                       </span>
                     ) : (
                       <span className="text-[9px] font-mono text-slate-500 dark:text-slate-400">
-                        {lang === 'en' ? 'Manual Hit · Auto OTP' : 'ম্যানুয়াল হিট · অটো OTP'}
+                        {p.autoFillOtp === false
+                          ? lang === 'en'
+                            ? 'Manual OTP · Auto Sign-In'
+                            : 'ম্যানুয়াল OTP · অটো সাইন-ইন'
+                          : lang === 'en'
+                          ? 'Auto OTP · Auto Sign-In'
+                          : 'অটো OTP · অটো সাইন-ইন'}
                       </span>
                     )}
                   </div>
+
+                  <ProfileOtpTimerBar
+                    lang={lang}
+                    profileLabel={p.label}
+                    autoFillOtp={p.autoFillOtp !== false}
+                    isTimerTarget={
+                      Boolean(liveOtpTimer?.active) &&
+                      (liveOtpTimer?.profileId
+                        ? liveOtpTimer.profileId === p.id
+                        : p.id === activeProfile.id)
+                    }
+                    liveOtpTimer={liveOtpTimer}
+                    otpTimerNow={otpTimerNow}
+                    onToggleOtpMode={(nextAuto) =>
+                      onUpdateProfileCredentials(p.id, {autoFillOtp: nextAuto})
+                    }
+                    onResendOtp={() => onResendProfileOtp(p.id)}
+                    compact
+                  />
 
                   <div className="grid grid-cols-2 gap-1.5">
                     <input
@@ -917,8 +1081,20 @@ export function RunConsole({
                         inputMode="numeric"
                         value={pState?.loginOtp || ''}
                         onChange={(e) => onUpdateProfileOtp(p.id, e.target.value, false)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && (pState?.loginOtp || '').length >= 4) {
+                            e.preventDefault();
+                            onUpdateProfileOtp(p.id, pState?.loginOtp || '', true);
+                          }
+                        }}
                         placeholder={
-                          lang === 'en' ? 'OTP (Auto Webhook)' : 'OTP (অটো ওয়েবহুক)'
+                          p.autoFillOtp === false
+                            ? lang === 'en'
+                              ? 'Type OTP (Auto Sign-In)'
+                              : 'OTP লিখুন (অটো সাইন-ইন)'
+                            : lang === 'en'
+                            ? 'OTP (Auto Webhook / Manual)'
+                            : 'OTP (অটো ওয়েবহুক / ম্যানুয়াল)'
                         }
                         aria-label={`OTP for ${p.label}`}
                         className={`w-full min-w-0 rounded-md border px-2 py-1.5 pr-7 text-[11px] font-mono font-bold tracking-widest tabular-nums focus:outline-none ${
@@ -935,8 +1111,8 @@ export function RunConsole({
                           }
                           title={
                             lang === 'en'
-                              ? 'Fill OTP into live IVAC server now'
-                              : 'এই OTP এখনই লাইভ সার্ভারে বসান'
+                              ? 'Fill OTP & Sign-In on live IVAC server now'
+                              : 'এই OTP লাইভ সার্ভারে ফিলাপ করে এখনই সাইন-ইন করুন'
                           }
                           aria-label={`Send OTP to live server for ${p.label}`}
                           className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15 cursor-pointer"
@@ -1149,167 +1325,6 @@ export function RunConsole({
             );
           })}
         </div>
-
-        {/* Real Live IVAC Date Server Open Notification & Signal Banner below Profile Cards */}
-        <AnimatePresence mode="wait">
-          {serverSync.serverOpen && serverSync.availableDates.length > 0 ? (
-            <motion.div
-              key="server-open-signal"
-              initial={{opacity: 0, y: 6}}
-              animate={{opacity: 1, y: 0}}
-              exit={{opacity: 0, y: -4}}
-              transition={{duration: 0.25}}
-              role="status"
-              aria-live="polite"
-              className="runner-pulse-confirmed rounded-xl border border-emerald-500/55 dark:border-emerald-400/50 bg-gradient-to-r from-emerald-50 via-teal-50/75 to-emerald-50/60 dark:from-emerald-950/50 dark:via-teal-950/35 dark:to-[#0C1C26] px-3.5 py-3 flex flex-wrap items-center justify-between gap-3"
-            >
-              <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                <div className="mt-0.5 flex items-center justify-center h-8 w-8 rounded-lg bg-emerald-500/15 dark:bg-emerald-400/15 border border-emerald-500/35 shrink-0 relative">
-                  <Radio className="h-4 w-4 text-emerald-600 dark:text-emerald-300" />
-                  <span className="absolute -top-1 -right-1 flex h-3 w-3" aria-hidden="true">
-                    <span className="stage-dot-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
-                    <span className="relative inline-flex h-3 w-3 rounded-full bg-emerald-500 status-led-glow-green ring-2 ring-white dark:ring-[#0D1624]" />
-                  </span>
-                </div>
-
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs sm:text-sm font-extrabold text-emerald-900 dark:text-emerald-200">
-                      {lang === 'en'
-                        ? 'LIVE IVAC Date Server OPEN! Real Dates Detected'
-                        : 'লাইভ ডেট সার্ভার ওপেন হয়েছে! আসল ডেট পাওয়া গেছে'}
-                    </span>
-                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/45 bg-emerald-600 dark:bg-emerald-500 px-2 py-0.5 text-[10px] font-mono font-bold uppercase text-white dark:text-slate-950 whitespace-nowrap">
-                      <BellRing className="h-2.5 w-2.5 shrink-0" />
-                      <span>
-                        {lang === 'en'
-                          ? `REAL LIVE · ${serverSync.availableDates.length} DATES`
-                          : `রিয়াল লাইভ · ${serverSync.availableDates.length}টি তারিখ`}
-                      </span>
-                    </span>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-emerald-800/90 dark:text-emerald-200/85">
-                    {serverSync.availableDates.slice(0, 6).map((d) => (
-                      <span
-                        key={d}
-                        className="rounded border border-emerald-500/30 bg-white/80 dark:bg-[#0B1726]/85 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:text-emerald-200 tabular-nums"
-                      >
-                        {d}
-                      </span>
-                    ))}
-                    {serverSync.availableDates.length > 6 && (
-                      <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                        +{serverSync.availableDates.length - 6}{' '}
-                        {lang === 'en' ? 'more' : 'আরও'}
-                      </span>
-                    )}
-                    <span className="text-[10px] text-slate-600 dark:text-slate-400">
-                      · {serverSync.source === 'live_ivac_tab' ? 'Live IVAC Tab' : serverSync.endpointRevision}
-                      {serverSync.latencyMs ? ` · ${serverSync.latencyMs}ms` : ''}
-                      {serverSync.lastCheckedAt ? ` · ${serverSync.lastCheckedAt}` : ''}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={onCheckLiveDateServer}
-                  className="inline-flex items-center gap-1 rounded-full border border-emerald-500/45 bg-white/90 dark:bg-[#0C1826] hover:bg-emerald-50 dark:hover:bg-emerald-950/60 px-2.5 py-1.5 text-[11px] font-bold text-emerald-800 dark:text-emerald-200 cursor-pointer whitespace-nowrap"
-                >
-                  <RefreshCw className="h-3 w-3" />
-                  <span>{lang === 'en' ? 'Re-check' : 'রি-চেক'}</span>
-                </button>
-                {runningCount > 0 ? (
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/45 bg-white/90 dark:bg-[#0C1826] px-3 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
-                    <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
-                    <span>
-                      {lang === 'en'
-                        ? `Hitting (${runningCount})`
-                        : `হিট চলছে (${runningCount})`}
-                    </span>
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={onStartSelected}
-                    disabled={selectedProfileIds.length === 0}
-                    className="ctrl-btn-spin ctrl-btn-start inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-500 dark:from-emerald-500 dark:via-emerald-400 dark:to-teal-400 px-3.5 py-1.5 text-xs font-bold text-white dark:text-slate-950 shadow-sm shadow-emerald-600/25 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
-                  >
-                    <Play className="h-3.5 w-3.5 fill-current" />
-                    <span>
-                      {lang === 'en'
-                        ? `Start Now (${selectedProfileIds.length})`
-                        : `এখনই স্টার্ট করুন (${selectedProfileIds.length})`}
-                    </span>
-                  </button>
-                )}
-              </div>
-            </motion.div>
-          ) : (
-            <motion.div
-              key="server-closed-signal"
-              initial={{opacity: 0, y: 4}}
-              animate={{opacity: 1, y: 0}}
-              exit={{opacity: 0}}
-              transition={{duration: 0.2}}
-              className="rounded-xl border border-amber-400/45 dark:border-amber-500/35 bg-amber-50/65 dark:bg-amber-950/25 px-3.5 py-3 space-y-1.5 text-xs"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden="true">
-                    <span className="stage-dot-ping absolute inline-flex h-full w-full rounded-full bg-amber-400" />
-                    <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-amber-500" />
-                  </span>
-                  <span className="font-extrabold text-amber-950 dark:text-amber-200">
-                    {serverSync.liveStatus === 'waiting_login'
-                      ? lang === 'en'
-                        ? 'Live IVAC Sign-In Connected — Waiting for Date Page'
-                        : 'লাইভ IVAC সাইন-ইন যুক্ত আছে — সাইন-ইন করে ডেট পেজে যান'
-                      : serverSync.liveStatus === 'no_slots_yet'
-                      ? lang === 'en'
-                        ? 'Real Live IVAC Checked — No Dates Released Yet'
-                        : 'রিয়াল লাইভ IVAC চেক হয়েছে — এখনো ডেট ছাড়েনি'
-                      : serverSync.liveStatus === 'cloudflare_or_busy'
-                      ? lang === 'en'
-                        ? 'Live IVAC Server Protected / Busy (Cloudflare)'
-                        : 'লাইভ IVAC সার্ভার ব্যস্ত / Cloudflare সুরক্ষা সক্রিয়'
-                      : serverSync.liveStatus === 'offline'
-                      ? lang === 'en'
-                        ? 'Live IVAC Server Unreachable — Retrying'
-                        : 'লাইভ IVAC সার্ভারে সংযোগ পাওয়া যাচ্ছে না — আবার চেষ্টা চলছে'
-                      : lang === 'en'
-                      ? 'Monitoring Real IVAC Server — Waiting for Date Release'
-                      : 'রিয়াল IVAC সার্ভার মনিটরিং চলছে — ডেট ছাড়ার অপেক্ষায়'}
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-white/80 dark:bg-[#0D1624] px-2 py-0.5 text-[10px] font-mono font-semibold text-amber-900 dark:text-amber-200 tabular-nums">
-                    <Globe className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
-                    <span>
-                      {serverSync.httpStatus ? `HTTP ${serverSync.httpStatus}` : 'LIVE'}
-                      {serverSync.latencyMs ? ` · ${serverSync.latencyMs}ms` : ''}
-                      {serverSync.lastCheckedAt ? ` · ${serverSync.lastCheckedAt}` : ''}
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={onCheckLiveDateServer}
-                    className="inline-flex items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 px-2.5 py-1 text-[11px] font-bold text-amber-950 dark:text-amber-200 transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                    <span>{lang === 'en' ? 'Check Live Now' : 'এখনই রিয়াল চেক'}</span>
-                  </button>
-                </div>
-              </div>
-              <p className="text-[11px] leading-relaxed text-amber-900/90 dark:text-amber-200/85 whitespace-normal break-words">
-                {lang === 'en' ? serverSync.lastNoteEn : serverSync.lastNoteBn}
-              </p>
-            </motion.div>
-          )}
-        </AnimatePresence>
       </section>
 
       {/* Date Server Update Auto-Detect & Self-Heal Full Report Panel */}
@@ -1534,6 +1549,7 @@ export function RunConsole({
           <AnimatePresence>
             {(state.foundDate || state.stage === 'payment' || state.stage === 'confirmed') && (
               <motion.section
+                id="slot-payment-panel"
                 key={`payment-${profile.id}`}
                 initial={{opacity: 0, y: 12, scale: 0.985}}
                 animate={{opacity: 1, y: 0, scale: 1}}
@@ -1559,6 +1575,8 @@ export function RunConsole({
                         <span className="h-3 w-3 rounded-full bg-green-500 shrink-0 shadow-xs shadow-green-500/70" />
                         <CheckCircle2 className="h-5 w-5" />
                       </>
+                    ) : sirenActive ? (
+                      <Siren className="h-5 w-5 text-rose-600 dark:text-rose-400 animate-bounce" />
                     ) : (
                       <CreditCard className="h-5 w-5" />
                     )}
@@ -1571,19 +1589,31 @@ export function RunConsole({
                     {lang === 'en' ? paymentMeta?.nameEn : paymentMeta?.nameBn}
                   </p>
                 </div>
-                {linkedCredential ? (
-                  <span className="text-xs font-mono text-emerald-700 dark:text-emerald-300">
-                    Vault: {linkedCredential.label}
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={onOpenVault}
-                    className="text-xs font-semibold text-amber-700 dark:text-amber-300 underline cursor-pointer"
-                  >
-                    {lang === 'en' ? 'Unlock / Link Vault PIN' : 'ভল্ট পিন লিংক করুন'}
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {sirenActive && state.stage !== 'confirmed' && onStopSiren && (
+                    <button
+                      type="button"
+                      onClick={onStopSiren}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 hover:bg-rose-500 px-3 py-1 text-xs font-bold text-white shadow-xs animate-pulse cursor-pointer"
+                    >
+                      <VolumeX className="h-3.5 w-3.5" />
+                      <span>{lang === 'en' ? 'Stop Siren' : 'সাইরেন বন্ধ'}</span>
+                    </button>
+                  )}
+                  {linkedCredential ? (
+                    <span className="text-xs font-mono text-emerald-700 dark:text-emerald-300">
+                      Vault: {linkedCredential.label}
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={onOpenVault}
+                      className="text-xs font-semibold text-amber-700 dark:text-amber-300 underline cursor-pointer"
+                    >
+                      {lang === 'en' ? 'Unlock / Link Vault PIN' : 'ভল্ট পিন লিংক করুন'}
+                    </button>
+                  )}
+                </div>
               </div>
 
               {state.stage !== 'confirmed' && (

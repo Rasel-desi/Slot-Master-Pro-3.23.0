@@ -116,7 +116,8 @@ export type AlertPattern =
   | 'pulse'
   | 'chime'
   | 'bell'
-  | 'fanfare';
+  | 'fanfare'
+  | 'siren';
 
 export interface AlertToneSettings {
   frequency: number; // Hz (220..2000)
@@ -130,6 +131,7 @@ export interface AudioConfig {
   enabled: boolean;
   volume: number; // 0..1
   browserNotifications: boolean;
+  emergencySirenOnSlotFound: boolean;
   otpAlert: AlertToneSettings;
   slotAlert: AlertToneSettings;
   paymentAlert: AlertToneSettings;
@@ -212,6 +214,20 @@ export interface AndroidOtpEvent {
   otpCode: string;
   kind: 'login' | 'payment';
   receivedAt: string;
+}
+
+export interface LiveOtpTimerState {
+  profileId?: string;
+  active: boolean;
+  otpInputVisible: boolean;
+  remainingSec: number;
+  expiresAt: number | null;
+  expired: boolean;
+  resendAvailable: boolean;
+  resendButtonText?: string;
+  rawTimerText?: string;
+  portalUrl?: string;
+  updatedAt: number;
 }
 
 export interface DateServerReportEntry {

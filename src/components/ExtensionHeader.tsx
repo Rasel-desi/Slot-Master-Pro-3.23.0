@@ -7,7 +7,6 @@ import {
   PlayCircle,
   Users,
   ShieldCheck,
-  Puzzle,
   Settings,
   type LucideIcon,
 } from 'lucide-react';
@@ -62,10 +61,8 @@ export function ExtensionHeader({
   }[] = [
     {id: 'run', label: t.navRun, icon: PlayCircle, iconColor: 'text-emerald-500 dark:text-emerald-400'},
     {id: 'profiles', label: t.navProfiles, icon: Users, iconColor: 'text-cyan-600 dark:text-cyan-400'},
-    {id: 'settings', label: t.navSettings, icon: Settings, iconColor: 'text-teal-600 dark:text-teal-400'},
-    {id: 'extension', label: t.navExtension, icon: Puzzle, iconColor: 'text-amber-600 dark:text-amber-400'},
-    {id: 'android', label: t.navAndroid, icon: Smartphone, iconColor: 'text-violet-600 dark:text-violet-400'},
     {id: 'vault', label: t.navVault, icon: ShieldCheck, iconColor: 'text-sky-600 dark:text-sky-400'},
+    {id: 'settings', label: t.navSettings, icon: Settings, iconColor: 'text-teal-600 dark:text-teal-400'},
   ];
 
   const handleNavWheel = (e: WheelEvent<HTMLElement>) => {
@@ -84,15 +81,15 @@ export function ExtensionHeader({
           <button
             type="button"
             onClick={() => onTabChange('run')}
-            className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-lg cursor-pointer"
+            className="flex items-center gap-2 text-left min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-lg cursor-pointer"
           >
             <img
               src={extensionIconUrl}
               alt="Slot Master Pro 3.26.0"
               referrerPolicy="no-referrer"
-              className="h-8 w-8 rounded-lg object-cover border border-slate-200 dark:border-slate-700"
+              className="h-8 w-8 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
             />
-            <span className="text-base md:text-lg font-bold tracking-tight text-slate-900 dark:text-slate-50">
+            <span className="text-sm sm:text-base md:text-lg font-bold tracking-tight text-slate-900 dark:text-slate-50 truncate">
               {t.brand}
             </span>
           </button>
@@ -104,7 +101,9 @@ export function ExtensionHeader({
             className="hidden lg:flex items-center gap-1.5 min-w-0 max-w-full overflow-x-auto nav-menu-scrollbar rounded-full bg-slate-100/85 dark:bg-[#0B1524]/90 p-1.5 nav-rail-animated shadow-xs"
           >
             {navItems.map((item) => {
-              const active = activeTab === item.id;
+              const active =
+                activeTab === item.id ||
+                (item.id === 'settings' && (activeTab === 'extension' || activeTab === 'android'));
               const Icon = item.icon;
               return (
                 <button
@@ -251,7 +250,9 @@ export function ExtensionHeader({
           className="flex lg:hidden items-center justify-start gap-2 overflow-x-scroll nav-menu-scrollbar px-3 pt-2 pb-2 border-t border-slate-100 dark:border-slate-800/70"
         >
           {navItems.map((item) => {
-            const active = activeTab === item.id;
+            const active =
+              activeTab === item.id ||
+              (item.id === 'settings' && (activeTab === 'extension' || activeTab === 'android'));
             const Icon = item.icon;
             return (
               <button

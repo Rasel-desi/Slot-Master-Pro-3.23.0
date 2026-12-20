@@ -5,7 +5,7 @@
 // 3. Prevents Chrome's toolbar popup from closing when opening OS file pickers (<input type="file">)
 // 4. Syncs live automation state (Start/Pause/Stop/Power/Profile/OTP) with background.js & content.js
 
-import type {ActiveTab, ProfileSettings} from '../types';
+import type {ActiveTab, LiveOtpTimerState, ProfileSettings} from '../types';
 import {IVAC_MISSIONS} from '../data/ivacCatalog';
 
 interface ChromeWindowCreateOptions {
@@ -274,6 +274,50 @@ export function hitLiveSignIn(profile: ProfileSettings): void {
   });
 }
 
+export function hitMultiLiveSignIn(profiles: ProfileSettings[]): void {
+  if (!isChromeExtension() || !isExtContextValid() || profiles.length === 0) return;
+  sendExtMessage({
+    type: 'HIT_MULTI_LIVE_SIGNIN',
+    items: profiles.map((p) => ({
+      profileId: p.id,
+      profile: buildExtProfilePayload(p),
+      pairingCode: (p.androidPairingCode || '').trim().toUpperCase(),
+    })),
+  });
+}
+
+export function resendLiveOtp(profile: ProfileSettings): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  const payload = buildExtProfilePayload(profile);
+  sendExtMessage({
+    type: 'RESEND_OTP_ACTIVE_TAB',
+    profileId: profile.id,
+    profile: payload,
+  });
+}
+
+export function pushOtpToLiveTab(
+  otpCode: string,
+  options?: {
+    autoSubmit?: boolean;
+    forceManual?: boolean;
+    source?: 'auto' | 'manual';
+    profileId?: string;
+  }
+): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  const clean = String(otpCode || '').replace(/\D/g, '').slice(0, 8);
+  if (clean.length < 4) return;
+  sendExtMessage({
+    type: 'FILL_OTP_ACTIVE_TAB',
+    otpCode: clean,
+    autoSubmit: options?.autoSubmit !== false,
+    forceManual: Boolean(options?.forceManual),
+    source: options?.source || (options?.forceManual ? 'manual' : 'auto'),
+    profileId: options?.profileId || '',
+  });
+}
+
 export interface ExtOtpRecord {
   id: string;
   otpCode: string;
@@ -281,6 +325,8 @@ export interface ExtOtpRecord {
   kind?: 'login' | 'payment';
   pairingCode?: string;
   receivedAt?: number;
+  source?: 'auto' | 'manual' | 'webhook';
+  forceManual?: boolean;
 }
 
 export interface ExtLiveStepRecord {
@@ -326,6 +372,19 @@ export async function readExtLiveDateServerStatus(): Promise<ExtLiveDateServerSt
   }
 }
 
+export async function readExtLiveOtpTimerState(): Promise<LiveOtpTimerState | null> {
+  if (!isChromeExtension() || !isExtContextValid()) return null;
+  const ch = getChrome();
+  if (!ch?.storage?.local?.get) return null;
+  try {
+    const res = await ch.storage.local.get(['liveOtpTimerState']);
+    const val = res?.liveOtpTimerState as LiveOtpTimerState | undefined;
+    return val && typeof val === 'object' ? val : null;
+  } catch {
+    return null;
+  }
+}
+
 export function requestExtLiveDateServerCheck(): void {
   sendExtMessage({type: 'CHECK_LIVE_DATE_SERVER'});
 }
@@ -335,6 +394,7 @@ export function subscribeExtStorageEvents(handlers: {
   onLiveStep?: (step: ExtLiveStepRecord) => void;
   onLiveSlotFound?: (slot: ExtLiveSlotEvent) => void;
   onLiveDateServerStatus?: (status: ExtLiveDateServerStatus) => void;
+  onLiveOtpTimer?: (timer: LiveOtpTimerState) => void;
 }): () => void {
   if (!isChromeExtension() || !isExtContextValid()) return () => {};
   const ch = getChrome();
@@ -360,6 +420,10 @@ export function subscribeExtStorageEvents(handlers: {
     const dsVal = changes.liveDateServerStatus?.newValue as ExtLiveDateServerStatus | undefined;
     if (dsVal && typeof dsVal === 'object' && handlers.onLiveDateServerStatus) {
       handlers.onLiveDateServerStatus(dsVal);
+    }
+    const otpTimerVal = changes.liveOtpTimerState?.newValue as LiveOtpTimerState | undefined;
+    if (otpTimerVal && typeof otpTimerVal === 'object' && handlers.onLiveOtpTimer) {
+      handlers.onLiveOtpTimer(otpTimerVal);
     }
   };
 

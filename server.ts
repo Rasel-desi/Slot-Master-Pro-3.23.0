@@ -520,8 +520,10 @@ async function startServer() {
 
       const body = req.body as Record<string, unknown> | undefined;
       const imageBase64Raw = typeof body?.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+      const secondaryImageBase64Raw =
+        typeof body?.secondaryImageBase64 === 'string' ? body.secondaryImageBase64.trim() : '';
       const rawText =
-        typeof body?.rawText === 'string' ? body.rawText.trim().slice(0, 6000) : '';
+        typeof body?.rawText === 'string' ? body.rawText.trim().slice(0, 12000) : '';
       const mimeType =
         body?.mimeType === 'image/png' ||
         body?.mimeType === 'image/jpeg' ||
@@ -535,11 +537,16 @@ async function startServer() {
       }
 
       const cleanedBase64 = imageBase64Raw.replace(/^data:[^;]+;base64,/, '');
+      const cleanedSecondaryBase64 = secondaryImageBase64Raw
+        ? secondaryImageBase64Raw.replace(/^data:[^;]+;base64,/, '')
+        : '';
 
       try {
         const ai = createGeminiClient();
         const promptText =
-          'Extract the MAIN VISA APPLICANT details from this Indian Visa / IVAC webfile PDF page. ' +
+          'Extract the MAIN VISA APPLICANT details from this Indian Visa / IVAC webfile PDF' +
+          (cleanedSecondaryBase64 ? ' (Page 1 image and Page 2 image are both attached)' : ' page') +
+          '. ' +
           'Return exact values for:\n' +
           '- givenName (STRICTLY the main applicant\'s "Given Name" / "Given Name/s" / "First Name" from Personal Particulars; exact letter-for-letter spelling as printed on the PDF; "" if not split)\n' +
           '- surname (STRICTLY the main applicant\'s "Surname" / "Last Name" from Personal Particulars; return "" if blank, NIL, N/A, NONE, or dashes)\n' +
@@ -551,27 +558,40 @@ async function startServer() {
           '- dateOfBirth (look carefully for "Date of Birth", "DOB", or birth date; return strictly in YYYY-MM-DD format if clearly readable, e.g. 15-DEC-1992 -> 1992-12-15, 05/03/1995 -> 1995-03-05)\n' +
           '- missionName (Indian Mission city such as Dhaka, Chattogram/Chittagong, Rajshahi, Khulna, or Sylhet)\n' +
           '- centerName (IVAC center name such as Jamuna Future Park, Motijheel, Cumilla, Noakhali, Brahmanbaria, Bogura, Rangpur, Thakurgaon, Kushtia, Jashore, Satkhira, Barishal, or Mymensingh)\n' +
-          '- visaCategory (STRICTLY the "Visa Type" / "Category" such as Medical, Medical Attendant, Tourist, Business, Student, Entry Visa (X), Double Entry, Transit, Employment, Conference, Research, or Journalist. NEVER use "No. of Entries" like Single/Double/Multiple unless the Visa Type itself is literally Double Entry.)\n' +
+          '- visaCategory (STRICTLY the CURRENT applied "Type of Visa" / "Visa Category" from "Details of Visa Sought" — check Page 1, Page 2 image if attached, AND the full multi-page rawText below! NEVER return generic form headers like "Regular Visa", "Regular/Paper Visa", "Paper Visa", "Online Visa", or "E-Visa". If Type of Visa is Medical and Sub-Type/Purpose is Attendant / Medical Attendant / Accompanying Patient / MX, return "Medical Attendant". Valid values include: Medical, Medical Attendant, Tourist, Business, Student, Entry Visa (X), Double Entry, Transit, Employment, Conference, Research, Journalist, Others. NEVER read from "Previous Visa" / "Have you ever visited India" and NEVER confuse "No. of Entries" like Single/Multiple with Visa Type unless the Visa Type itself is Double Entry.)\n' +
           'If a field is not visible or unreadable, return an empty string "".\n' +
-          'PHOTO LOCATION (CRITICAL): Locate ONLY the real human applicant\'s rectangular passport-style photograph showing a PERSON\'S FACE, HEAD, AND SHOULDERS (on Indian Visa / IVAC webfile forms this is commonly directly BELOW the top-left logo/emblem, or in the top-right photo box). ' +
+          'PHOTO LOCATION (CRITICAL): Locate ONLY the real human applicant\'s rectangular passport-style photograph on PAGE 1 showing a PERSON\'S FACE, HEAD, AND SHOULDERS (on Indian Visa / IVAC webfile forms this is commonly directly BELOW the top-left logo/emblem, or in the top-right photo box). ' +
           'NEVER select any logo, emblem, Ashoka pillar/lion symbol, Indian flag, IVAC badge, watermark, signature, stamp, QR code, or barcode. ' +
-          'Return photoBox with normalized coordinates ymin, xmin, ymax, xmax on a 0 to 1000 scale (top-left origin). If no real human portrait photo is visible, set photoBoxFound to false and zeros.' +
-          (rawText ? `\n\nEmbedded PDF text (for faster exact reading):\n"""\n${rawText}\n"""` : '');
+          'Return photoBox with normalized coordinates ymin, xmin, ymax, xmax on a 0 to 1000 scale (top-left origin of Page 1). If no real human portrait photo is visible, set photoBoxFound to false and zeros.' +
+          (rawText ? `\n\nEmbedded PDF text (Page 1 & Page 2 combined, for exact reading):\n"""\n${rawText}\n"""` : '');
+
+        const contentParts: Array<
+          | {inlineData: {mimeType: string; data: string}}
+          | {text: string}
+        > = [
+          {
+            inlineData: {
+              mimeType,
+              data: cleanedBase64,
+            },
+          },
+        ];
+        if (cleanedSecondaryBase64) {
+          contentParts.push({
+            inlineData: {
+              mimeType: 'image/jpeg',
+              data: cleanedSecondaryBase64,
+            },
+          });
+        }
+        contentParts.push({
+          text: promptText,
+        });
 
         const response = await ai.models.generateContent({
           model: 'gemini-4-hydrogen',
           contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType,
-                  data: cleanedBase64,
-                },
-              },
-              {
-                text: promptText,
-              },
-            ],
+            parts: contentParts,
           },
           config: {
             systemInstruction:

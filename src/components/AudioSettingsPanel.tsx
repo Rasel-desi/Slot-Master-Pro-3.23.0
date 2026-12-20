@@ -2,6 +2,7 @@ import {
   Bell,
   Play,
   RotateCcw,
+  Siren,
   SlidersHorizontal,
   Volume2,
   VolumeX,
@@ -15,7 +16,12 @@ import type {
   AudioConfig,
   Language,
 } from '../types';
-import {DEFAULT_AUDIO_CONFIG, playAlertTone} from '../utils/audio';
+import {
+  DEFAULT_AUDIO_CONFIG,
+  playAlertTone,
+  startPaymentEmergencySiren,
+  stopPaymentEmergencySiren,
+} from '../utils/audio';
 
 type AlertKey = 'otpAlert' | 'slotAlert' | 'paymentAlert';
 
@@ -50,6 +56,7 @@ const PATTERNS: {
   {id: 'chime', labelEn: 'Chime', labelBn: 'চাইম', bars: [38, 58, 76, 100]},
   {id: 'bell', labelEn: 'Crystal Bell', labelBn: 'ক্রিস্টাল বেল', bars: [48, 66, 82, 100]},
   {id: 'fanfare', labelEn: 'Victory Chime', labelBn: 'রয়্যাল চাইম', bars: [36, 52, 68, 84, 100]},
+  {id: 'siren', labelEn: 'Emergency Siren', labelBn: 'ইমারজেন্সি সাইরেন', bars: [45, 95, 45, 95, 45]},
 ];
 
 const FREQ_PRESETS = [
@@ -83,10 +90,10 @@ export function AudioSettingsPanel({
     },
     {
       id: 'slotAlert',
-      labelEn: 'Slot Confirmed',
-      labelBn: 'স্লট কনফার্ম',
-      descEn: 'Bright crystal marimba-bell melody when an appointment slot is secured.',
-      descBn: 'অ্যাপয়েন্টমেন্ট স্লট কনফার্ম হলে মিষ্টি ও স্পষ্ট ক্রিস্টাল বেল সাউন্ড বাজবে।',
+      labelEn: 'Slot Found (Payment)',
+      labelBn: 'স্লট পাওয়া (পেমেন্ট)',
+      descEn: 'Urgent Emergency Siren alarm when a slot is captured so you can complete payment right away.',
+      descBn: 'স্লট পাওয়া মাত্রই পেমেন্ট করার জন্য জরুরি ইমারজেন্সি সাইরেন বাজবে।',
     },
     {
       id: 'paymentAlert',
@@ -224,6 +231,44 @@ export function AudioSettingsPanel({
               <span className="text-xs font-mono font-semibold tabular-nums text-slate-800 dark:text-slate-200 w-10 text-right">
                 {Math.round((audio.enabled ? audio.volume : 0) * 100)}%
               </span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <label className="flex items-center gap-2 text-xs font-semibold text-rose-700 dark:text-rose-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={audio.emergencySirenOnSlotFound !== false}
+                  onChange={(e) =>
+                    onAudioChange({
+                      ...audio,
+                      emergencySirenOnSlotFound: e.target.checked,
+                    })
+                  }
+                  className="h-4 w-4 rounded accent-rose-600"
+                />
+                <Siren className="h-3.5 w-3.5 text-rose-500 shrink-0" />
+                <span>
+                  {lang === 'en'
+                    ? 'Continuous Payment Emergency Siren when Slot Found'
+                    : 'স্লট পাওয়া গেলে টানা পেমেন্ট ইমারজেন্সি সাইরেন বাজবে'}
+                </span>
+              </label>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => startPaymentEmergencySiren(audio, true, 10_000)}
+                  className="rounded-md border border-rose-500/40 bg-rose-500/12 hover:bg-rose-500/20 px-2.5 py-1 text-[11px] font-bold text-rose-700 dark:text-rose-300 cursor-pointer"
+                >
+                  {lang === 'en' ? 'Test Siren' : 'সাইরেন টেস্ট'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stopPaymentEmergencySiren()}
+                  className="rounded-md border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  {lang === 'en' ? 'Stop' : 'বন্ধ'}
+                </button>
+              </div>
             </div>
           </div>
 

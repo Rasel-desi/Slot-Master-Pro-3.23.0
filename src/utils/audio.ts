@@ -2,8 +2,9 @@ import type {AlertToneSettings, AudioConfig} from '../types';
 
 export const DEFAULT_AUDIO_CONFIG: AudioConfig = {
   enabled: true,
-  volume: 0.82,
+  volume: 0.85,
   browserNotifications: true,
+  emergencySirenOnSlotFound: true,
   // Crisp twin high notification pips (clearly OTP)
   otpAlert: {
     frequency: 1046,
@@ -12,12 +13,12 @@ export const DEFAULT_AUDIO_CONFIG: AudioConfig = {
     durationMs: 120,
     repeatGapMs: 85,
   },
-  // Bright uplifting crystal marimba-bell cascade (clearly Slot Confirmed)
+  // Urgent rising/falling Emergency Siren (clearly Slot Found — Ready for Payment!)
   slotAlert: {
-    frequency: 784,
-    waveform: 'sine',
-    pattern: 'bell',
-    durationMs: 220,
+    frequency: 780,
+    waveform: 'sawtooth',
+    pattern: 'siren',
+    durationMs: 320,
     repeatGapMs: 100,
   },
   // Warm celebratory victory harp & major-9th chord chime (clearly Payment Confirmed)
@@ -54,7 +55,8 @@ export function mergeAudioConfig(raw: Partial<AudioConfig> | undefined | null): 
 
   const slotMerged =
     isLegacyDefaultTone(raw.slotAlert, 784, 'triangle', 'ascending') ||
-    isLegacyDefaultTone(raw.slotAlert, 659, 'sawtooth', 'pulse')
+    isLegacyDefaultTone(raw.slotAlert, 659, 'sawtooth', 'pulse') ||
+    isLegacyDefaultTone(raw.slotAlert, 784, 'sine', 'bell')
       ? {...DEFAULT_AUDIO_CONFIG.slotAlert}
       : {...DEFAULT_AUDIO_CONFIG.slotAlert, ...(raw.slotAlert || {})};
 
@@ -69,6 +71,10 @@ export function mergeAudioConfig(raw: Partial<AudioConfig> | undefined | null): 
       typeof raw.browserNotifications === 'boolean'
         ? raw.browserNotifications
         : DEFAULT_AUDIO_CONFIG.browserNotifications,
+    emergencySirenOnSlotFound:
+      typeof raw.emergencySirenOnSlotFound === 'boolean'
+        ? raw.emergencySirenOnSlotFound
+        : DEFAULT_AUDIO_CONFIG.emergencySirenOnSlotFound,
     otpAlert: otpMerged,
     slotAlert: slotMerged,
     paymentAlert: payMerged,
@@ -98,6 +104,145 @@ function getAudioContext(): AudioContext | null {
     audioCtx.resume().catch(() => {});
   }
   return audioCtx;
+}
+
+/**
+ * Plays a single urgent rising-and-falling Emergency Siren sweep cycle.
+ */
+function playSirenCycle(
+  baseFreq: number,
+  volume: number,
+  startDelayMs = 0,
+  cycleSec = 0.88
+) {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  const now = ctx.currentTime + startDelayMs / 1000;
+  const lowFreq = Math.max(480, Math.min(820, baseFreq * 0.78));
+  const highFreq = Math.max(1180, Math.min(1850, baseFreq * 1.78));
+  const peakGain = Math.max(0.05, Math.min(0.62, volume * 0.56));
+
+  const filter = ctx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.frequency.setValueAtTime(3400, now);
+  filter.Q.setValueAtTime(1.6, now);
+  filter.connect(ctx.destination);
+
+  // Main urgent sawtooth siren sweep
+  const osc1 = ctx.createOscillator();
+  const gain1 = ctx.createGain();
+  osc1.type = 'sawtooth';
+  osc1.frequency.setValueAtTime(lowFreq, now);
+  osc1.frequency.exponentialRampToValueAtTime(highFreq, now + cycleSec * 0.48);
+  osc1.frequency.exponentialRampToValueAtTime(lowFreq, now + cycleSec * 0.96);
+
+  gain1.gain.setValueAtTime(0.001, now);
+  gain1.gain.linearRampToValueAtTime(peakGain, now + 0.04);
+  gain1.gain.setValueAtTime(peakGain, now + cycleSec * 0.86);
+  gain1.gain.exponentialRampToValueAtTime(0.001, now + cycleSec);
+
+  osc1.connect(gain1);
+  gain1.connect(filter);
+  osc1.start(now);
+  osc1.stop(now + cycleSec + 0.03);
+
+  // Secondary harmonic siren oscillator for unmistakable emergency alarm presence
+  const osc2 = ctx.createOscillator();
+  const gain2 = ctx.createGain();
+  osc2.type = 'triangle';
+  osc2.frequency.setValueAtTime(lowFreq * 1.5, now);
+  osc2.frequency.exponentialRampToValueAtTime(highFreq * 1.35, now + cycleSec * 0.48);
+  osc2.frequency.exponentialRampToValueAtTime(lowFreq * 1.5, now + cycleSec * 0.96);
+
+  gain2.gain.setValueAtTime(0.001, now);
+  gain2.gain.linearRampToValueAtTime(peakGain * 0.48, now + 0.04);
+  gain2.gain.setValueAtTime(peakGain * 0.48, now + cycleSec * 0.86);
+  gain2.gain.exponentialRampToValueAtTime(0.001, now + cycleSec);
+
+  osc2.connect(gain2);
+  gain2.connect(filter);
+  osc2.start(now);
+  osc2.stop(now + cycleSec + 0.03);
+}
+
+// Continuous Emergency Siren loop manager (for Slot Found -> Payment!)
+let sirenIntervalId: number | null = null;
+let sirenAutoStopId: number | null = null;
+let sirenActiveFlag = false;
+const sirenListeners = new Set<(active: boolean) => void>();
+
+function notifySirenListeners(active: boolean) {
+  sirenActiveFlag = active;
+  sirenListeners.forEach((fn) => {
+    try {
+      fn(active);
+    } catch {
+      // ignore listener error
+    }
+  });
+}
+
+export function subscribeEmergencySiren(listener: (active: boolean) => void): () => void {
+  sirenListeners.add(listener);
+  listener(sirenActiveFlag);
+  return () => {
+    sirenListeners.delete(listener);
+  };
+}
+
+export function isPaymentEmergencySirenPlaying(): boolean {
+  return sirenActiveFlag;
+}
+
+export function stopPaymentEmergencySiren(): void {
+  if (typeof window !== 'undefined') {
+    if (sirenIntervalId !== null) {
+      window.clearInterval(sirenIntervalId);
+      sirenIntervalId = null;
+    }
+    if (sirenAutoStopId !== null) {
+      window.clearTimeout(sirenAutoStopId);
+      sirenAutoStopId = null;
+    }
+  }
+  if (sirenActiveFlag) {
+    notifySirenListeners(false);
+  }
+}
+
+/**
+ * Starts a continuous Emergency Siren alarm when an appointment slot is found
+ * so the user immediately hears it and completes payment in time.
+ * Keeps sounding until stopped manually, payment is confirmed, or 90s elapses.
+ */
+export function startPaymentEmergencySiren(
+  config: AudioConfig,
+  forcePreview = false,
+  maxDurationMs = 90_000
+): boolean {
+  if (typeof window === 'undefined') return false;
+  if (!forcePreview && (!config.enabled || config.volume <= 0)) return false;
+  if (!forcePreview && config.emergencySirenOnSlotFound === false) return false;
+
+  stopPaymentEmergencySiren();
+
+  const vol = forcePreview ? Math.max(0.55, config.volume) : Math.max(0.45, config.volume);
+  const baseFreq = config.slotAlert?.frequency || 780;
+
+  // Immediate urgent siren wail
+  playSirenCycle(baseFreq, vol, 0, 0.88);
+  notifySirenListeners(true);
+
+  sirenIntervalId = window.setInterval(() => {
+    playSirenCycle(baseFreq, vol, 0, 0.88);
+  }, 940);
+
+  sirenAutoStopId = window.setTimeout(() => {
+    stopPaymentEmergencySiren();
+  }, Math.max(3000, maxDurationMs));
+
+  return true;
 }
 
 /**
@@ -173,16 +318,14 @@ function playCrystalBellNote(
   startDelayMs: number,
   wave: OscillatorType
 ) {
-  // Primary warm tone + octave shimmer
   playTone(freq, durationMs, volume, startDelayMs, wave === 'sawtooth' ? 'triangle' : wave, 0.34);
-  // Delicate crystalline upper-fifth sparkle (3x partial at very low gain)
   playTone(freq * 3, Math.round(durationMs * 0.38), volume * 0.14, startDelayMs, 'sine', 0);
 }
 
 /** Play any customized alert tone according to its frequency, waveform, pattern, duration & gap */
 export function playAlertTone(tone: AlertToneSettings, config: AudioConfig, forcePreview = false) {
   if (!forcePreview && (!config.enabled || config.volume <= 0)) return;
-  const vol = forcePreview ? Math.max(0.3, config.volume) : config.volume;
+  const vol = forcePreview ? Math.max(0.35, config.volume) : config.volume;
   const base = tone.frequency;
   const dur = tone.durationMs;
   const step = dur + tone.repeatGapMs;
@@ -222,34 +365,34 @@ export function playAlertTone(tone: AlertToneSettings, config: AudioConfig, forc
       break;
     }
     case 'bell': {
-      // Slot Confirmed default: Bright, uplifting 2-phrase crystal marimba-bell alert (G5-B5-D6-G6)
       const g = Math.max(65, Math.round(tone.repeatGapMs * 0.85));
       const noteDur = Math.max(220, Math.round(dur * 1.35));
-      // Phrase 1: crisp rising triad
       playCrystalBellNote(base, noteDur, vol, 0, wave);
       playCrystalBellNote(base * 1.25, noteDur, vol, g, wave);
       playCrystalBellNote(base * 1.5, Math.round(noteDur * 1.25), vol, g * 2, wave);
-      // Phrase 2: sparkling high octave resolve + warm fifth harmony
       playCrystalBellNote(base * 2, Math.round(noteDur * 2.1), vol * 1.05, g * 3 + 25, wave);
       playTone(base * 1.5, Math.round(noteDur * 1.9), vol * 0.55, g * 3 + 25, 'sine', 0.15);
       break;
     }
     case 'fanfare': {
-      // Payment Confirmed default: Celebratory warm harp arpeggio + glowing major-9th success chord
       const g = Math.max(75, Math.round(tone.repeatGapMs * 0.82));
       const noteDur = Math.max(260, Math.round(dur * 1.4));
-      // Warm ascending major-9th harp sweep (C5 - E5 - G5 - B5 - D6 - C6)
       playCrystalBellNote(base, noteDur, vol * 0.92, 0, wave);
       playCrystalBellNote(base * 1.25, noteDur, vol * 0.95, g, wave);
       playCrystalBellNote(base * 1.5, Math.round(noteDur * 1.15), vol, g * 2, wave);
       playCrystalBellNote(base * 1.875, Math.round(noteDur * 1.2), vol * 0.9, g * 3, wave);
-      // Final celebratory chord bloom (octave root + fifth + tenth shimmer)
       const chordAt = g * 4 + 20;
       const chordDur = Math.max(680, Math.round(dur * 2.7));
       playCrystalBellNote(base * 2, chordDur, vol * 1.05, chordAt, wave);
       playTone(base * 1.5, Math.round(chordDur * 0.92), vol * 0.58, chordAt + 12, 'sine', 0.12);
       playTone(base * 1.25, Math.round(chordDur * 0.88), vol * 0.48, chordAt + 24, 'triangle', 0);
       playTone(base * 2.5, Math.round(chordDur * 0.7), vol * 0.32, chordAt + 40, 'sine', 0);
+      break;
+    }
+    case 'siren': {
+      // 2-cycle unmistakable urgent emergency siren burst for previews & alerts
+      playSirenCycle(base, vol, 0, 0.85);
+      playSirenCycle(base, vol, 900, 0.85);
       break;
     }
   }
@@ -260,13 +403,18 @@ export function playOtpSound(config: AudioConfig) {
   playAlertTone(config.otpAlert, config);
 }
 
-/** Play Slot Found alert using user's customized tone */
+/** Play Slot Found alert (starts continuous Emergency Siren if enabled, otherwise plays custom tone) */
 export function playSlotFoundSound(config: AudioConfig) {
+  if (config.emergencySirenOnSlotFound !== false) {
+    startPaymentEmergencySiren(config, false);
+    return;
+  }
   playAlertTone(config.slotAlert, config);
 }
 
-/** Play Payment Confirmed alert using user's customized tone */
+/** Play Payment Confirmed alert using user's customized tone (and stop any active siren) */
 export function playPaymentConfirmedSound(config: AudioConfig) {
+  stopPaymentEmergencySiren();
   playAlertTone(config.paymentAlert, config);
 }
 

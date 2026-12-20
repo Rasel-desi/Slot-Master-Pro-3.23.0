@@ -1,13 +1,14 @@
-import {Copy, Crop, Download, Eye, FileText, FileUp, Loader2, LogIn, Pencil, Plus, Printer, RefreshCw, Search, Send, Share2, ShieldCheck, Smartphone, Trash2, CheckCircle2, AlertCircle, CalendarDays, Upload, X, Zap} from 'lucide-react';
+import {Copy, Crop, Download, Eye, EyeOff, FileText, FileUp, Loader2, LogIn, Pencil, Plus, Printer, RefreshCw, Search, Send, Share2, ShieldCheck, Smartphone, Trash2, CheckCircle2, AlertCircle, CalendarDays, Upload, User, X, Zap} from 'lucide-react';
 import {COPY} from '../data/i18n';
 import {createDefaultProfile, DEFAULT_AVAILABLE_DATES, DEMO_PROFILE_ID, INDIAN_VISA_PRESETS, IVAC_MISSIONS, PAYMENT_PROVIDERS, VISA_CATEGORIES} from '../data/ivacCatalog';
-import type {Language, PaymentProvider, ProfileSettings, RoundRobinState, VaultCredential, WebfileSlot} from '../types';
+import type {Language, LiveOtpTimerState, PaymentProvider, ProfileSettings, RoundRobinState, VaultCredential, WebfileSlot} from '../types';
 import {formatBytes, savePdfFile, getPdfFile, deletePdfFile} from '../utils/pdfStore';
-import {computeBlobSha256, extractApplicantFromPdf, matchProfileFieldsFromApplicant, normalizeDateToIso, prewarmPdfWorker} from '../utils/pdfExtractor';
+import {computeBlobSha256, extractApplicantFromPdf, matchProfileFieldsFromApplicant, normalizeDateToIso, normalizeEmailForMatch, normalizeMobileForMatch, prewarmPdfWorker, validateAdditionalPdfContactMatch} from '../utils/pdfExtractor';
 import {syncProfileLabel} from '../utils/profileLabel';
 import {ApplicantDetailsCard} from './ApplicantDetailsCard';
 import {PdfPreviewModal} from './PdfPreviewModal';
 import {PdfPhotoCropModal} from './PdfPhotoCropModal';
+import {ProfileOtpTimerBar} from './ProfileOtpTimerBar';
 import {useEffect, useMemo, useRef, useState} from 'react';
 import type {ApplicantPdfDetails} from '../types';
 
@@ -16,6 +17,8 @@ interface ProfilesManagerProps {
   profiles: ProfileSettings[];
   activeProfile: ProfileSettings;
   activeProfileState?: RoundRobinState;
+  liveOtpTimer?: LiveOtpTimerState | null;
+  otpTimerNow?: number;
   vaultCredentials: VaultCredential[];
   onSelectProfile: (id: string) => void;
   onAddProfile: () => void;
@@ -24,6 +27,7 @@ interface ProfilesManagerProps {
   onUpdateProfile: (profile: ProfileSettings) => void;
   onUpdateProfileOtp?: (profileId: string, otpCode: string, pushToLive?: boolean) => void;
   onHitProfileSignIn?: (profileId: string) => void;
+  onResendProfileOtp?: (profileId: string) => void;
   onImportProfiles: (imported: ProfileSettings[]) => void;
   onRunPdfUploadQueue: (profileId: string, onlyFailed?: boolean) => void;
   onDownloadSlip: (profile: ProfileSettings) => void;
@@ -36,6 +40,8 @@ export function ProfilesManager({
   profiles,
   activeProfile,
   activeProfileState,
+  liveOtpTimer = null,
+  otpTimerNow = Date.now(),
   vaultCredentials,
   onSelectProfile,
   onAddProfile,
@@ -44,6 +50,7 @@ export function ProfilesManager({
   onUpdateProfile,
   onUpdateProfileOtp,
   onHitProfileSignIn,
+  onResendProfileOtp,
   onImportProfiles,
   onRunPdfUploadQueue,
   onDownloadSlip,
@@ -52,6 +59,7 @@ export function ProfilesManager({
 }: ProfilesManagerProps) {
   const t = COPY[lang];
   const [newDateInput, setNewDateInput] = useState('');
+  const [showPortalPassword, setShowPortalPassword] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [jsonFeedback, setJsonFeedback] = useState<{ok: boolean; text: string} | null>(null);
@@ -484,14 +492,116 @@ export function ProfilesManager({
         return;
       }
 
-      const previousSlot = targetProfile.webfiles[slotIndex];
-      const fileId = `pdf-${targetProfile.id}-${slotIndex}-${Date.now()}`;
+      let preExtractedDetails: ApplicantPdfDetails | null = null;
+
+      // Strict contact verification for additional PDFs (#2, #3, #4):
+      // Mobile number AND email MUST match Main PDF (#1) before allowing upload into the same profile!
+      if (slotIndex > 0) {
+        const serialNumber = slotIndex + 1;
+        const mainSlotRef = targetProfile.webfiles[0];
+        const mainSlotKeyRef = slotStateKey(targetProfile.id, 0);
+
+        if (!mainSlotRef?.fileId && !mainSlotRef?.fileName) {
+          const msgEn = `Upload blocked (PDF #${serialNumber}): Please upload Main PDF (#1) first. Additional PDFs must match Main PDF's mobile number & email.`;
+          const msgBn = `PDF #${serialNumber} আপলোড বাতিল: আগে মেইন পিডিএফ (#1) আপলোড করুন। মেইন পিডিএফের মোবাইল নাম্বার ও ইমেইল মিললে তবেই বাকি ৩টি PDF আপলোড হবে।`;
+          setPdfNotice({kind: 'error', text: lang === 'en' ? msgEn : msgBn});
+          setExtractErrorBySlot((prev) => ({...prev, [pickLockKey]: lang === 'en' ? msgEn : msgBn}));
+          onLog('error', msgEn, msgBn);
+          return;
+        }
+
+        if (extractingBySlot[mainSlotKeyRef]) {
+          const msgEn = `Please wait a moment while Main PDF (#1) finishes reading before uploading PDF #${serialNumber}.`;
+          const msgBn = `মেইন পিডিএফ (#1)-এর তথ্য এখনো পড়া হচ্ছে — কয়েক সেকেন্ড অপেক্ষা করে PDF #${serialNumber} আপলোড দিন।`;
+          setPdfNotice({kind: 'warn', text: lang === 'en' ? msgEn : msgBn});
+          setExtractErrorBySlot((prev) => ({...prev, [pickLockKey]: lang === 'en' ? msgEn : msgBn}));
+          onLog('warn', msgEn, msgBn);
+          return;
+        }
+
+        const mainApplicantRef =
+          mainSlotRef.extractedApplicant ||
+          (targetProfile.extractedApplicant?.sourceSlotIndex === 0
+            ? targetProfile.extractedApplicant
+            : null);
+        const mainMobileRaw =
+          mainApplicantRef?.mobileNo ||
+          (targetProfile.phone && targetProfile.phone !== '01700000000' ? targetProfile.phone : '');
+        const mainEmailRaw =
+          mainApplicantRef?.email ||
+          (targetProfile.email && targetProfile.email !== 'applicant1@example.com'
+            ? targetProfile.email
+            : '');
+
+        if (!normalizeMobileForMatch(mainMobileRaw) || !normalizeEmailForMatch(mainEmailRaw)) {
+          const preCheck = validateAdditionalPdfContactMatch(
+            {mobileNo: mainMobileRaw, email: mainEmailRaw},
+            {mobileNo: '', email: ''},
+            serialNumber
+          );
+          const msg = lang === 'en' ? preCheck.reasonEn : preCheck.reasonBn;
+          setPdfNotice({kind: 'error', text: msg});
+          setExtractErrorBySlot((prev) => ({...prev, [pickLockKey]: msg}));
+          onLog('error', preCheck.reasonEn, preCheck.reasonBn);
+          return;
+        }
+
+        setExtractingBySlot((prev) => ({...prev, [pickLockKey]: true}));
+        setExtractErrorBySlot((prev) => ({...prev, [pickLockKey]: null}));
+        try {
+          let candidateDetails = await extractApplicantFromPdf(file, file.name, slotIndex);
+          if (
+            !normalizeMobileForMatch(candidateDetails.mobileNo) ||
+            !normalizeEmailForMatch(candidateDetails.email)
+          ) {
+            try {
+              candidateDetails = await extractApplicantFromPdf(file, file.name, slotIndex, undefined, {
+                forceServerOcr: true,
+              });
+            } catch {
+              // Keep local extraction result; validator below will reject clearly if contact is missing
+            }
+          }
+
+          const contactCheck = validateAdditionalPdfContactMatch(
+            {mobileNo: mainMobileRaw, email: mainEmailRaw},
+            candidateDetails,
+            serialNumber
+          );
+          if (!contactCheck.allowed) {
+            const msg = lang === 'en' ? contactCheck.reasonEn : contactCheck.reasonBn;
+            setPdfNotice({kind: 'error', text: msg});
+            setExtractErrorBySlot((prev) => ({...prev, [pickLockKey]: msg}));
+            onLog('error', contactCheck.reasonEn, contactCheck.reasonBn);
+            return;
+          }
+
+          preExtractedDetails = candidateDetails;
+        } catch (err) {
+          const msgEn = `Could not verify PDF #${serialNumber} mobile & email against Main PDF (#1). Upload cancelled.`;
+          const msgBn = `PDF #${serialNumber}-এর মোবাইল নাম্বার ও ইমেইল যাচাই করা যায়নি — আপলোড বাতিল করা হয়েছে।`;
+          setPdfNotice({kind: 'error', text: lang === 'en' ? msgEn : msgBn});
+          setExtractErrorBySlot((prev) => ({
+            ...prev,
+            [pickLockKey]: err instanceof Error && err.message ? `${lang === 'en' ? msgEn : msgBn} (${err.message})` : lang === 'en' ? msgEn : msgBn,
+          }));
+          onLog('error', msgEn, msgBn);
+          return;
+        } finally {
+          setExtractingBySlot((prev) => ({...prev, [pickLockKey]: false}));
+        }
+      }
+
+      const latestTarget =
+        activeProfileRef.current.id === targetProfile.id ? activeProfileRef.current : targetProfile;
+      const previousSlot = latestTarget.webfiles[slotIndex];
+      const fileId = `pdf-${latestTarget.id}-${slotIndex}-${Date.now()}`;
       await savePdfFile(fileId, file);
       if (previousSlot?.fileId) {
         deletePdfFile(previousSlot.fileId).catch(() => {});
       }
 
-      const updatedSlots = targetProfile.webfiles.map((slot) =>
+      const updatedSlots = latestTarget.webfiles.map((slot) =>
         slot.slotIndex === slotIndex
           ? {
               ...slot,
@@ -502,24 +612,42 @@ export function ProfilesManager({
               uploadedAt: new Date().toISOString(),
               status: 'queued' as const,
               attempts: 0,
-              maxRetries: targetProfile.maxPdfRetries,
+              maxRetries: latestTarget.maxPdfRetries,
               lastError: null,
-              extractedApplicant: null,
+              extractedApplicant: preExtractedDetails,
             }
           : slot
       );
       const nextProfile: ProfileSettings = syncProfileLabel({
-        ...targetProfile,
+        ...latestTarget,
         webfiles: updatedSlots,
       });
       onUpdateProfile(nextProfile);
       activeProfileRef.current = nextProfile;
-      onLog(
-        'upload',
-        `Saved PDF #${slotIndex + 1}: ${file.name} (${formatBytes(file.size)}) — extracting details...`,
-        `PDF #${slotIndex + 1} সংরক্ষিত হয়েছে: ${file.name} (${formatBytes(file.size)}) — তথ্য পড়া হচ্ছে...`
-      );
-      await runExtraction(targetProfile.id, slotIndex, file, file.name, fileId, nextProfile);
+
+      if (slotIndex > 0 && preExtractedDetails) {
+        setExtractErrorBySlot((prev) => ({...prev, [pickLockKey]: null}));
+        onLog(
+          'success',
+          `Verified & saved PDF #${slotIndex + 1}: ${file.name} (${formatBytes(file.size)}) — mobile & email matched Main PDF (#1).`,
+          `PDF #${slotIndex + 1} যাচাই ও সংরক্ষণ সম্পন্ন: ${file.name} (${formatBytes(file.size)}) — মোবাইল ও ইমেইল মেইন পিডিএফের সাথে মিলেছে।`
+        );
+        // Enrich silently in background if photo, fullName, or recognized visaCategory was still missing locally
+        if (
+          !preExtractedDetails.photoDataUrl ||
+          !matchProfileFieldsFromApplicant(preExtractedDetails).visaCategory ||
+          !preExtractedDetails.fullName
+        ) {
+          void runExtraction(latestTarget.id, slotIndex, file, file.name, fileId, nextProfile, true);
+        }
+      } else {
+        onLog(
+          'upload',
+          `Saved PDF #${slotIndex + 1}: ${file.name} (${formatBytes(file.size)}) — extracting details...`,
+          `PDF #${slotIndex + 1} সংরক্ষিত হয়েছে: ${file.name} (${formatBytes(file.size)}) — তথ্য পড়া হচ্ছে...`
+        );
+        await runExtraction(latestTarget.id, slotIndex, file, file.name, fileId, nextProfile);
+      }
     } catch {
       onLog('error', 'Could not save PDF locally in IndexedDB.', 'ব্রাউজার স্টোরেজে PDF সেভ করা যায়নি।');
       setPdfNotice({
@@ -936,16 +1064,20 @@ export function ProfilesManager({
                             {p.label}
                           </span>
                         </div>
-                        <p className="text-xs text-slate-600 dark:text-slate-400 truncate mt-0.5">
-                          {p.applicantName || (lang === 'en' ? 'Unnamed applicant' : 'নাম দেওয়া হয়নি')}
-                        </p>
-                        <p className="mt-0.5 flex items-center gap-1 text-[11px] font-mono font-semibold tabular-nums text-cyan-700 dark:text-cyan-300 truncate">
-                          <Smartphone className="h-3 w-3 shrink-0 text-cyan-600 dark:text-cyan-400" />
-                          <span className="truncate">
-                            {(p.phone || p.extractedApplicant?.mobileNo || '').trim() ||
-                              (lang === 'en' ? 'No mobile number' : 'মোবাইল নম্বর নেই')}
-                          </span>
-                        </p>
+                        {pdfTotal === 0 && (
+                          <>
+                            <p className="text-xs text-slate-600 dark:text-slate-400 truncate mt-0.5">
+                              {p.applicantName || (lang === 'en' ? 'Unnamed applicant' : 'নাম দেওয়া হয়নি')}
+                            </p>
+                            <p className="mt-0.5 flex items-center gap-1 text-[11px] font-mono font-semibold tabular-nums text-cyan-700 dark:text-cyan-300 truncate">
+                              <Smartphone className="h-3 w-3 shrink-0 text-cyan-600 dark:text-cyan-400" />
+                              <span className="truncate">
+                                {(p.phone || p.extractedApplicant?.mobileNo || '').trim() ||
+                                  (lang === 'en' ? 'No mobile number' : 'মোবাইল নম্বর নেই')}
+                              </span>
+                            </p>
+                          </>
+                        )}
                         <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                           {lang === 'en' ? mission?.nameEn : mission?.nameBn} · {p.preferredDates.length} {lang === 'en' ? 'dates' : 'তারিখ'} · {pdfReady}/{pdfTotal || 4} PDF
                         </p>
@@ -990,6 +1122,74 @@ export function ProfilesManager({
                         )}
                       </div>
                     </div>
+
+                    {/* Single unified Uploaded PDFs block with photo + details (no duplicate header photo/info) */}
+                    {pdfTotal > 0 && (
+                      <div className="mt-2 pt-2 border-t border-slate-200/80 dark:border-slate-800/80 space-y-1.5">
+                        {p.webfiles
+                          .filter((w) => Boolean(w.fileName))
+                          .map((w) => {
+                            const info =
+                              w.extractedApplicant ||
+                              (p.extractedApplicant?.sourceSlotIndex === w.slotIndex
+                                ? p.extractedApplicant
+                                : null);
+                            const matchedVisa = info ? matchProfileFieldsFromApplicant(info) : null;
+                            const visaBadge = info?.visaCategory
+                              ? lang === 'bn' && matchedVisa?.visaLabelBn
+                                ? matchedVisa.visaLabelBn
+                                : matchedVisa?.visaLabelEn || info.visaCategory
+                              : null;
+                            const displayMobile =
+                              info?.mobileNo || (w.slotIndex === 0 ? p.phone : '');
+                            return (
+                              <div
+                                key={w.slotIndex}
+                                className="rounded-md border border-slate-200/80 dark:border-slate-800 bg-slate-50/80 dark:bg-[#070E17]/80 px-2 py-1.5 text-[10px] flex items-start gap-2"
+                              >
+                                <div className="w-10 h-12 rounded border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-[#0B1320] overflow-hidden shrink-0 flex items-center justify-center">
+                                  {info?.photoDataUrl ? (
+                                    <img
+                                      src={info.photoDataUrl}
+                                      alt={info.fullName || w.fileName || `PDF #${w.slotIndex + 1}`}
+                                      className="h-full w-full object-cover object-top"
+                                    />
+                                  ) : (
+                                    <User className="h-4 w-4 text-slate-400 dark:text-slate-600" />
+                                  )}
+                                </div>
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <div className="flex items-center justify-between gap-1.5 min-w-0">
+                                    <div className="flex items-center gap-1 min-w-0">
+                                      <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400 shrink-0">
+                                        PDF #{w.slotIndex + 1}
+                                      </span>
+                                      <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+                                        {info?.fullName || (w.slotIndex === 0 ? p.applicantName : '') || w.fileName}
+                                      </span>
+                                    </div>
+                                    {visaBadge && (
+                                      <span className="shrink-0 rounded bg-emerald-500/12 border border-emerald-500/30 px-1.5 py-0.5 text-[9px] font-bold text-emerald-700 dark:text-emerald-300 leading-none">
+                                        {visaBadge}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[9.5px] text-slate-600 dark:text-slate-400 tabular-nums">
+                                    {info?.bgdrNo && <span>{info.bgdrNo}</span>}
+                                    {info?.passportNo && <span>PP: {info.passportNo}</span>}
+                                    {displayMobile && (
+                                      <span className="text-cyan-700 dark:text-cyan-300 font-semibold">
+                                        {displayMobile}
+                                      </span>
+                                    )}
+                                    {info?.email && <span className="truncate max-w-[165px]">{info.email}</span>}
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                      </div>
+                    )}
 
                     {confirmingDelete && !(p.isDemo || p.id === DEMO_PROFILE_ID) && realProfiles.length > 1 && (
                       <div
@@ -1343,75 +1543,29 @@ export function ProfilesManager({
                     ? 'IVAC Sign-In Password (Manual Hit Only)'
                     : 'IVAC সাইন-ইন পাসওয়ার্ড (শুধু হিট করলে লগইন)'}
                 </span>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={activeProfile.portalPassword || ''}
-                  onChange={(e) => handleField('portalPassword', e.target.value)}
-                  placeholder={
-                    lang === 'en'
-                      ? 'Password for appointment.ivacbd.com/signin'
-                      : 'appointment.ivacbd.com/signin পাসওয়ার্ড'
-                  }
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] px-3 py-2 text-sm font-mono text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
-                />
-              </label>
-
-              <div className="space-y-1.5">
-                <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                  {lang === 'en'
-                    ? 'Sign-In OTP (Auto via Android Webhook) & Manual Hit'
-                    : 'সাইন-ইন OTP (Android Webhook অটো) ও ম্যানুয়াল হিট'}
-                </span>
-                <div className="flex items-center gap-2">
-                  <div className="relative flex-1 min-w-0">
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      value={activeProfileState?.loginOtp || ''}
-                      onChange={(e) =>
-                        onUpdateProfileOtp?.(activeProfile.id, e.target.value, false)
-                      }
-                      placeholder={
-                        lang === 'en'
-                          ? 'Auto-filled from Android Webhook'
-                          : 'Android Webhook থেকে অটো আসবে'
-                      }
-                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] px-3 py-2 pr-9 text-sm font-mono font-bold tracking-widest tabular-nums text-slate-900 dark:text-slate-100 placeholder:tracking-normal placeholder:font-normal focus:border-emerald-500 focus:outline-none"
-                    />
-                    {(activeProfileState?.loginOtp || '').length >= 4 && onUpdateProfileOtp && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateProfileOtp(
-                            activeProfile.id,
-                            activeProfileState?.loginOtp || '',
-                            true
-                          )
-                        }
-                        title={
-                          lang === 'en'
-                            ? 'Send OTP to live IVAC server'
-                            : 'OTP লাইভ সার্ভারে বসান'
-                        }
-                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15 cursor-pointer"
-                      >
-                        <Send className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                  {onHitProfileSignIn && (
-                    <button
-                      type="button"
-                      onClick={() => onHitProfileSignIn(activeProfile.id)}
-                      className="inline-flex h-[38px] items-center gap-1.5 rounded-lg bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 px-3 text-xs font-bold text-white shadow-xs cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      <LogIn className="h-3.5 w-3.5 shrink-0" />
-                      <span>{lang === 'en' ? 'Hit Sign-In' : 'সাইন-ইন হিট'}</span>
-                    </button>
-                  )}
+                <div className="relative">
+                  <input
+                    type={showPortalPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={activeProfile.portalPassword || ''}
+                    onChange={(e) => handleField('portalPassword', e.target.value)}
+                    placeholder={
+                      lang === 'en'
+                        ? 'Password for appointment.ivacbd.com/signin'
+                        : 'appointment.ivacbd.com/signin পাসওয়ার্ড'
+                    }
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] pl-3 pr-9 py-2 text-sm font-mono text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPortalPassword((prev) => !prev)}
+                    aria-label={showPortalPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    {showPortalPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
                 </div>
-              </div>
+              </label>
 
               <label className="space-y-1.5">
                 <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
@@ -1434,6 +1588,104 @@ export function ProfilesManager({
                   </span>
                 )}
               </label>
+
+              <div className="space-y-2 md:col-span-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#070F1A]/80 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    {lang === 'en'
+                      ? 'Sign-In OTP (Auto / Manual) · Live SMS Expiry & Resend'
+                      : 'সাইন-ইন OTP (অটো / ম্যানুয়াল) · লাইভ SMS মেয়াদ ও রিসেন্ড'}
+                  </span>
+                  <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400">
+                    {lang === 'en'
+                      ? 'Auto-fills & Signs In on Live IVAC Page'
+                      : 'OTP এলে বা দিলে লাইভ পেজে অটো সাইন-ইন হবে'}
+                  </span>
+                </div>
+
+                <ProfileOtpTimerBar
+                  lang={lang}
+                  profileLabel={activeProfile.label}
+                  autoFillOtp={activeProfile.autoFillOtp !== false}
+                  isTimerTarget={
+                    Boolean(liveOtpTimer?.active) &&
+                    (!liveOtpTimer?.profileId || liveOtpTimer.profileId === activeProfile.id)
+                  }
+                  liveOtpTimer={liveOtpTimer}
+                  otpTimerNow={otpTimerNow}
+                  onToggleOtpMode={(nextAuto) => handleField('autoFillOtp', nextAuto)}
+                  onResendOtp={
+                    onResendProfileOtp ? () => onResendProfileOtp(activeProfile.id) : undefined
+                  }
+                />
+
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1 min-w-0">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={activeProfileState?.loginOtp || ''}
+                      onChange={(e) =>
+                        onUpdateProfileOtp?.(activeProfile.id, e.target.value, false)
+                      }
+                      onKeyDown={(e) => {
+                        if (
+                          e.key === 'Enter' &&
+                          (activeProfileState?.loginOtp || '').length >= 4 &&
+                          onUpdateProfileOtp
+                        ) {
+                          e.preventDefault();
+                          onUpdateProfileOtp(
+                            activeProfile.id,
+                            activeProfileState?.loginOtp || '',
+                            true
+                          );
+                        }
+                      }}
+                      placeholder={
+                        activeProfile.autoFillOtp === false
+                          ? lang === 'en'
+                            ? 'Enter OTP manually (auto-fills & signs in live)'
+                            : 'ম্যানুয়ালি OTP লিখুন (লিখলেই লাইভ পেজে অটো সাইন-ইন)'
+                          : lang === 'en'
+                          ? 'Auto-filled from Android Webhook or type manually'
+                          : 'Android Webhook থেকে অটো আসবে অথবা হাতে লিখুন'
+                      }
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-3 py-2 pr-9 text-sm font-mono font-bold tracking-widest tabular-nums text-slate-900 dark:text-slate-100 placeholder:tracking-normal placeholder:font-normal focus:border-emerald-500 focus:outline-none"
+                    />
+                    {(activeProfileState?.loginOtp || '').length >= 4 && onUpdateProfileOtp && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateProfileOtp(
+                            activeProfile.id,
+                            activeProfileState?.loginOtp || '',
+                            true
+                          )
+                        }
+                        title={
+                          lang === 'en'
+                            ? 'Fill OTP & Sign-In on live IVAC server now'
+                            : 'OTP লাইভ সার্ভারে ফিলাপ করে এখনই সাইন-ইন করুন'
+                        }
+                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15 cursor-pointer"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  {onHitProfileSignIn && (
+                    <button
+                      type="button"
+                      onClick={() => onHitProfileSignIn(activeProfile.id)}
+                      className="inline-flex h-[38px] items-center gap-1.5 rounded-lg bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 px-3 text-xs font-bold text-white shadow-xs cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <LogIn className="h-3.5 w-3.5 shrink-0" />
+                      <span>{lang === 'en' ? 'Hit Sign-In' : 'সাইন-ইন হিট'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
 
               <label className="space-y-1.5">
                 <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
@@ -1563,8 +1815,8 @@ export function ProfilesManager({
               </div>
             </div>
 
-            {/* Automation Toggles */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+            {/* Automation Toggles (OTP Auto/Manual is controlled cleanly inside the Sign-In OTP box above) */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
               {[
                 {
                   key: 'autoSelectMission' as const,
@@ -1575,11 +1827,6 @@ export function ProfilesManager({
                   key: 'autoPdfRetry' as const,
                   labelEn: 'Auto-retry failed PDF uploads',
                   labelBn: 'ফেইল PDF অটোমেটিক পুনরায় আপলোড',
-                },
-                {
-                  key: 'autoFillOtp' as const,
-                  labelEn: 'Auto-fill OTP from Android app',
-                  labelBn: 'এন্ড্রোয়েড অ্যাপ থেকে OTP অটো-ফিলাপ',
                 },
                 {
                   key: 'autoJumpToPayment' as const,
@@ -1818,12 +2065,19 @@ export function ProfilesManager({
 
             {/* Additional Applicant PDFs: Serial #2, #3, #4 */}
             <div className="space-y-2.5 pt-1">
-              <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                <span>
-                  {lang === 'en'
-                    ? 'Additional Applicants (Serial #2, #3, #4)'
-                    : 'অতিরিক্ত আবেদনকারীর PDF (সিরিয়াল #2, #3, #4)'}
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                <div>
+                  <span>
+                    {lang === 'en'
+                      ? 'Additional Applicants (Serial #2, #3, #4)'
+                      : 'অতিরিক্ত আবেদনকারীর PDF (সিরিয়াল #2, #3, #4)'}
+                  </span>
+                  <span className="block text-[10px] font-normal text-amber-700 dark:text-amber-300/90 mt-0.5">
+                    {lang === 'en'
+                      ? 'Mobile number & email must match Main PDF (#1) to upload in this profile.'
+                      : 'মেইন পিডিএফ (#1)-এর মোবাইল নাম্বার ও ইমেইল না মিললে এই প্রোফাইলে বাকি ৩টি PDF আপলোড হবে না।'}
+                  </span>
+                </div>
                 <span className="font-mono tabular-nums">
                   {additionalSlots.filter((s) => Boolean(s.fileName)).length}/3
                 </span>

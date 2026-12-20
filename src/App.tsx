@@ -1,7 +1,8 @@
 import {Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Power} from 'lucide-react';
+import {Power, Puzzle, Settings, Smartphone} from 'lucide-react';
 import {ExtensionHeader} from './components/ExtensionHeader';
 import {RunConsole} from './components/RunConsole';
+import {TopSlotOpenBanner} from './components/TopSlotOpenBanner';
 
 const ProfilesManager = lazy(() =>
   import('./components/ProfilesManager').then((m) => ({default: m.ProfilesManager}))
@@ -47,6 +48,7 @@ import type {
   DateServerSnapshot,
   DateServerSyncStatus,
   Language,
+  LiveOtpTimerState,
   LogEntry,
   PaymentSlipRecord,
   ProfileSettings,
@@ -63,6 +65,8 @@ import {
   playPaymentConfirmedSound,
   playSlotFoundSound,
   requestNotificationPermission,
+  stopPaymentEmergencySiren,
+  subscribeEmergencySiren,
   triggerNotification,
   unlockAudioContext,
 } from './utils/audio';
@@ -88,10 +92,14 @@ import {downloadPaymentSlipPng, sharePaymentSlip} from './utils/paymentSlip';
 import {
   buildExtProfilePayload,
   hitLiveSignIn,
+  hitMultiLiveSignIn,
   isChromeExtension,
   loadExtUiState,
+  pushOtpToLiveTab,
   readExtLiveDateServerStatus,
+  readExtLiveOtpTimerState,
   requestExtLiveDateServerCheck,
+  resendLiveOtp,
   saveExtUiState,
   sendExtMessage,
   subscribeExtStorageEvents,
@@ -215,12 +223,36 @@ export default function App() {
   const initialProfiles = useMemo(() => loadInitialProfiles(), []);
 
   const initialExtUi = useMemo(() => loadExtUiState(), []);
+  const [settingsSubTab, setSettingsSubTab] = useState<'general' | 'extension' | 'android'>(() => {
+    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('action') === 'update') {
+      return 'extension';
+    }
+    if (initialExtUi?.activeTab === 'extension') return 'extension';
+    if (initialExtUi?.activeTab === 'android') return 'android';
+    return 'general';
+  });
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
     if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('action') === 'update') {
       return 'settings';
     }
-    return initialExtUi?.activeTab || 'run';
+    const saved = initialExtUi?.activeTab;
+    if (saved === 'extension' || saved === 'android') return 'settings';
+    return saved || 'run';
   });
+
+  const handleNavigateTab = useCallback((tab: ActiveTab) => {
+    if (tab === 'extension') {
+      setActiveTab('settings');
+      setSettingsSubTab('extension');
+      return;
+    }
+    if (tab === 'android') {
+      setActiveTab('settings');
+      setSettingsSubTab('android');
+      return;
+    }
+    setActiveTab(tab);
+  }, []);
   const [lang, setLang] = useState<Language>(initialPrefs.lang);
   const [theme, setTheme] = useState<ThemeMode>(initialPrefs.theme);
   const [audio, setAudio] = useState<AudioConfig>(initialPrefs.audio);
@@ -298,6 +330,8 @@ export default function App() {
   ]);
 
   const [otpEvents, setOtpEvents] = useState<AndroidOtpEvent[]>([]);
+  const [liveOtpTimer, setLiveOtpTimer] = useState<LiveOtpTimerState | null>(null);
+  const [otpTimerNow, setOtpTimerNow] = useState<number>(() => Date.now());
   const [liveSyncEnabled, setLiveSyncEnabled] = useState(true);
   const [lastSyncStatus, setLastSyncStatus] = useState<'connected' | 'polling' | 'error'>('connected');
   const [mobileSenderMode, setMobileSenderMode] = useState<boolean>(() => {
@@ -311,6 +345,7 @@ export default function App() {
 
   const [extUpdateInfo, setExtUpdateInfo] = useState<ExtensionUpdateInfo | null>(null);
   const [checkingExtUpdate, setCheckingExtUpdate] = useState(false);
+  const [sirenActive, setSirenActive] = useState(false);
 
   // Encrypted local Vault state (passphrase kept only in memory while unlocked)
   const [vaultInitialized, setVaultInitialized] = useState<boolean>(() => hasEncryptedVault());
@@ -346,6 +381,21 @@ export default function App() {
   useEffect(() => {
     profileStatesRef.current = profileStates;
   }, [profileStates]);
+
+  // Keep emergency payment siren status synchronized with Web Audio engine
+  useEffect(() => {
+    const unsubscribe = subscribeEmergencySiren(setSirenActive);
+    return () => {
+      unsubscribe();
+      stopPaymentEmergencySiren();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!audio.enabled) {
+      stopPaymentEmergencySiren();
+    }
+  }, [audio.enabled]);
 
   // Chrome Extension live bridge (no-op on normal web app)
   const activeRunStatus = profileStates[activeProfile.id]?.status || 'idle';
@@ -547,6 +597,7 @@ export default function App() {
       setAppEnabled(next);
 
       if (!next) {
+        stopPaymentEmergencySiren();
         clearBatchStartTimers();
         clearPdfTimers();
         const current = profileStatesRef.current;
@@ -606,30 +657,65 @@ export default function App() {
   }, []);
 
   const handleUpdateProfileCredentials = useCallback(
-    (profileId: string, patch: {phone?: string; portalPassword?: string}) => {
-      setProfiles((prev) =>
-        prev.map((p) => (p.id === profileId ? {...p, ...patch} : p))
-      );
+    (
+      profileId: string,
+      patch: {phone?: string; portalPassword?: string; autoFillOtp?: boolean}
+    ) => {
+      setProfiles((prev) => {
+        const next = prev.map((p) => (p.id === profileId ? {...p, ...patch} : p));
+        if (typeof patch.autoFillOtp === 'boolean' && isChromeExtension()) {
+          const updatedTarget = next.find((p) => p.id === profileId);
+          if (updatedTarget) {
+            syncExtActiveProfile(updatedTarget, next);
+          }
+        }
+        return next;
+      });
+      if (typeof patch.autoFillOtp === 'boolean') {
+        const target = profilesRef.current.find((p) => p.id === profileId);
+        addLog(
+          'info',
+          `OTP mode switched to ${patch.autoFillOtp ? 'AUTO (Android Webhook)' : 'MANUAL (Type/Paste)'} for ${target?.label || 'profile'}.`,
+          `${target?.label || 'প্রোফাইল'}-এর OTP মোড ${patch.autoFillOtp ? 'অটো (Android Webhook)' : 'ম্যানুয়াল (হাতে লিখুন)'} করা হয়েছে।`,
+          target
+        );
+      }
     },
-    []
+    [addLog]
   );
 
   const handleUpdateProfileOtp = useCallback(
     (profileId: string, otpCode: string, pushToLive = false) => {
       const clean = otpCode.replace(/\D/g, '').slice(0, 8);
       const target = profilesRef.current.find((p) => p.id === profileId);
+      const prevOtp = profileStatesRef.current[profileId]?.loginOtp || '';
+
       updateProfileState(profileId, (prev) => ({
         ...prev,
         loginOtp: clean,
       }));
-      if (pushToLive && clean.length >= 4) {
-        if (isChromeExtension()) {
-          sendExtMessage({type: 'FILL_OTP_ACTIVE_TAB', otpCode: clean, autoSubmit: true});
+
+      // Auto-push & auto-sign-in on live IVAC server when:
+      // 1. User clicks Send / presses Enter with 4-8 digits (pushToLive === true), OR
+      // 2. User types/pastes a complete 6-digit OTP manually
+      const shouldAutoPush =
+        (pushToLive && clean.length >= 4) ||
+        (!pushToLive && clean.length === 6 && clean !== prevOtp && clean.length > prevOtp.length);
+
+      if (shouldAutoPush) {
+        if (target && isChromeExtension()) {
+          syncExtActiveProfile(target, profilesRef.current);
+          pushOtpToLiveTab(clean, {
+            autoSubmit: true,
+            forceManual: true,
+            source: 'manual',
+            profileId: target.id,
+          });
         }
         addLog(
           'otp',
-          `Sent OTP ${clean} to live IVAC server for ${target?.label || 'profile'}.`,
-          `${target?.label || 'প্রোফাইল'}-এর OTP ${clean} লাইভ সার্ভারে পাঠানো হয়েছে।`,
+          `OTP ${clean} sent to live IVAC server — auto-filling & signing in for ${target?.label || 'profile'}.`,
+          `${target?.label || 'প্রোফাইল'}-এর OTP ${clean} লাইভ সার্ভারে অটো ফিলাপ ও সাইন-ইন করা হচ্ছে।`,
           target
         );
       }
@@ -669,13 +755,82 @@ export default function App() {
 
       addLog(
         'info',
-        `Manual Sign-In HIT sent to live IVAC server (${signInId}). Waiting for SMS OTP via Android App Webhook...`,
-        `লাইভ সার্ভারে সাইন-ইন হিট করা হয়েছে (${signInId})। মোবাইলে OTP এলেই Android App Webhook দিয়ে এক্সটেনশনে অটো বসে লাইভে ফিলাপ হবে।`,
+        `Manual Sign-In HIT sent to live IVAC server (${signInId}). Live SMS expiry timer & ${target.autoFillOtp === false ? 'Manual' : 'Auto'} OTP ready.`,
+        `লাইভ সার্ভারে সাইন-ইন হিট করা হয়েছে (${signInId})। SMS মেয়াদ টাইমার ও ${target.autoFillOtp === false ? 'ম্যানুয়াল' : 'অটো'} OTP প্রস্তুত।`,
         target
       );
     },
     [addLog, updateProfileState]
   );
+
+  const handleResendProfileOtp = useCallback(
+    (profileId: string) => {
+      const target = profilesRef.current.find((p) => p.id === profileId);
+      if (!target) return;
+      lastSignInProfileIdRef.current = target.id;
+      setActiveProfileId(target.id);
+      updateProfileState(target.id, (prev) => ({
+        ...prev,
+        loginOtp: '',
+      }));
+      if (isChromeExtension()) {
+        syncExtActiveProfile(target, profilesRef.current);
+        resendLiveOtp(target);
+      }
+      addLog(
+        'otp',
+        `Resend OTP requested on live IVAC server for ${target.label}. Waiting for new SMS OTP...`,
+        `${target.label}-এর জন্য লাইভ IVAC সার্ভারে রিসেন্ড OTP পাঠানো হয়েছে। নতুন SMS OTP-এর অপেক্ষায়...`,
+        target
+      );
+    },
+    [addLog, updateProfileState]
+  );
+
+  const handleHitSelectedSignIn = useCallback(() => {
+    const selected = profilesRef.current.filter((p) => selectedIdsRef.current.includes(p.id));
+    if (selected.length === 0) return;
+
+    const prepared = selected
+      .map((target) => {
+        const signInPhone = (target.phone || target.extractedApplicant?.mobileNo || '').trim();
+        const signInId = signInPhone || (target.email || '').trim();
+        if (!signInId) return null;
+        return signInPhone && !target.phone ? {...target, phone: signInPhone} : target;
+      })
+      .filter((p): p is ProfileSettings => Boolean(p));
+
+    if (prepared.length === 0) {
+      addLog(
+        'warn',
+        'Selected profile(s) have no Mobile Number or Email configured for Sign-In.',
+        'নির্বাচিত প্রোফাইলগুলোতে সাইন-ইনের জন্য কোনো মোবাইল নম্বর বা ইমেইল দেওয়া নেই।'
+      );
+      return;
+    }
+
+    lastSignInProfileIdRef.current = prepared[0].id;
+    setActiveProfileId(prepared[0].id);
+
+    for (const target of prepared) {
+      updateProfileState(target.id, (prev) => ({
+        ...prev,
+        stage: 'login',
+        loginOtp: '',
+      }));
+    }
+
+    if (isChromeExtension()) {
+      syncExtActiveProfile(prepared[0], profilesRef.current);
+      hitMultiLiveSignIn(prepared);
+    }
+
+    addLog(
+      'success',
+      `Multi-Tab Live Sign-In HIT dispatched across ${prepared.length} IVAC tab(s) simultaneously (${prepared.map((p) => p.label).join(', ')}).`,
+      `একসাথে ${prepared.length}টি লাইভ IVAC ট্যাবে মাল্টি সাইন-ইন হিট পাঠানো হয়েছে (${prepared.map((p) => p.label).join(', ')})।`
+    );
+  }, [addLog, updateProfileState]);
 
   const handleAddProfile = useCallback(() => {
     const realCount = profilesRef.current.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID).length;
@@ -1090,6 +1245,16 @@ export default function App() {
     [addLog]
   );
 
+  const handleStopEmergencySiren = useCallback(() => {
+    stopPaymentEmergencySiren();
+    addLog(
+      'info',
+      'Emergency payment siren stopped.',
+      'পেমেন্টের ইমারজেন্সি সাইরেন বন্ধ করা হয়েছে।',
+      {id: 'system', label: 'System'}
+    );
+  }, [addLog]);
+
   // Trigger Slot Found alert (for active profile)
   const triggerSlotFound = useCallback(
     (dateOverride?: string, targetProfile?: ProfileSettings, timeSlotOverride?: string) => {
@@ -1107,16 +1272,18 @@ export default function App() {
         paymentStep: 'awaiting_method',
       }));
       triggerNotification(
-        langRef.current === 'en' ? 'Appointment Slot Found!' : 'স্লট পাওয়া গেছে!',
+        langRef.current === 'en' ? 'URGENT: Appointment Slot Found!' : 'জরুরি: স্লট পাওয়া গেছে!',
         `${target.label}: ${chosenDate} (${chosenTime}) — ${
-          langRef.current === 'en' ? 'Moving to payment.' : 'পেমেন্ট পেজে নেওয়া হচ্ছে।'
+          langRef.current === 'en'
+            ? 'Emergency Siren active! Complete payment now.'
+            : 'ইমারজেন্সি সাইরেন বাজছে! দ্রুত পেমেন্ট সম্পন্ন করুন।'
         }`,
         audioRef.current.browserNotifications
       );
       addLog(
         'slot',
-        `Slot found on ${chosenDate} (${chosenTime})! Alert played & opened Payment checkout.`,
-        `${chosenDate} (${chosenTime}) তারিখে স্লট পাওয়া গেছে! সাউন্ড দিয়ে পেমেন্ট পেজ খোলা হয়েছে।`,
+        `Slot found on ${chosenDate} (${chosenTime})! Emergency payment siren ringing & opened Payment checkout.`,
+        `${chosenDate} (${chosenTime}) তারিখে স্লট পাওয়া গেছে! পেমেন্টের জন্য ইমারজেন্সি সাইরেন বাজছে ও পেমেন্ট পেজ খোলা হয়েছে।`,
         target
       );
       sendBookingWebhook('slot_found', target, chosenDate, chosenTime);
@@ -1356,54 +1523,6 @@ export default function App() {
     },
     [addLog, clearPdfTimers, updateProfileState]
   );
-
-  // Individual profile controls (operate only on viewed activeProfile)
-  const handleStart = useCallback(() => {
-    if (!appEnabledRef.current) {
-      addLog(
-        'warn',
-        'Application is currently OFF. Turn ON the master switch to start.',
-        'এ্যাপ্লিকেশন এখন বন্ধ আছে। চালু করতে উপরের অন/অফ সুইচটি অন করুন।',
-        activeProfileRef.current
-      );
-      return;
-    }
-    unlockAudioContext();
-    startProfile(activeProfileRef.current);
-  }, [addLog, startProfile]);
-
-  const handlePauseResume = useCallback(() => {
-    const target = activeProfileRef.current;
-    const status = profileStatesRef.current[target.id]?.status;
-    if (status === 'running') {
-      updateProfileState(target.id, (prev) => ({...prev, status: 'paused'}));
-      addLog('warn', 'Workflow paused by user.', 'ব্যবহারকারী ওয়ার্কফ্লো পজ করেছেন।', target);
-    } else if (status === 'paused') {
-      if (!appEnabledRef.current) {
-        addLog(
-          'warn',
-          'Application is currently OFF. Turn ON the master switch to resume.',
-          'এ্যাপ্লিকেশন এখন বন্ধ আছে। রিজিউম করতে উপরের অন/অফ সুইচটি অন করুন।',
-          target
-        );
-        return;
-      }
-      unlockAudioContext();
-      updateProfileState(target.id, (prev) => ({...prev, status: 'running'}));
-      addLog('info', 'Workflow resumed.', 'ওয়ার্কফ্লো পুনরায় চালু হয়েছে।', target);
-    }
-  }, [addLog, updateProfileState]);
-
-  const handleStop = useCallback(() => {
-    const target = activeProfileRef.current;
-    clearPdfTimers(target.id);
-    updateProfileState(target.id, (prev) => ({
-      ...prev,
-      status: 'stopped',
-      nextInSec: Math.max(1, Math.min(60, Number(target.retryIntervalSec) || 2)),
-    }));
-    addLog('error', 'Workflow stopped.', 'ওয়ার্কফ্লো বন্ধ করা হয়েছে।', target);
-  }, [addLog, clearPdfTimers, updateProfileState]);
 
   // Parallel Multi-Profile Batch Controls
   const handleStartSelected = useCallback((overrideIds?: string[]) => {
@@ -2320,20 +2439,54 @@ export default function App() {
         : undefined;
       const targetProfile = signInTarget || pairingTarget || activeProfileRef.current;
 
+      const isAutoOtpEnabled = targetProfile ? targetProfile.autoFillOtp !== false : true;
+      if (!isAutoOtpEnabled) {
+        addLog(
+          'info',
+          `SMS OTP ${evt.otpCode} received (${evt.sender}) — Manual OTP mode active for ${targetProfile?.label || 'profile'}. Type OTP manually or switch to Auto.`,
+          `SMS OTP ${evt.otpCode} এসেছে (${evt.sender}) — ${targetProfile?.label || 'প্রোফাইল'}-এ ম্যানুয়াল OTP চালু আছে। হাতে OTP লিখুন অথবা অটো মোডে নিন।`,
+          targetProfile
+        );
+        return;
+      }
+
       triggerOtpAlert(evt.otpCode, evt.kind, targetProfile);
       if (isChromeExtension() && evt.otpCode && !fromExtStorage) {
-        sendExtMessage({type: 'FILL_OTP_ACTIVE_TAB', otpCode: evt.otpCode, autoSubmit: true});
+        pushOtpToLiveTab(evt.otpCode, {
+          autoSubmit: true,
+          forceManual: false,
+          source: 'auto',
+          profileId: targetProfile?.id || '',
+        });
       }
     },
-    [triggerOtpAlert]
+    [addLog, triggerOtpAlert]
   );
 
-  // Inside Chrome Extension: receive real-time OTPs & live IVAC step logs directly from background.js/content.js
+  // Smooth 1-second local countdown tick whenever live IVAC SMS OTP timer is active
+  useEffect(() => {
+    if (!liveOtpTimer?.active) return;
+    setOtpTimerNow(Date.now());
+    const id = window.setInterval(() => {
+      setOtpTimerNow(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [liveOtpTimer?.active, liveOtpTimer?.updatedAt]);
+
+  // Inside Chrome Extension: receive real-time OTPs, OTP expiry timer & live IVAC step logs directly from background.js/content.js
   useEffect(() => {
     if (!isChromeExtension()) return;
+    void readExtLiveOtpTimerState().then((cached) => {
+      if (cached) {
+        setLiveOtpTimer(cached);
+        setOtpTimerNow(Date.now());
+      }
+    });
     return subscribeExtStorageEvents({
       onOtpReceived: (otpRec) => {
         if (!otpRec.otpCode) return;
+        // Ignore our own manual push echo so it doesn't duplicate logs
+        if (otpRec.source === 'manual') return;
         const dedupId = otpRec.id || `ext-${otpRec.otpCode}-${otpRec.receivedAt || 0}`;
         if (seenOtpIdsRef.current.has(dedupId)) return;
         seenOtpIdsRef.current.add(dedupId);
@@ -2375,6 +2528,10 @@ export default function App() {
       },
       onLiveDateServerStatus: (status) => {
         applyLiveDateServerStatus(status);
+      },
+      onLiveOtpTimer: (timer) => {
+        setLiveOtpTimer(timer);
+        setOtpTimerNow(Date.now());
       },
     });
   }, [addLog, applyLiveDateServerStatus, handleIncomingAndroidOtp, triggerSlotFound]);
@@ -2479,11 +2636,6 @@ export default function App() {
     await exportChromeExtensionZip(profilesRef.current, BANNER_URL);
   }, []);
 
-  const handleExportAndroidKotlin = useCallback(async () => {
-    const {exportAndroidKotlinZip} = await import('./utils/bundleExporter');
-    await exportAndroidKotlinZip(activeProfileRef.current.androidPairingCode);
-  }, []);
-
   const tabFallback = (
     <div className="py-12 flex items-center justify-center text-xs text-slate-400">
       {lang === 'en' ? 'Loading…' : 'লোড হচ্ছে…'}
@@ -2511,7 +2663,7 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 dark:bg-[#070E17] dark:text-slate-100 transition-colors duration-200">
       <ExtensionHeader
         activeTab={activeTab}
-        onTabChange={setActiveTab}
+        onTabChange={handleNavigateTab}
         lang={lang}
         onLangChange={setLang}
         theme={theme}
@@ -2524,10 +2676,35 @@ export default function App() {
         updateAvailable={Boolean(extUpdateInfo?.updateAvailable)}
         onOpenExtensionUpdater={() => {
           setActiveTab('settings');
+          setSettingsSubTab('extension');
           window.setTimeout(() => {
             document.getElementById('extension-updater-section')?.scrollIntoView({
               behavior: 'smooth',
               block: 'start',
+            });
+          }, 120);
+        }}
+      />
+
+      {/* Slot Open & Live Date Server Notification at the VERY TOP */}
+      <TopSlotOpenBanner
+        lang={lang}
+        activeTab={activeTab}
+        serverSync={serverSync}
+        profiles={profiles}
+        profileStates={profileStates}
+        selectedProfileIds={selectedProfileIds}
+        sirenActive={sirenActive}
+        onStopSiren={handleStopEmergencySiren}
+        onCheckLiveDateServer={handleCheckRealDateServer}
+        onStartSelected={() => handleStartSelected()}
+        onOpenSlotProfile={(profileId) => {
+          setActiveProfileId(profileId);
+          setActiveTab('run');
+          window.setTimeout(() => {
+            document.getElementById('slot-payment-panel')?.scrollIntoView({
+              behavior: 'smooth',
+              block: 'center',
             });
           }, 120);
         }}
@@ -2597,9 +2774,10 @@ export default function App() {
             onUpdateProfileCredentials={handleUpdateProfileCredentials}
             onUpdateProfileOtp={handleUpdateProfileOtp}
             onHitProfileSignIn={handleHitProfileSignIn}
-            onStart={handleStart}
-            onPauseResume={handlePauseResume}
-            onStop={handleStop}
+            onHitSelectedSignIn={handleHitSelectedSignIn}
+            onResendProfileOtp={handleResendProfileOtp}
+            liveOtpTimer={liveOtpTimer}
+            otpTimerNow={otpTimerNow}
             onTriggerOtpAlert={() => {
               triggerOtpAlert(undefined, 'login', demoProfile);
               setActiveProfileId(demoProfile.id);
@@ -2610,10 +2788,6 @@ export default function App() {
             }}
             onTestConfirmPayment={() => {
               handleConfirmPayment(demoProfile.id);
-              setActiveProfileId(demoProfile.id);
-            }}
-            onTriggerPdfRetry={() => {
-              runPdfUploadQueue(demoProfile.id, false);
               setActiveProfileId(demoProfile.id);
             }}
             onProceedToPayment={() => {
@@ -2658,11 +2832,12 @@ export default function App() {
             onConfirmPayment={() => handleConfirmPayment()}
             onConfirmPaymentForProfile={(profileId) => handleConfirmPayment(profileId)}
             onClearLogs={() => setLogs([])}
-            onOpenProfiles={() => setActiveTab('profiles')}
             onEditProfile={handleEditProfile}
             onOpenVault={() => setActiveTab('vault')}
             schedule={schedule}
             onScheduleChange={setSchedule}
+            sirenActive={sirenActive}
+            onStopSiren={handleStopEmergencySiren}
             onLog={(level, en, bn) => addLog(level, en, bn)}
           />
         )}
@@ -2674,6 +2849,8 @@ export default function App() {
               profiles={profiles}
               activeProfile={activeProfile}
               activeProfileState={profileStates[activeProfile.id]}
+              liveOtpTimer={liveOtpTimer}
+              otpTimerNow={otpTimerNow}
               vaultCredentials={vaultCredentials}
               onSelectProfile={setActiveProfileId}
               onAddProfile={handleAddProfile}
@@ -2682,6 +2859,7 @@ export default function App() {
               onUpdateProfile={updateProfile}
               onUpdateProfileOtp={handleUpdateProfileOtp}
               onHitProfileSignIn={handleHitProfileSignIn}
+              onResendProfileOtp={handleResendProfileOtp}
               onImportProfiles={handleImportProfiles}
               onRunPdfUploadQueue={runPdfUploadQueue}
               onDownloadSlip={handleDownloadSlip}
@@ -2707,70 +2885,131 @@ export default function App() {
               onSaveCredential={handleSaveCredential}
               onDeleteCredential={handleDeleteCredential}
               onUpdateProfile={updateProfile}
-              onLog={(level, en, bn) => addLog(level, en, bn)}
             />
           </Suspense>
         )}
 
-        {activeTab === 'android' && (
-          <Suspense fallback={tabFallback}>
-            <AndroidBridgePanel
-              lang={lang}
-              activeProfile={activeProfile}
-              otpEvents={otpEvents}
-              liveSyncEnabled={liveSyncEnabled}
-              onToggleLiveSync={() => setLiveSyncEnabled((prev) => !prev)}
-              lastSyncStatus={lastSyncStatus}
-              onIncomingOtp={handleIncomingAndroidOtp}
-              onOpenMobileSender={() => setMobileSenderMode(true)}
-            />
-          </Suspense>
-        )}
+        {(activeTab === 'settings' || activeTab === 'extension' || activeTab === 'android') && (
+          <div className="space-y-5">
+            {/* Settings Sub-Menu: General Settings · Extension · Android */}
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('settings');
+                  setSettingsSubTab('general');
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                  settingsSubTab === 'general'
+                    ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950 shadow-xs'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Settings className="h-3.5 w-3.5 shrink-0" />
+                <span>{lang === 'en' ? 'General Settings' : 'জেনারেল সেটিংস'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('settings');
+                  setSettingsSubTab('extension');
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                  settingsSubTab === 'extension'
+                    ? 'bg-amber-500 text-slate-950 shadow-xs'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Puzzle className="h-3.5 w-3.5 shrink-0" />
+                <span>{t.navExtension}</span>
+                {extUpdateInfo?.updateAvailable && (
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      settingsSubTab === 'extension' ? 'bg-slate-950' : 'bg-amber-500'
+                    }`}
+                    aria-label={lang === 'en' ? 'Update available' : 'আপডেট আছে'}
+                  />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('settings');
+                  setSettingsSubTab('android');
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                  settingsSubTab === 'android'
+                    ? 'bg-violet-600 text-white dark:bg-violet-500 shadow-xs'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Smartphone className="h-3.5 w-3.5 shrink-0" />
+                <span>{t.navAndroid}</span>
+              </button>
+            </div>
 
-        {activeTab === 'extension' && (
-          <Suspense fallback={tabFallback}>
-            <ExtensionShowcase
-              lang={lang}
-              profileCount={profiles.length}
-              onExportExtension={handleExportChromeExtension}
-              onExportAndroid={handleExportAndroidKotlin}
-            />
-          </Suspense>
-        )}
+            {settingsSubTab === 'general' && (
+              <Suspense fallback={tabFallback}>
+                <SettingsPanel
+                  lang={lang}
+                  profiles={profiles}
+                  activeProfile={activeProfile}
+                  onSelectProfile={setActiveProfileId}
+                  onUpdateProfile={updateProfile}
+                  audio={audio}
+                  onAudioChange={setAudio}
+                  onOpenAudioSettings={() => setAudioPanelOpen(true)}
+                  sirenActive={sirenActive}
+                  onStopSiren={handleStopEmergencySiren}
+                  notificationPermission={notificationPermission}
+                  onRequestNotifications={handleRequestNotifications}
+                  webhook={webhook}
+                  onWebhookChange={setWebhook}
+                  onOpenWebhookSettings={() => setWebhookPanelOpen(true)}
+                  onOpenBackup={() => setBackupPanelOpen(true)}
+                  onLog={(level, en, bn) => addLog(level, en, bn)}
+                />
+              </Suspense>
+            )}
 
-        {activeTab === 'settings' && (
-          <Suspense fallback={tabFallback}>
-            <SettingsPanel
-              lang={lang}
-              onLangChange={setLang}
-              theme={theme}
-              onThemeToggle={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-              profiles={profiles}
-              activeProfile={activeProfile}
-              selectedCount={selectedProfileIds.length}
-              onSelectProfile={setActiveProfileId}
-              onUpdateProfile={updateProfile}
-              audio={audio}
-              onAudioChange={setAudio}
-              onOpenAudioSettings={() => setAudioPanelOpen(true)}
-              notificationPermission={notificationPermission}
-              onRequestNotifications={handleRequestNotifications}
-              webhook={webhook}
-              onWebhookChange={setWebhook}
-              onOpenWebhookSettings={() => setWebhookPanelOpen(true)}
-              onOpenBackup={() => setBackupPanelOpen(true)}
-              onExportExtension={handleExportChromeExtension}
-              onOpenAndroid={() => setActiveTab('android')}
-              schedule={schedule}
-              onScheduleChange={setSchedule}
-              appEnabled={appEnabled}
-              onToggleAppEnabled={() => handleSetAppEnabled(!appEnabled)}
-              extUpdateInfo={extUpdateInfo}
-              checkingExtUpdate={checkingExtUpdate}
-              onCheckExtensionUpdate={() => handleCheckExtensionUpdate(false)}
-              onLog={(level, en, bn) => addLog(level, en, bn)}
-            />
-          </Suspense>
+            {settingsSubTab === 'extension' && (
+              <Suspense fallback={tabFallback}>
+                <ExtensionShowcase
+                  lang={lang}
+                  theme={theme}
+                  profiles={profiles}
+                  audio={audio}
+                  webhook={webhook}
+                  schedule={schedule}
+                  appEnabled={appEnabled}
+                  extUpdateInfo={extUpdateInfo}
+                  checkingExtUpdate={checkingExtUpdate}
+                  onCheckExtensionUpdate={() => handleCheckExtensionUpdate(false)}
+                  onExportExtension={handleExportChromeExtension}
+                  onLog={(level, en, bn) => addLog(level, en, bn)}
+                />
+              </Suspense>
+            )}
+
+            {settingsSubTab === 'android' && (
+              <Suspense fallback={tabFallback}>
+                <AndroidBridgePanel
+                  lang={lang}
+                  profiles={profiles}
+                  activeProfile={activeProfile}
+                  onSelectProfile={setActiveProfileId}
+                  onUpdateProfile={updateProfile}
+                  otpEvents={otpEvents}
+                  liveSyncEnabled={liveSyncEnabled}
+                  onToggleLiveSync={() => setLiveSyncEnabled((prev) => !prev)}
+                  lastSyncStatus={lastSyncStatus}
+                  onIncomingOtp={handleIncomingAndroidOtp}
+                  onOpenMobileSender={() => setMobileSenderMode(true)}
+                  onLog={(level, en, bn) => addLog(level, en, bn)}
+                />
+              </Suspense>
+            )}
+          </div>
         )}
       </main>
 

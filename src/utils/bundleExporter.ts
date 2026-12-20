@@ -3690,14 +3690,18 @@ async function findTargetWebTab(preferPortal) {
   }
 }
 
-async function injectOtpIntoActiveTab(otpCode, autoSubmit) {
+async function injectOtpIntoActiveTab(otpCode, autoSubmit, options) {
   const cleanOtp = String(otpCode || '').trim();
   if (!cleanOtp) return { ok: false, error: 'Empty OTP' };
+  const forceManual = Boolean(options && options.forceManual);
+  const source = (options && options.source) || (forceManual ? 'manual' : 'auto');
 
   const portalHits = await broadcastToPortalTabs({
     type: 'EXT_FILL_OTP',
     otp: cleanOtp,
     autoSubmit: autoSubmit !== false,
+    forceManual,
+    source,
   });
 
   try {
@@ -3709,7 +3713,7 @@ async function injectOtpIntoActiveTab(otpCode, autoSubmit) {
     }
     await chrome.scripting.executeScript({
       target: { tabId: tab.id, allFrames: true },
-      func: (otp) => {
+      func: (otp, shouldSubmit) => {
         const val = String(otp || '').trim();
         if (!val) return false;
         const setVal = (el, v) => {
@@ -3730,9 +3734,31 @@ async function injectOtpIntoActiveTab(otpCode, autoSubmit) {
           const st = window.getComputedStyle(el);
           return st.display !== 'none' && st.visibility !== 'hidden' && el.offsetParent !== null;
         };
+        const trySubmit = () => {
+          if (!shouldSubmit) return;
+          const neg = ['cancel', 'back', 'resend', 'clear', 'close', 'forgot', 'reset', 'logout', 'register'];
+          const pos = ['verify otp', 'submit otp', 'confirm otp', 'verify & sign in', 'verify & login', 'verify', 'sign in', 'signin', 'log in', 'login', 'confirm', 'submit', 'proceed', 'continue'];
+          const btns = Array.from(document.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]')).filter((el) => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            if (el.closest && el.closest('#slot-master-pro-hud')) return false;
+            const st = window.getComputedStyle(el);
+            return st.display !== 'none' && st.visibility !== 'hidden' && el.offsetParent !== null;
+          });
+          for (const kw of pos) {
+            const match = btns.find((b) => {
+              const t = String(b.innerText || b.textContent || b.value || b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+              return t && t.length <= 50 && !neg.some((n) => t.includes(n)) && (t === kw || t.includes(kw));
+            });
+            if (match) {
+              setTimeout(() => { try { match.click(); } catch (_e) {} }, 260);
+              return;
+            }
+          }
+        };
         const boxes = Array.from(document.querySelectorAll('input[maxlength="1"]')).filter(isVis);
         if (boxes.length >= 4 && boxes.length <= 8) {
           val.split('').forEach((d, idx) => { if (boxes[idx]) setVal(boxes[idx], d); });
+          trySubmit();
           return true;
         }
         const sels = [
@@ -3749,11 +3775,11 @@ async function injectOtpIntoActiveTab(otpCode, autoSubmit) {
         ];
         for (const s of sels) {
           const el = Array.from(document.querySelectorAll(s)).find(isVis);
-          if (el) { el.focus(); setVal(el, val); return true; }
+          if (el) { el.focus(); setVal(el, val); trySubmit(); return true; }
         }
         return false;
       },
-      args: [cleanOtp],
+      args: [cleanOtp, autoSubmit !== false],
     });
     return { ok: true };
   } catch (err) {
@@ -3944,6 +3970,8 @@ async function pollAndroidOtp() {
 
     const latest = latestMatched;
     const nextTs = Math.max(sinceBase, Number(latest.receivedAt || Date.now()));
+    const prevStore = await chrome.storage.local.get(['otpHistory', 'activeProfile']);
+    const autoFillAllowed = !prevStore.activeProfile || prevStore.activeProfile.autoFillOtp !== false;
     const otpRecord = {
       id: latest.id || \`otp-\${latest.otpCode}-\${nextTs}\`,
       otpCode: String(latest.otpCode).trim(),
@@ -3951,9 +3979,10 @@ async function pollAndroidOtp() {
       kind: latest.kind || 'login',
       pairingCode: matchedCode,
       receivedAt: nextTs,
+      source: 'webhook',
+      forceManual: false,
     };
 
-    const prevStore = await chrome.storage.local.get(['otpHistory']);
     const prevHist = Array.isArray(prevStore.otpHistory) ? prevStore.otpHistory : [];
     const nextHist = [otpRecord, ...prevHist.filter((x) => x.id !== otpRecord.id)].slice(0, 15);
 
@@ -3974,14 +4003,22 @@ async function pollAndroidOtp() {
       })();
     }, 4500);
 
-    await safeNotify(
-      latest.kind === 'payment' ? 'Payment OTP Received' : 'Login OTP Received',
-      \`OTP \${otpRecord.otpCode} from \${otpRecord.sender} — Auto-filled on live page!\`,
-      2
-    );
-
-    await appendBgLog(\`OTP \${otpRecord.otpCode} received (\${otpRecord.sender}) & auto-filled.\`);
-    await injectOtpIntoActiveTab(otpRecord.otpCode, true);
+    if (autoFillAllowed) {
+      await safeNotify(
+        latest.kind === 'payment' ? 'Payment OTP Received' : 'Login OTP Received',
+        \`OTP \${otpRecord.otpCode} from \${otpRecord.sender} — Auto-filled & signing in on live page!\`,
+        2
+      );
+      await appendBgLog(\`OTP \${otpRecord.otpCode} received (\${otpRecord.sender}) & auto-filled on live page.\`);
+      await injectOtpIntoActiveTab(otpRecord.otpCode, true, { forceManual: false, source: 'auto' });
+    } else {
+      await safeNotify(
+        latest.kind === 'payment' ? 'Payment OTP Received (Manual)' : 'Login OTP Received (Manual)',
+        \`OTP \${otpRecord.otpCode} from \${otpRecord.sender} — Manual OTP mode active.\`,
+        1
+      );
+      await appendBgLog(\`OTP \${otpRecord.otpCode} received (\${otpRecord.sender}) — Manual OTP mode (auto-fill paused).\`);
+    }
 
     if (latest.id) {
       fetch(\`\${cfg.relayBaseUrl}/api/otp/ack\`, {
@@ -4021,6 +4058,48 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     ensureAlarmAndFastPoll().catch(() => {});
   }
 });
+
+const tabProfileMap = new Map();
+
+try {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    tabProfileMap.delete(tabId);
+  });
+} catch (_e) {}
+
+function waitForTabComplete(tabId, timeoutMs) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      try { chrome.tabs.onUpdated.removeListener(onUpd); } catch (_e) {}
+      resolve(null);
+    }, timeoutMs || 9000);
+    function onUpd(tid, info) {
+      if (tid === tabId && info.status === 'complete') {
+        clearTimeout(timer);
+        try { chrome.tabs.onUpdated.removeListener(onUpd); } catch (_e) {}
+        setTimeout(resolve, 450);
+      }
+    }
+    try {
+      chrome.tabs.onUpdated.addListener(onUpd);
+    } catch (_e) {
+      clearTimeout(timer);
+      setTimeout(resolve, 1200);
+    }
+  });
+}
+
+function findBoundTabForProfile(tabs, profileId) {
+  if (!profileId) return null;
+  for (const [tid, pid] of tabProfileMap.entries()) {
+    if (pid === profileId) {
+      const match = tabs.find((t) => t.id === tid && t.url && t.url.includes('ivacbd.com'));
+      if (match) return match;
+      tabProfileMap.delete(tid);
+    }
+  }
+  return null;
+}
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || !msg.type) {
@@ -4064,6 +4143,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'HIT_LIVE_SIGNIN') {
     return runMessageAsync(async () => {
       const prof = msg.profile || null;
+      const profileId = String(msg.profileId || prof?.id || '');
       const pairCode = String(msg.pairingCode || prof?.androidPairingCode || '').trim().toUpperCase();
       const prev = await chrome.storage.local.get(['allPairingCodes']);
       const mergedCodes = Array.from(
@@ -4073,17 +4153,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         appEnabled: true,
         autoOtpSync: true,
         ...(prof ? { activeProfile: prof } : {}),
-        ...(msg.profileId ? { activeProfileId: msg.profileId, lastSignInProfileId: msg.profileId } : {}),
+        ...(profileId ? { activeProfileId: profileId, lastSignInProfileId: profileId } : {}),
         ...(pairCode ? { pairingCode: pairCode } : {}),
         ...(mergedCodes.length > 0 ? { allPairingCodes: mergedCodes } : {}),
       });
       startFastPoll();
 
       const tabs = await chrome.tabs.query({});
-      let targetTab =
-        tabs.find((t) => t.id && t.url && t.url.includes('appointment.ivacbd.com')) ||
-        tabs.find((t) => t.id && t.url && t.url.includes('ivacbd.com')) ||
-        null;
+      let targetTab = findBoundTabForProfile(tabs, profileId);
+      if (!targetTab) {
+        const ivacTabs = tabs.filter((t) => t.id && t.url && t.url.includes('ivacbd.com'));
+        const unbound = ivacTabs.find((t) => !tabProfileMap.has(t.id) || tabProfileMap.get(t.id) === profileId);
+        targetTab = unbound || (ivacTabs.length === 1 && !profileId ? ivacTabs[0] : null);
+      }
 
       let newlyCreated = false;
       if (targetTab && targetTab.id) {
@@ -4100,26 +4182,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return { ok: false, error: 'Could not open appointment.ivacbd.com/signin tab' };
       }
 
+      if (profileId) {
+        tabProfileMap.set(targetTab.id, profileId);
+      }
+
       if (newlyCreated || targetTab.status !== 'complete') {
-        await new Promise((resolve) => {
-          const timer = setTimeout(() => {
-            try { chrome.tabs.onUpdated.removeListener(onUpd); } catch (_e) {}
-            resolve(null);
-          }, 9000);
-          function onUpd(tid, info) {
-            if (tid === targetTab.id && info.status === 'complete') {
-              clearTimeout(timer);
-              try { chrome.tabs.onUpdated.removeListener(onUpd); } catch (_e) {}
-              setTimeout(resolve, 450);
-            }
-          }
-          try {
-            chrome.tabs.onUpdated.addListener(onUpd);
-          } catch (_e) {
-            clearTimeout(timer);
-            setTimeout(resolve, 1200);
-          }
-        });
+        await waitForTabComplete(targetTab.id, 9000);
       }
 
       const res = await sendToTabWithAutoInject(targetTab.id, {
@@ -4127,6 +4195,80 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         profile: prof,
       });
       return { ok: true, tabId: targetTab.id, ...(res || {}) };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'HIT_MULTI_LIVE_SIGNIN') {
+    return runMessageAsync(async () => {
+      const items = Array.isArray(msg.items) ? msg.items.filter((x) => x && x.profile) : [];
+      if (items.length === 0) return { ok: false, error: 'No profiles selected' };
+
+      const prev = await chrome.storage.local.get(['allPairingCodes']);
+      const incomingCodes = items
+        .map((x) => String(x.pairingCode || x.profile?.androidPairingCode || '').trim().toUpperCase())
+        .filter(Boolean);
+      const mergedCodes = Array.from(
+        new Set([...(Array.isArray(prev.allPairingCodes) ? prev.allPairingCodes : []), ...incomingCodes])
+      );
+
+      await chrome.storage.local.set({
+        appEnabled: true,
+        autoOtpSync: true,
+        activeProfile: items[0].profile,
+        activeProfileId: items[0].profileId || items[0].profile?.id || '',
+        lastSignInProfileId: items[0].profileId || items[0].profile?.id || '',
+        ...(mergedCodes.length > 0 ? { allPairingCodes: mergedCodes, pairingCode: mergedCodes[0] } : {}),
+      });
+      startFastPoll();
+
+      const tabs = await chrome.tabs.query({});
+      const ivacTabs = tabs.filter((t) => t.id && t.url && t.url.includes('ivacbd.com'));
+      const usedTabIds = new Set();
+
+      const assignments = [];
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const pid = String(item.profileId || item.profile?.id || '');
+        let assigned = findBoundTabForProfile(ivacTabs, pid);
+        if (assigned && usedTabIds.has(assigned.id)) assigned = null;
+
+        if (!assigned) {
+          assigned = ivacTabs.find(
+            (t) => t.id && !usedTabIds.has(t.id) && (!tabProfileMap.has(t.id) || tabProfileMap.get(t.id) === pid)
+          ) || null;
+        }
+
+        let newlyCreated = false;
+        if (!assigned) {
+          assigned = await chrome.tabs.create({
+            url: 'https://appointment.ivacbd.com/signin',
+            active: i === 0,
+          });
+          newlyCreated = true;
+        }
+
+        if (assigned?.id) {
+          usedTabIds.add(assigned.id);
+          if (pid) tabProfileMap.set(assigned.id, pid);
+          assignments.push({ tab: assigned, newlyCreated, item });
+        }
+      }
+
+      const results = await Promise.all(
+        assignments.map(async ({ tab, newlyCreated, item }) => {
+          if (newlyCreated || tab.status !== 'complete') {
+            await waitForTabComplete(tab.id, 9500);
+          }
+          const res = await sendToTabWithAutoInject(tab.id, {
+            type: 'EXT_HIT_SIGNIN',
+            profile: item.profile,
+          });
+          return { profileId: item.profileId, tabId: tab.id, ok: Boolean(res?.ok), ...(res || {}) };
+        })
+      );
+
+      await appendBgLog(\`Multi-Tab Sign-In HIT dispatched across \${results.length} live IVAC tab(s) simultaneously.\`);
+      return { ok: true, count: results.length, results };
     }, sendResponse);
   }
 
@@ -4211,21 +4353,88 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'FILL_OTP_ACTIVE_TAB') {
     return runMessageAsync(async () => {
       const cleanOtp = String(msg.otpCode || '').trim();
+      const forceManual = msg.forceManual !== false;
+      const source = msg.source || (forceManual ? 'manual' : 'auto');
+      const profileId = String(msg.profileId || '');
       if (cleanOtp) {
         const ts = Date.now();
         await chrome.storage.local
           .set({
             lastReceivedOtp: {
-              id: \`manual-\${cleanOtp}-\${ts}\`,
+              id: \`\${source}-\${cleanOtp}-\${ts}\`,
               otpCode: cleanOtp,
-              sender: 'Extension',
+              sender: source === 'manual' ? 'Manual Entry' : 'Extension',
               kind: 'login',
               receivedAt: ts,
+              source,
+              forceManual,
             },
           })
           .catch(() => {});
       }
-      return injectOtpIntoActiveTab(cleanOtp, msg.autoSubmit !== false);
+      if (profileId) {
+        const tabs = await chrome.tabs.query({});
+        const boundTab = findBoundTabForProfile(tabs, profileId);
+        if (boundTab?.id) {
+          const res = await sendToTabWithAutoInject(boundTab.id, {
+            type: 'EXT_FILL_OTP',
+            otp: cleanOtp,
+            autoSubmit: msg.autoSubmit !== false,
+            forceManual,
+            source,
+          });
+          if (res && res.ok) return res;
+        }
+      }
+      return injectOtpIntoActiveTab(cleanOtp, msg.autoSubmit !== false, { forceManual, source });
+    }, sendResponse);
+  }
+
+  if (msg.type === 'RESEND_OTP_ACTIVE_TAB') {
+    return runMessageAsync(async () => {
+      const tabs = await chrome.tabs.query({});
+      const boundTab = findBoundTabForProfile(tabs, String(msg.profileId || ''));
+      const targetTab =
+        boundTab ||
+        tabs.find((t) => t.id && t.url && t.url.includes('appointment.ivacbd.com')) ||
+        tabs.find((t) => t.id && t.url && t.url.includes('ivacbd.com')) ||
+        (await findTargetWebTab(true));
+
+      if (!targetTab?.id || !isInjectableUrl(targetTab.url)) {
+        return { ok: false, error: 'Open IVAC tab first to resend OTP' };
+      }
+      const res = await sendToTabWithAutoInject(targetTab.id, {
+        type: 'EXT_RESEND_OTP',
+        profileId: msg.profileId || '',
+        profile: msg.profile || null,
+      });
+      await appendBgLog(
+        res && res.ok
+          ? 'Resend OTP clicked on live IVAC server.'
+          : \`Resend OTP skipped: \${res?.reason || res?.error || 'button not active yet'}\`
+      );
+      return res || { ok: false, error: 'No response from IVAC tab' };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'REPORT_LIVE_OTP_TIMER' && msg.state) {
+    return runMessageAsync(async () => {
+      const prev = await chrome.storage.local.get(['lastSignInProfileId', 'activeProfileId']);
+      const nextState = {
+        profileId: String(msg.state.profileId || prev.lastSignInProfileId || prev.activeProfileId || ''),
+        active: Boolean(msg.state.active),
+        otpInputVisible: Boolean(msg.state.otpInputVisible),
+        remainingSec: Math.max(0, Number(msg.state.remainingSec) || 0),
+        expiresAt: msg.state.expiresAt ? Number(msg.state.expiresAt) : null,
+        expired: Boolean(msg.state.expired),
+        resendAvailable: Boolean(msg.state.resendAvailable),
+        resendButtonText: msg.state.resendButtonText ? String(msg.state.resendButtonText) : undefined,
+        rawTimerText: msg.state.rawTimerText ? String(msg.state.rawTimerText) : undefined,
+        portalUrl: msg.state.portalUrl ? String(msg.state.portalUrl) : undefined,
+        updatedAt: Date.now(),
+      };
+      await chrome.storage.local.set({ liveOtpTimerState: nextState });
+      return { ok: true };
     }, sendResponse);
   }
 
@@ -4478,6 +4687,7 @@ export function getExtensionContentJs(): string {
   let activePairingCode = '';
   let pendingOtp = null;
   let pendingOtpExpiresAt = 0;
+  let pendingOtpForceManual = false;
   let lastSubmittedOtp = '';
   let lastUsedOtpId = '';
   let lastAdvanceAt = 0;
@@ -4486,7 +4696,12 @@ export function getExtensionContentJs(): string {
   let lastHudHint = 'Initializing...';
   let checkTimer = null;
   let autoFlowTimer = null;
+  let otpTimerWatcher = null;
   let mutationDebounceTimer = null;
+  let lastOtpTimerSig = '';
+  let lastOtpTimerSentAt = 0;
+  let latestOtpTimerState = null;
+  let smsSentNoticeAt = 0;
   let hudRefs = null;
   let hudHost = null;
   let hudFlashTimer = null;
@@ -4514,6 +4729,10 @@ export function getExtensionContentJs(): string {
     if (autoFlowTimer) {
       clearInterval(autoFlowTimer);
       autoFlowTimer = null;
+    }
+    if (otpTimerWatcher) {
+      clearInterval(otpTimerWatcher);
+      otpTimerWatcher = null;
     }
     if (mutationDebounceTimer) {
       clearTimeout(mutationDebounceTimer);
@@ -4863,17 +5082,19 @@ export function getExtensionContentJs(): string {
     return null;
   }
 
-  function tryClickOtpSubmit(cleanOtp) {
-    if (!appEnabled || !autoAdvanceSteps) return false;
-    if (activeProfile && activeProfile.autoFillOtp === false) return false;
-    if (cleanOtp && lastSubmittedOtp === cleanOtp) return false;
+  function tryClickOtpSubmit(cleanOtp, forceManual) {
+    if (!forceManual) {
+      if (!appEnabled || !autoAdvanceSteps) return false;
+      if (activeProfile && activeProfile.autoFillOtp === false) return false;
+    }
+    if (cleanOtp && lastSubmittedOtp === cleanOtp && !forceManual) return false;
     if (hasUnsolvedCaptcha()) {
       flashHud('SOLVE CAPTCHA');
       setHudHint('OTP filled — solve Captcha to auto-verify');
       return false;
     }
 
-    const target = findActionButton([
+    const submitKeywords = [
       'verify otp',
       'submit otp',
       'confirm otp',
@@ -4890,48 +5111,365 @@ export function getExtensionContentJs(): string {
       'proceed',
       'continue',
       'next',
-    ]);
-    if (!target) return false;
+    ];
 
-    lastSubmittedOtp = cleanOtp || 'submitted';
-    lastAdvanceAt = Date.now();
-    setTimeout(() => {
-      try {
-        target.btn.click();
-        flashHud('OTP VERIFY');
-        setHudHint(\`OTP filled · clicked "\${target.label}"\`);
-        reportLiveStep(
-          'otp_submit',
-          \`Auto-filled OTP and clicked "\${target.label}".\`,
-          \`OTP অটো-ফিলাপ করে "\${target.label}" বাটনে ক্লিক করা হয়েছে।\`,
-          'otp'
-        );
-      } catch (_e) {}
-    }, 320);
+    const attemptClick = (delayMs, isRetry) => {
+      setTimeout(() => {
+        try {
+          const target = findActionButton(submitKeywords);
+          if (!target) {
+            if (!isRetry) attemptClick(520, true);
+            return;
+          }
+          const isDisabled =
+            Boolean(target.btn.disabled) ||
+            target.btn.getAttribute('aria-disabled') === 'true' ||
+            target.btn.classList.contains('disabled');
+          if (isDisabled) {
+            if (!isRetry) attemptClick(520, true);
+            return;
+          }
+          lastSubmittedOtp = cleanOtp || 'submitted';
+          lastAdvanceAt = Date.now();
+          target.btn.click();
+          flashHud('OTP SIGN-IN');
+          setHudHint(\`OTP filled · clicked "\${target.label}"\`);
+          reportLiveStep(
+            'otp_submit',
+            \`\${forceManual ? 'Manual' : 'Auto'} OTP filled on live IVAC page and clicked "\${target.label}".\`,
+            \`\${forceManual ? 'ম্যানুয়াল' : 'অটো'} OTP লাইভ IVAC পেজে ফিলাপ করে "\${target.label}" বাটনে ক্লিক করা হয়েছে।\`,
+            'otp'
+          );
+        } catch (_e) {}
+      }, delayMs);
+    };
+
+    attemptClick(240, false);
     return true;
   }
 
-  function fillOtpInDocument(rawOtp, allowAutoSubmit) {
+  function fillOtpInDocument(rawOtp, allowAutoSubmit, forceManual) {
     const cleanOtp = String(rawOtp || '').trim();
     if (!cleanOtp) return false;
+    if (!forceManual && activeProfile && activeProfile.autoFillOtp === false) {
+      return false;
+    }
 
     const found = findOtpInputs();
     if (!found) return false;
 
     if (found.kind === 'boxes') {
       cleanOtp.split('').forEach((ch, idx) => {
-        if (found.inputs[idx]) setNativeValue(found.inputs[idx], ch);
+        if (found.inputs[idx]) {
+          setNativeValue(found.inputs[idx], ch);
+          found.inputs[idx].dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: ch }));
+        }
       });
     } else {
       setNativeValue(found.inputs[0], cleanOtp);
+      found.inputs[0].dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
     }
 
-    flashHud('OTP OK');
-    setHudHint(\`Filled OTP \${cleanOtp}\`);
+    flashHud(forceManual ? 'OTP SENT' : 'OTP OK');
+    setHudHint(\`Filled OTP \${cleanOtp} (\${forceManual ? 'Manual' : 'Auto'})\`);
     if (allowAutoSubmit !== false) {
-      tryClickOtpSubmit(cleanOtp);
+      tryClickOtpSubmit(cleanOtp, Boolean(forceManual));
     }
     return true;
+  }
+
+  function toAsciiDigits(str) {
+    const bn = '০১২৩৪৫৬৭৮৯';
+    return String(str || '').replace(/[০-৯]/g, (d) => String(bn.indexOf(d)));
+  }
+
+  function parseOtpCountdownSeconds(rawText, requireTimerContext) {
+    const text = toAsciiDigits(rawText).replace(/\\s+/g, ' ').trim();
+    if (!text || text.length > 180) return null;
+    const lower = text.toLowerCase();
+    const hasCtx = /expir|resend|remaining|left|valid|otp|sms|code|wait|retry|timer|countdown|sent|মেয়াদ|রিসেন্ড|বাকি|অপেক্ষা|কোড|ওটিপি/.test(lower);
+
+    if (/(otp|code|sms|time|মেয়াদ)\\s*(has\\s+)?(expired|শেষ)|\\bexpired\\b/.test(lower) && !/\\d\\s*:\\s*\\d/.test(lower) && !/\\d+\\s*(s|sec|second|সেকেন্ড)/.test(lower)) {
+      return 0;
+    }
+
+    const mmss = text.match(/(?:^|\\D)(\\d{1,2})\\s*:\\s*([0-5]\\d)(?:\\D|$)/);
+    if (mmss) {
+      const mins = parseInt(mmss[1], 10);
+      const secs = parseInt(mmss[2], 10);
+      const total = mins * 60 + secs;
+      if (total <= 900 && (mins <= 10 || hasCtx) && (!requireTimerContext || hasCtx || mins <= 5)) {
+        return total;
+      }
+    }
+
+    const minSec = text.match(/(\\d{1,2})\\s*(?:m|min|mins|minute|minutes|মিনিট)\\s*(\\d{1,2})\\s*(?:s|sec|secs|second|seconds|সেকেন্ড)/i);
+    if (minSec) {
+      const total = parseInt(minSec[1], 10) * 60 + parseInt(minSec[2], 10);
+      if (total <= 900) return total;
+    }
+
+    const secOnly = text.match(/(?:^|\\D)(\\d{1,3})\\s*(?:s|sec|secs|second|seconds|সেকেন্ড)(?:\\b|$|\\))/i);
+    if (secOnly && (!requireTimerContext || hasCtx)) {
+      const total = parseInt(secOnly[1], 10);
+      if (total >= 0 && total <= 900) return total;
+    }
+
+    const minOnly = text.match(/(?:^|\\D)(\\d{1,2})\\s*(?:m|min|mins|minute|minutes|মিনিট)(?:\\b|$)/i);
+    if (minOnly && hasCtx) {
+      const total = parseInt(minOnly[1], 10) * 60;
+      if (total > 0 && total <= 900) return total;
+    }
+
+    return null;
+  }
+
+  function isElementActionable(el) {
+    if (!el || !isVisible(el)) return false;
+    if (el.disabled) return false;
+    if (el.getAttribute('aria-disabled') === 'true') return false;
+    if (el.classList.contains('disabled') || el.classList.contains('cursor-not-allowed') || el.classList.contains('pointer-events-none')) {
+      return false;
+    }
+    try {
+      const st = window.getComputedStyle(el);
+      if (st.pointerEvents === 'none') return false;
+      const op = parseFloat(st.opacity || '1');
+      if (!Number.isNaN(op) && op < 0.45) return false;
+    } catch (_e) {}
+    return true;
+  }
+
+  function findResendOtpButton() {
+    const keywords = [
+      'resend otp',
+      'resend sms',
+      'resend code',
+      'resend verification',
+      'send otp again',
+      'send code again',
+      'send again',
+      'get new otp',
+      're-send',
+      'resend',
+      'রিসেন্ড',
+      'পুনরায় পাঠান',
+    ];
+    const candidates = Array.from(
+      document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"], span[role="button"]')
+    ).filter((el) => {
+      if (!el || el.closest('#slot-master-pro-hud')) return false;
+      return isVisible(el);
+    });
+
+    for (const kw of keywords) {
+      for (const el of candidates) {
+        const rawLabel = String(el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '')
+          .replace(/\\s+/g, ' ')
+          .trim();
+        const lower = rawLabel.toLowerCase();
+        if (!lower || lower.length > 70) continue;
+        if (lower.includes(kw)) {
+          const embeddedSec = parseOtpCountdownSeconds(rawLabel, false);
+          const actionable = isElementActionable(el) && !(embeddedSec !== null && embeddedSec > 0);
+          return {
+            btn: el,
+            label: rawLabel,
+            enabled: actionable,
+            embeddedSec,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  function formatMmSs(totalSec) {
+    const s = Math.max(0, Math.floor(Number(totalSec) || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return \`\${String(m).padStart(2, '0')}:\${String(r).padStart(2, '0')}\`;
+  }
+
+  function scanLiveOtpTimerState() {
+    const otpInputVisible = Boolean(findOtpInputs());
+    const resendInfo = findResendOtpButton();
+    const bodyText = String(document.body?.innerText || '').slice(0, 6000);
+    const hasOtpScreenCue =
+      otpInputVisible ||
+      Boolean(resendInfo) ||
+      /enter\\s+otp|verify\\s+otp|sms\\s+(has\\s+been\\s+)?sent|otp\\s+(has\\s+been\\s+)?sent|sent\\s+to\\s+your\\s+(mobile|phone)|one[\\s-]time\\s+password|verification\\s+code|resend\\s+otp|ওটিপি/i.test(bodyText);
+
+    let bestSec = null;
+    let bestRaw = '';
+    let bestScore = -1;
+
+    if (resendInfo && resendInfo.embeddedSec !== null) {
+      bestSec = resendInfo.embeddedSec;
+      bestRaw = resendInfo.label;
+      bestScore = 100;
+    }
+
+    if (hasOtpScreenCue) {
+      const nodes = Array.from(
+        document.querySelectorAll(
+          '[class*="timer" i], [class*="countdown" i], [class*="expire" i], [class*="resend" i], [id*="timer" i], [id*="countdown" i], [id*="expire" i], form p, form span, form div, form small, form label, form button, form a, p, span, small, strong, b, label, div'
+        )
+      );
+      const visited = new Set();
+      for (const el of nodes) {
+        if (!el || visited.has(el) || el.closest('#slot-master-pro-hud')) continue;
+        visited.add(el);
+        if (!isVisible(el)) continue;
+        if (el.children && el.children.length > 4) continue;
+        const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (!txt || txt.length > 140) continue;
+
+        const cls = \`\${el.className || ''} \${el.id || ''}\`.toLowerCase();
+        const isTimerEl = /timer|countdown|expir|resend|otp|clock|valid/.test(cls);
+        const sec = parseOtpCountdownSeconds(txt, !isTimerEl && !otpInputVisible);
+        if (sec === null) continue;
+
+        const lower = txt.toLowerCase();
+        let score = 10;
+        if (isTimerEl) score += 30;
+        if (/expir|মেয়াদ/.test(lower)) score += 40;
+        if (/resend|রিসেন্ড/.test(lower)) score += 35;
+        if (/otp|sms|code|ওটিপি/.test(lower)) score += 20;
+        if (/remaining|left|valid|বাকি/.test(lower)) score += 15;
+        if (txt.length <= 45) score += 10;
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestSec = sec;
+          bestRaw = txt;
+        }
+      }
+    }
+
+    const active = Boolean(hasOtpScreenCue && (otpInputVisible || resendInfo || bestSec !== null));
+    if (!active) {
+      return {
+        profileId: activeProfile?.id || '',
+        active: false,
+        otpInputVisible: false,
+        remainingSec: 0,
+        expiresAt: null,
+        expired: false,
+        resendAvailable: false,
+        portalUrl: location.href,
+        updatedAt: Date.now(),
+      };
+    }
+
+    const remainingSec = bestSec !== null ? bestSec : 0;
+    const expired =
+      (bestSec !== null && bestSec === 0) ||
+      Boolean(resendInfo && resendInfo.enabled && (bestSec === null || bestSec === 0));
+    const resendAvailable = Boolean(resendInfo && resendInfo.enabled);
+
+    return {
+      profileId: activeProfile?.id || '',
+      active: true,
+      otpInputVisible,
+      remainingSec,
+      expiresAt: remainingSec > 0 ? Date.now() + remainingSec * 1000 : null,
+      expired,
+      resendAvailable,
+      resendButtonText: resendInfo?.label || undefined,
+      rawTimerText: bestRaw || undefined,
+      portalUrl: location.href,
+      updatedAt: Date.now(),
+    };
+  }
+
+  function updateHudOtpBar(state) {
+    if (!hudRefs?.otpBar || !hudRefs?.otpTimer || !hudRefs?.resendBtn) return;
+    if (!state || !state.active) {
+      hudRefs.otpBar.style.display = 'none';
+      return;
+    }
+    hudRefs.otpBar.style.display = 'flex';
+    if (state.remainingSec > 0 && !state.expired) {
+      hudRefs.otpTimer.textContent = \`OTP মেয়াদ: \${formatMmSs(state.remainingSec)}\`;
+      hudRefs.otpTimer.style.color = state.remainingSec <= 20 ? '#fbbf24' : '#38bdf8';
+    } else if (state.expired || state.resendAvailable) {
+      hudRefs.otpTimer.textContent = 'OTP মেয়াদ শেষ (00:00)';
+      hudRefs.otpTimer.style.color = '#fb7185';
+    } else {
+      hudRefs.otpTimer.textContent = 'OTP সক্রিয়';
+      hudRefs.otpTimer.style.color = '#34d399';
+    }
+    hudRefs.resendBtn.disabled = !state.resendAvailable;
+    hudRefs.resendBtn.textContent = state.resendAvailable
+      ? 'Resend OTP'
+      : state.remainingSec > 0
+      ? \`Resend (\${formatMmSs(state.remainingSec)})\`
+      : 'Resend OTP';
+    hudRefs.resendBtn.style.opacity = state.resendAvailable ? '1' : '0.45';
+    hudRefs.resendBtn.style.borderColor = state.resendAvailable ? '#f59e0b' : '#334155';
+    hudRefs.resendBtn.style.color = state.resendAvailable ? '#fde68a' : '#94a3b8';
+  }
+
+  function pushLiveOtpTimerState(force) {
+    if (!isTopFrame || !isIvacSite || !contextAlive || !isContextValid()) return null;
+    const state = scanLiveOtpTimerState();
+    latestOtpTimerState = state;
+    updateHudOtpBar(state);
+
+    const sig = \`\${state.active ? 1 : 0}|\${state.otpInputVisible ? 1 : 0}|\${state.remainingSec}|\${state.expired ? 1 : 0}|\${state.resendAvailable ? 1 : 0}|\${state.resendButtonText || ''}\`;
+    const now = Date.now();
+    const shouldSend =
+      Boolean(force) ||
+      sig !== lastOtpTimerSig ||
+      (state.active && now - lastOtpTimerSentAt >= 3000);
+
+    if (shouldSend) {
+      lastOtpTimerSig = sig;
+      lastOtpTimerSentAt = now;
+      safeSendMessage({ type: 'REPORT_LIVE_OTP_TIMER', state });
+    }
+    return state;
+  }
+
+  function executeResendOtpOnPage() {
+    const resendInfo = findResendOtpButton();
+    if (!resendInfo) {
+      flashHud('NO RESEND');
+      setHudHint('Resend OTP button not visible on IVAC page yet');
+      return { ok: false, reason: 'Resend OTP button not visible on live IVAC page' };
+    }
+    if (!resendInfo.enabled) {
+      const waitSec = resendInfo.embeddedSec || latestOtpTimerState?.remainingSec || 0;
+      flashHud('WAIT TIMER');
+      setHudHint(waitSec > 0 ? \`Wait \${formatMmSs(waitSec)} to resend OTP\` : 'Resend OTP button is disabled on IVAC server');
+      return {
+        ok: false,
+        waiting: true,
+        remainingSec: waitSec,
+        reason: waitSec > 0 ? \`Wait \${formatMmSs(waitSec)} before resending OTP\` : 'Resend OTP button still disabled on server',
+      };
+    }
+
+    try {
+      lastSubmittedOtp = '';
+      lastUsedOtpId = '';
+      smsSentNoticeAt = Date.now();
+      resendInfo.btn.click();
+      flashHud('RESEND HIT');
+      setHudHint(\`Clicked "\${resendInfo.label}" · waiting new SMS OTP...\`);
+      reportLiveStep(
+        'otp_resend',
+        \`Clicked "\${resendInfo.label}" on live IVAC server. Waiting for fresh SMS OTP...\`,
+        \`লাইভ IVAC সার্ভারে "\${resendInfo.label}" বাটনে ক্লিক করা হয়েছে। নতুন SMS OTP আসার অপেক্ষায়...\`,
+        'otp'
+      );
+      setTimeout(() => pushLiveOtpTimerState(true), 450);
+      setTimeout(() => pushLiveOtpTimerState(true), 1500);
+      return { ok: true, buttonLabel: resendInfo.label };
+    } catch (err) {
+      return { ok: false, reason: err?.message || 'Failed to click Resend OTP button' };
+    }
   }
 
   function selectBestOption(selectEl, keywords) {
@@ -5375,15 +5913,18 @@ export function getExtensionContentJs(): string {
     const store = await safeStorageGet(['lastReceivedOtp']);
     if (!store || !store.lastReceivedOtp || !store.lastReceivedOtp.otpCode) return false;
     const rec = store.lastReceivedOtp;
+    const forceManual = Boolean(rec.forceManual);
+    if (!forceManual && activeProfile && activeProfile.autoFillOtp === false) return false;
     const ageMs = Date.now() - Number(rec.receivedAt || 0);
     if (ageMs > 3 * 60 * 1000) return false;
     const recId = rec.id || \`\${rec.otpCode}-\${rec.receivedAt || 0}\`;
     if (recId === lastUsedOtpId) return false;
 
-    const ok = fillOtpInDocument(rec.otpCode, true);
+    const ok = fillOtpInDocument(rec.otpCode, true, forceManual);
     if (ok) {
       lastUsedOtpId = recId;
       pendingOtp = null;
+      pendingOtpForceManual = false;
       return true;
     }
     return false;
@@ -5486,15 +6027,19 @@ export function getExtensionContentJs(): string {
 
     if (signInBtn) {
       try {
+        lastSubmittedOtp = '';
+        smsSentNoticeAt = Date.now();
         signInBtn.btn.click();
         flashHud('SIGN-IN HIT');
         setHudHint(\`Hit "\${signInBtn.label}" · waiting SMS OTP...\`);
         reportLiveStep(
           'manual_signin_hit',
-          \`Manual Sign-In HIT on \${location.hostname} for \${profile.label} (clicked "\${signInBtn.label}"). Waiting for Android Webhook OTP...\`,
-          \`\${profile.label} এর সাইন-ইন লাইভ সার্ভারে হিট করা হয়েছে ("\${signInBtn.label}")। মোবাইল থেকে Android Webhook OTP আসার অপেক্ষায়...\`,
+          \`Manual Sign-In HIT on \${location.hostname} for \${profile.label} (clicked "\${signInBtn.label}"). Waiting for SMS OTP...\`,
+          \`\${profile.label} এর সাইন-ইন লাইভ সার্ভারে হিট করা হয়েছে ("\${signInBtn.label}")। SMS OTP ও মেয়াদ টাইমারের অপেক্ষায়...\`,
           'success'
         );
+        setTimeout(() => pushLiveOtpTimerState(true), 850);
+        setTimeout(() => pushLiveOtpTimerState(true), 2200);
         return { ok: true, filled, clicked: true, buttonLabel: signInBtn.label, missingPassword };
       } catch (_e) {}
     }
@@ -5632,10 +6177,11 @@ export function getExtensionContentJs(): string {
     if (!contextAlive || !appEnabled || !isContextValid()) return;
     const prof = await ensureActiveProfileLoaded();
 
-    // 1. Always check pending or freshly received Android Webhook OTP first & auto-fill live server!
+    // 1. Always check pending or freshly received OTP first & fill live server (respecting Auto vs Manual)!
     if (pendingOtp && Date.now() < pendingOtpExpiresAt) {
-      if (fillOtpInDocument(pendingOtp, true)) {
+      if (fillOtpInDocument(pendingOtp, true, pendingOtpForceManual)) {
         pendingOtp = null;
+        pendingOtpForceManual = false;
         return;
       }
     }
@@ -5644,8 +6190,9 @@ export function getExtensionContentJs(): string {
     }
 
     if (!isIvacSite) return;
-    // Report real live IVAC date-server status (open/closed/waiting_login) to background.js
+    // Report real live IVAC date-server status & SMS OTP expiry countdown to background.js
     pushLiveDateServerReport(false);
+    pushLiveOtpTimerState(false);
     if (!prof) {
       setHudHint('Open Extension once to sync profile');
       return;
@@ -5965,13 +6512,17 @@ export function getExtensionContentJs(): string {
         .dot{width:8px;height:8px;border-radius:999px;background:#64748b;}
         .badge{font-size:10px;font-weight:700;padding:2px 7px;border-radius:999px;background:rgba(16,185,129,.18);color:#34d399;}
         .hint{font-size:10.5px;color:#94a3b8;margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+        .otpbar{display:none;align-items:center;justify-content:space-between;gap:6px;margin-bottom:7px;padding:5px 8px;border-radius:8px;background:rgba(15,23,42,.85);border:1px solid #1e3a5f;}
+        .otptime{font-family:ui-monospace,monospace;font-size:11px;font-weight:700;color:#38bdf8;}
+        .resend{padding:3px 8px;font-size:10px;border-radius:6px;}
         .btns{display:flex;gap:5px;flex-wrap:wrap;}
         button{border:1px solid #334155;background:#111c2b;color:#e2e8f0;border-radius:999px;padding:5px 9px;font-size:11px;font-weight:700;cursor:pointer;}
-        button:hover{border-color:#10b981;color:#fff;}
+        button:hover:not(:disabled){border-color:#10b981;color:#fff;}
+        button:disabled{cursor:not-allowed;opacity:.45;}
         .run{background:#059669;border-color:#34d399;color:#fff;}
         .stop{background:rgba(244,63,94,.16);border-color:#f43f5e;color:#fda4af;}
         .min{padding:2px 7px;font-size:11px;}
-        .collapsed .btns,.collapsed .hint{display:none;}
+        .collapsed .btns,.collapsed .hint,.collapsed .otpbar{display:none!important;}
       </style>
       <div class="box" id="hudBox">
         <div class="top">
@@ -5982,6 +6533,10 @@ export function getExtensionContentJs(): string {
           </div>
         </div>
         <div class="hint" id="hudHint">Ready on \${location.hostname}</div>
+        <div class="otpbar" id="hudOtpBar">
+          <span class="otptime" id="hudOtpTimer">OTP মেয়াদ: --:--</span>
+          <button type="button" class="resend" id="hudResendBtn" disabled>Resend OTP</button>
+        </div>
         <div class="btns">
           <button type="button" class="run" id="hudStart">Start</button>
           <button type="button" id="hudPause">Pause</button>
@@ -6001,9 +6556,15 @@ export function getExtensionContentJs(): string {
       status: shadow.getElementById('hudStatus'),
       hint: shadow.getElementById('hudHint'),
       autoBtn: shadow.getElementById('hudAuto'),
+      otpBar: shadow.getElementById('hudOtpBar'),
+      otpTimer: shadow.getElementById('hudOtpTimer'),
+      resendBtn: shadow.getElementById('hudResendBtn'),
     };
 
     shadow.getElementById('hudMin').addEventListener('click', () => box.classList.toggle('collapsed'));
+    shadow.getElementById('hudResendBtn').addEventListener('click', () => {
+      executeResendOtpOnPage();
+    });
     shadow.getElementById('hudStart').addEventListener('click', async () => {
       autoAdvanceSteps = true;
       autoFillOnLoad = true;
@@ -6048,7 +6609,7 @@ export function getExtensionContentJs(): string {
           return;
         }
         if (s.lastReceivedOtp?.otpCode) {
-          const ok = fillOtpInDocument(s.lastReceivedOtp.otpCode, true);
+          const ok = fillOtpInDocument(s.lastReceivedOtp.otpCode, true, true);
           flashHud(ok ? 'OTP OK' : 'NO OTP BOX');
           if (!ok) setHudHint(\`Last OTP \${s.lastReceivedOtp.otpCode} — no OTP box visible\`);
         } else {
@@ -6079,8 +6640,9 @@ export function getExtensionContentJs(): string {
   observer = new MutationObserver(() => {
     if (!contextAlive) return;
     if (pendingOtp && Date.now() < pendingOtpExpiresAt) {
-      if (fillOtpInDocument(pendingOtp, true)) {
+      if (fillOtpInDocument(pendingOtp, true, pendingOtpForceManual)) {
         pendingOtp = null;
+        pendingOtpForceManual = false;
         return;
       }
     }
@@ -6102,13 +6664,19 @@ export function getExtensionContentJs(): string {
         }
         if (changes.lastReceivedOtp?.newValue?.otpCode) {
           const rec = changes.lastReceivedOtp.newValue;
+          const forceManual = Boolean(rec.forceManual);
+          if (!forceManual && activeProfile && activeProfile.autoFillOtp === false) {
+            return;
+          }
           const recId = rec.id || \`\${rec.otpCode}-\${rec.receivedAt || 0}\`;
           if (recId !== lastUsedOtpId) {
             pendingOtp = String(rec.otpCode).trim();
             pendingOtpExpiresAt = Date.now() + 120000;
-            if (fillOtpInDocument(pendingOtp, true)) {
+            pendingOtpForceManual = forceManual;
+            if (fillOtpInDocument(pendingOtp, true, forceManual)) {
               lastUsedOtpId = recId;
               pendingOtp = null;
+              pendingOtpForceManual = false;
             }
           }
         }
@@ -6123,11 +6691,23 @@ export function getExtensionContentJs(): string {
         };
 
         if (msg.type === 'EXT_FILL_OTP' && msg.otp) {
+          const forceManual = Boolean(msg.forceManual);
           pendingOtp = String(msg.otp).trim();
           pendingOtpExpiresAt = Date.now() + 120000;
-          const filled = fillOtpInDocument(pendingOtp, msg.autoSubmit !== false);
-          if (filled) pendingOtp = null;
+          pendingOtpForceManual = forceManual;
+          const filled = fillOtpInDocument(pendingOtp, msg.autoSubmit !== false, forceManual);
+          if (filled) {
+            pendingOtp = null;
+            pendingOtpForceManual = false;
+          }
           reply({ ok: true, filled });
+          return false;
+        }
+
+        if (msg.type === 'EXT_RESEND_OTP') {
+          if (msg.profile) activeProfile = msg.profile;
+          const res = executeResendOtpOnPage();
+          reply(res);
           return false;
         }
 
@@ -6200,7 +6780,11 @@ export function getExtensionContentJs(): string {
     if (action === 'FILL_OTP' && payload?.otp) {
       pendingOtp = String(payload.otp).trim();
       pendingOtpExpiresAt = Date.now() + 120000;
-      if (fillOtpInDocument(pendingOtp, true)) pendingOtp = null;
+      pendingOtpForceManual = Boolean(payload.forceManual);
+      if (fillOtpInDocument(pendingOtp, true, pendingOtpForceManual)) {
+        pendingOtp = null;
+        pendingOtpForceManual = false;
+      }
     }
     if (action === 'RETRY_UPLOAD') {
       const fileInput = document.querySelector('input[type="file"][accept*="pdf" i], input[type="file"]');
@@ -6231,7 +6815,16 @@ export function getExtensionContentJs(): string {
 
     mountFloatingHud();
     if (isIvacSite) {
-      setTimeout(() => pushLiveDateServerReport(true), 700);
+      setTimeout(() => {
+        pushLiveDateServerReport(true);
+        pushLiveOtpTimerState(true);
+      }, 700);
+      if (isTopFrame) {
+        otpTimerWatcher = setInterval(() => {
+          if (!contextAlive || !isContextValid()) return;
+          pushLiveOtpTimerState(false);
+        }, 1000);
+      }
     }
     if (!activeProfile) {
       await ensureActiveProfileLoaded();

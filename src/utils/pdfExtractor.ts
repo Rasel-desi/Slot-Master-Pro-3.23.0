@@ -1361,6 +1361,286 @@ function extractApplicantFullNameFromText(rawText: string): string {
   return fromParts || explicitFull || '';
 }
 
+const INVALID_VISA_TOKENS = new Set([
+  'na',
+  'n/a',
+  'nil',
+  'none',
+  'null',
+  'yes',
+  'no',
+  'single',
+  'multiple',
+  'triple',
+  'single entry',
+  'multiple entry',
+  'triple entry',
+  'regular',
+  'regular visa',
+  'regular/paper',
+  'regular/paper visa',
+  'regular / paper',
+  'regular / paper visa',
+  'regular visa application',
+  'paper',
+  'paper visa',
+  'normal',
+  'normal visa',
+  'urgent',
+  'online',
+  'online visa',
+  'offline',
+  'e-visa',
+  'evisa',
+  'e visa',
+  'indian',
+  'indian visa',
+  'indian visa application',
+  'visa application',
+  'india',
+  'bangladesh',
+  'bangladeshi',
+  'male',
+  'female',
+  'applied',
+  'sought',
+  'visa',
+  'type',
+  'category',
+  'duration',
+  'period',
+  'entries',
+  'no of entries',
+  'number of entries',
+  'general',
+  'fresh',
+  'new',
+  'renewal',
+  'ordinary',
+  'short term',
+  'long term',
+]);
+
+const VISA_VALUE_STOP_RE =
+  /\s{3,}|\t|\b(?:No\.?\s*of\s*Entries|Number\s*of\s*Entries|Duration\s*(?:of\s*Visa)?|Period\s*of\s*Visa|Expected\s*Date|Date\s*of\s*(?:Journey|Arrival|Issue|Expiry)|Port\s*of\s*(?:Arrival|Exit)|Places?\s*(?:likely|to\s*be\s*visited)|Indian\s*Mission|Mission(?:\s*Office)?|IVAC|Application\s*(?:Id|No)|Web\s*File|Webfile|Passport|Nationality|Sex|Gender|Validity|Valid\s*From|Fee|Visa\s*Sub[\s\-]*Type|Sub[\s\-]*Type|Sub[\s\-]*Category|Purpose\s*of\s*Visit|Purpose|Nature\s*of\s*Visa|Service\s*Required|Have\s*you\s*ever|Previous\s*Visa|Type\s*of\s*Visa|Visa\s*Type|Visa\s*Category)\b/i;
+
+const VISA_NEXT_LINE_LABEL_RE =
+  /^\s*(?:\d+\.?\s*)?(?:Type\s*of\s*Visa|Visa\s*Type|Visa\s*Category|Category\s*of\s*Visa|Visa\s*Sub[\s\-]*Type|Sub[\s\-]*Type|No\.?\s*of\s*Entries|Number\s*of\s*Entries|Duration|Period|Expected\s*Date|Port\s*of|Places?\s*likely|Purpose\s*of\s*Visit|Indian\s*Mission|IVAC|Passport|Surname|Given\s*Name|Date\s*of\s*Birth|Have\s*you|Previous\s*Visa|Reference|Declaration)\b/i;
+
+function isRecognizedVisaValue(val: string): boolean {
+  if (!val) return false;
+  const cleaned = val
+    .replace(/\b(single|multiple|triple)\s+entry\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return false;
+  return VISA_MATCHERS.some((vm) => vm.pattern.test(cleaned));
+}
+
+function sanitizeVisaCandidate(raw?: string | null): string {
+  if (!raw) return '';
+  let val = String(raw).split(/\n/)[0] || '';
+  val = val.split(VISA_VALUE_STOP_RE)[0] || '';
+  val = val
+    .replace(/^[\s:;\-–—.,/|(\[]+/, '')
+    .replace(/[\s:;\-–—.,/|]+$/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  // Strip unmatched trailing/leading brackets while preserving balanced groups like "(X)" or "(T-1)"
+  if (val.endsWith(')') && !val.includes('(')) val = val.slice(0, -1).trim();
+  if (val.startsWith('(') && !val.includes(')')) val = val.slice(1).trim();
+  if (!val || (val.length < 2 && !/^[xX]$/.test(val)) || val.length > 55) return '';
+  if (/^\d+(?:\s*(?:day|days|month|months|year|years))?$/i.test(val)) return '';
+  const key = val.toLowerCase().replace(/[^a-z0-9/\s\-]/g, '').replace(/\s+/g, ' ').trim();
+  if (!key || INVALID_VISA_TOKENS.has(key)) return '';
+  if (/^(?:regular|paper|normal|online|indian)[\s/\-]*(?:paper\s*)?visa(?:\s*application)?$/i.test(key)) {
+    return '';
+  }
+  return val;
+}
+
+function readVisaFieldFromLines(
+  rawLines: string[],
+  labelRe: RegExp,
+  preferRecognized = true
+): string {
+  let fallbackCandidate = '';
+  const globalFlags = labelRe.flags.includes('g') ? labelRe.flags : `${labelRe.flags}g`;
+
+  const consider = (cand: string): string | null => {
+    if (!cand) return null;
+    if (isRecognizedVisaValue(cand)) return cand;
+    if (!preferRecognized) return cand;
+    if (!fallbackCandidate) fallbackCandidate = cand;
+    return null;
+  };
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    // Skip previous/old visa history lines so past trips never overwrite the current applied visa!
+    if (/(?:previous|old|last|earlier|past|prior)\s*(?:indian\s*)?visa/i.test(line)) continue;
+
+    // Scan ALL label occurrences on the same line (handles "Visa Service: REGULAR   Type of Visa: TOURIST VISA")
+    const reG = new RegExp(labelRe.source, globalFlags);
+    let m: RegExpExecArray | null;
+    let matchedAnyOnLine = false;
+    let lastAfter = '';
+
+    while ((m = reG.exec(line)) !== null) {
+      matchedAnyOnLine = true;
+      const after = line.slice(m.index + m[0].length);
+      lastAfter = after;
+
+      // 1. Same-line value right after the label
+      const sameLine = sanitizeVisaCandidate(after);
+      const hit = consider(sameLine);
+      if (hit) return hit;
+
+      if (m[0].length === 0) reG.lastIndex++;
+    }
+
+    if (!matchedAnyOnLine) continue;
+
+    // 2. Two-column table header row ("Type of Visa   No. of Entries" -> next row "TOURIST VISA   MULTIPLE")
+    let colsHeader = line
+      .split(/\t+|\s{3,}/)
+      .map((c) => c.trim())
+      .filter(Boolean);
+    if (colsHeader.length < 2) {
+      colsHeader = line
+        .split(/\s{2,}/)
+        .map((c) => c.trim())
+        .filter(Boolean);
+    }
+    if (colsHeader.length >= 2 && i + 1 < rawLines.length) {
+      const colIdx = colsHeader.findIndex((c) => labelRe.test(c));
+      let nextCols = rawLines[i + 1]
+        .split(/\t+|\s{3,}/)
+        .map((c) => c.trim())
+        .filter(Boolean);
+      if (nextCols.length < 2) {
+        nextCols = rawLines[i + 1]
+          .split(/\s{2,}/)
+          .map((c) => c.trim())
+          .filter(Boolean);
+      }
+      if (colIdx >= 0 && nextCols[colIdx]) {
+        const fromCol = sanitizeVisaCandidate(nextCols[colIdx]);
+        const hit = consider(fromCol);
+        if (hit) return hit;
+      }
+    }
+
+    // 3. Label on its own row, value directly on the next line
+    const remainingSame = lastAfter.replace(/[\s:;\-–—|()]+/g, '');
+    if (!remainingSame && i + 1 < rawLines.length) {
+      const nextLine = rawLines[i + 1];
+      if (!VISA_NEXT_LINE_LABEL_RE.test(nextLine)) {
+        const fromNext = sanitizeVisaCandidate(nextLine);
+        const hit = consider(fromNext);
+        if (hit) return hit;
+      }
+    }
+  }
+  return fallbackCandidate;
+}
+
+export function extractVisaCategoryFromText(rawText: string): string {
+  // Normalize wrapped 2-line labels like "Type of\nVisa" -> "Type of Visa"
+  const lineNormalized = rawText
+    .replace(/\r/g, '\n')
+    .replace(/\bType\s+of\s*\n\s*Visa\b/gi, 'Type of Visa')
+    .replace(/\bVisa\s*\n\s*(Type|Category)\b/gi, 'Visa $1');
+
+  // Remove "Previous Visa / Have you ever visited India" blocks when scanning for the current applied visa
+  const stripPreviousVisaBlock = (src: string): string =>
+    src.replace(
+      /(?:^|\n)\s*(?:[A-Z0-9][.)]?\s*)?(?:Previous\s+Visa\s+Details|Details\s+of\s+Previous\s+Visa|Have\s+you\s+ever\s+visited\s+India)[\s\S]{0,750}?(?=\n\s*(?:[A-Z0-9][.)]?\s*)?(?:Other\s+Information|SAARC|Reference|Details\s+of\s+Visa\s+Sought|Visa\s+Sought|Visa\s+Details|Declaration|I\s+hereby|$))/gi,
+      '\n'
+    );
+
+  // Priority 1: Focus directly on "Details of Visa Sought" / "Visa Details" section (commonly on Page 2!)
+  const soughtStart = lineNormalized.search(
+    /(?:^|\n)\s*(?:[A-Z0-9][.)]?\s*)?(?:Details\s+of\s+Visa\s+Sought|Visa\s+Sought\s+Details|Visa\s+Sought|Visa\s+Application\s+Details|Visa\s+Details)\b/i
+  );
+  let soughtSection = '';
+  if (soughtStart >= 0) {
+    const afterSought = lineNormalized.slice(soughtStart);
+    const soughtEnd = afterSought.search(
+      /\n\s*(?:[A-Z0-9][.)]?\s*)?(?:Previous\s+Visa|Have\s+you\s+ever\s+visited|Other\s+Information|SAARC|Reference\s+in\s+India|Declaration|I\s+hereby)\b/i
+    );
+    soughtSection = soughtEnd > 20 ? afterSought.slice(0, soughtEnd) : afterSought.slice(0, 2000);
+  }
+
+  const cleanedFull = stripPreviousVisaBlock(lineNormalized);
+  const sectionsToSearch = soughtSection ? [soughtSection, cleanedFull] : [cleanedFull];
+
+  const primaryLabelRe =
+    /\b(?:Applied[ ]{1,2})?(?:Type[ ]{1,2}of[ ]{1,2}Visa|Visa[ ]{1,2}Type|Visa[ ]{1,2}Category|Category[ ]{1,2}of[ ]{1,2}Visa|Nature[ ]{1,2}of[ ]{1,2}Visa|Visa[ ]{1,2}Service|Visa[ ]{1,2}Applied(?:[ ]{1,2}For)?|Service[ ]{1,2}Type)(?:[ ]{1,2}(?:Applied(?:[ ]{1,2}For)?|Sought))?(?:[ ]{0,2}\([^)]*\))?[ ]*[:\-–—.]?[ ]*/i;
+  const subTypeLabelRe =
+    /\b(?:Visa[ ]{1,2}Sub[\s\-]*Type|Visa[ ]{1,2}Sub[\s\-]*Category|Sub[\s\-]*Type(?:[ ]{1,2}of[ ]{1,2}Visa)?|Sub[\s\-]*Category|Purpose[ ]{1,2}of[ ]{1,2}Visit|Purpose)(?:[ ]{0,2}\([^)]*\))?[ ]*[:\-–—.]?[ ]*/i;
+
+  let primaryVisa = '';
+  let subVisa = '';
+
+  for (const sec of sectionsToSearch) {
+    const lines = sec
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (!primaryVisa || !isRecognizedVisaValue(primaryVisa)) {
+      const candidate = readVisaFieldFromLines(lines, primaryLabelRe, true);
+      if (candidate && (!primaryVisa || isRecognizedVisaValue(candidate))) {
+        primaryVisa = candidate;
+      }
+    }
+    if (!subVisa) {
+      subVisa = readVisaFieldFromLines(lines, subTypeLabelRe, false);
+    }
+    if (isRecognizedVisaValue(primaryVisa) && subVisa) break;
+  }
+
+  // Combine Primary Visa Type + Sub-Type / Purpose (critical for "MEDICAL VISA" + "MEDICAL ATTENDANT"!)
+  if (primaryVisa && subVisa) {
+    const pLow = primaryVisa.toLowerCase();
+    const sLow = subVisa.toLowerCase();
+    if (
+      (pLow.includes('medical') || /\bm[\s\-]?1?\b/i.test(primaryVisa)) &&
+      /(?:attendant|accompanying\s*patient|med[\s\-]?x|\bmx\b|m[\s\-]?x)/i.test(sLow)
+    ) {
+      return 'MEDICAL ATTENDANT';
+    }
+    if (pLow === 'entry' || pLow === 'entry visa' || /^x\b/i.test(pLow)) {
+      if (/double[\s\-]*entry/i.test(sLow)) return 'DOUBLE ENTRY VISA';
+    }
+    if (!isRecognizedVisaValue(primaryVisa) && isRecognizedVisaValue(subVisa)) {
+      return subVisa;
+    }
+    if (isRecognizedVisaValue(primaryVisa)) {
+      return primaryVisa;
+    }
+  }
+
+  if (primaryVisa && isRecognizedVisaValue(primaryVisa)) return primaryVisa;
+
+  if (subVisa && isRecognizedVisaValue(subVisa)) {
+    return subVisa;
+  }
+
+  // Fallback: Look for explicit standalone Indian Visa type phrases in the cleaned document (preferring soughtSection first!)
+  const phraseSearchTargets = soughtSection ? [soughtSection, cleanedFull] : [cleanedFull];
+  for (const target of phraseSearchTargets) {
+    const explicitPhraseMatch = target.match(
+      /\b(MEDICAL\s+ATTENDANT(?:\s+VISA)?|E-?MEDICAL\s+ATTENDANT|MEDICAL\s+VISA|E-?MEDICAL\s+VISA|TOURIST\s+VISA|E-?TOURIST\s+VISA|DOUBLE[\s\-]+ENTRY\s+VISA|BUSINESS\s+VISA|E-?BUSINESS\s+VISA|STUDENT\s+VISA|ENTRY\s+VISA(?:\s*\(X\))?|TRANSIT\s+VISA|EMPLOYMENT\s+VISA|CONFERENCE\s+VISA|E-?CONFERENCE\s+VISA|RESEARCH\s+VISA|JOURNALIST\s+VISA)\b/i
+    );
+    if (explicitPhraseMatch?.[1]) {
+      return explicitPhraseMatch[1].replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  return primaryVisa || '';
+}
+
 /**
  * Fast regex extraction directly from embedded digital PDF text (~10ms).
  * Provides immediate preview values while server OCR/photo cropping finishes.
@@ -1389,17 +1669,8 @@ export function parseApplicantFromPdfText(
     dob = normalizeDateToIso(dobLabeled[1]) || dobLabeled[1].trim();
   }
 
-  // Visa Type / Category (strictly avoiding "No. of Entries" lines)
-  let visaCategory = '';
-  const visaLabeled = normalized.match(
-    /(?:Visa\s*Type|Type\s*of\s*Visa|Visa\s*Category|Category\s*of\s*Visa)\s*[:\-]?\s*([A-Za-z][A-Za-z\s/\-()]{2,40})/i
-  );
-  if (visaLabeled?.[1]) {
-    const candidate = visaLabeled[1]
-      .split(/\n|No\.?\s*of\s*Entries|Duration|Purpose|Entries|Period|Valid|Mission|Place|Sex|Gender/i)[0]
-      .trim();
-    if (candidate) visaCategory = candidate;
-  }
+  // Visa Type / Category (reads Page 1 & Page 2 "Details of Visa Sought", handles Sub-Type & ignores Previous Visa)
+  const visaCategory = extractVisaCategoryFromText(rawText);
 
   // Mission / IVAC Center
   let missionName = '';
@@ -1453,6 +1724,7 @@ async function renderPdfPageAndText(
   canvas: HTMLCanvasElement;
   rawText: string;
   imageCandidates: ExtractedImageCandidate[];
+  page2JpegDataUrl: string | null;
 }> {
   const buffer = await fileOrBlob.arrayBuffer();
   const isExtContext =
@@ -1484,56 +1756,87 @@ async function renderPdfPageAndText(
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    // Reconstruct visual rows by (y, x) coordinates so multi-column Indian Visa tables stay cleanly aligned
-    const textPromise = page
-      .getTextContent()
-      .then((tc) => {
-        type PlacedItem = {str: string; x: number; y: number; w: number; h: number};
-        const placed: PlacedItem[] = [];
-        for (const item of tc.items) {
-          if (!('str' in item) || typeof item.str !== 'string' || !item.str.trim()) continue;
-          const tr = Array.isArray(item.transform) ? item.transform : null;
-          const x = tr ? Number(tr[4]) || 0 : 0;
-          const y = tr ? Number(tr[5]) || 0 : 0;
-          const h = tr ? Math.max(6, Math.abs(Number(tr[3]) || Number(tr[0]) || 10)) : 10;
-          const w = typeof item.width === 'number' ? item.width : item.str.length * (h * 0.5);
-          placed.push({str: item.str, x, y, w, h});
+    // Helper to reconstruct visual rows by (y, x) coordinates so multi-column Indian Visa tables stay cleanly aligned
+    const extractPageAlignedText = async (p: pdfjsLib.PDFPageProxy): Promise<string> => {
+      const tc = await p.getTextContent();
+      type PlacedItem = {str: string; x: number; y: number; w: number; h: number};
+      const placed: PlacedItem[] = [];
+      for (const item of tc.items) {
+        if (!('str' in item) || typeof item.str !== 'string' || !item.str.trim()) continue;
+        const tr = Array.isArray(item.transform) ? item.transform : null;
+        const x = tr ? Number(tr[4]) || 0 : 0;
+        const y = tr ? Number(tr[5]) || 0 : 0;
+        const h = tr ? Math.max(6, Math.abs(Number(tr[3]) || Number(tr[0]) || 10)) : 10;
+        const w = typeof item.width === 'number' ? item.width : item.str.length * (h * 0.5);
+        placed.push({str: item.str, x, y, w, h});
+      }
+      if (placed.length === 0) return '';
+      // Strictly transitive sort (top-to-bottom y, then left-to-right x) before grouping visual rows
+      placed.sort((a, b) => (b.y !== a.y ? b.y - a.y : a.x - b.x));
+      const rows: PlacedItem[][] = [];
+      for (const seg of placed) {
+        const lastRow = rows[rows.length - 1];
+        if (lastRow && Math.abs(lastRow[0].y - seg.y) <= Math.max(4.5, seg.h * 0.55)) {
+          lastRow.push(seg);
+        } else {
+          rows.push([seg]);
         }
-        if (placed.length === 0) return '';
-        placed.sort((a, b) => (Math.abs(a.y - b.y) > 3.5 ? b.y - a.y : a.x - b.x));
-        const rows: PlacedItem[][] = [];
-        for (const seg of placed) {
-          const lastRow = rows[rows.length - 1];
-          if (lastRow && Math.abs(lastRow[0].y - seg.y) <= Math.max(3.5, seg.h * 0.45)) {
-            lastRow.push(seg);
-          } else {
-            rows.push([seg]);
+      }
+      return rows
+        .map((row) => {
+          row.sort((a, b) => a.x - b.x);
+          let line = '';
+          let prevEnd = -Infinity;
+          for (const seg of row) {
+            if (!line) {
+              line = seg.str.trimStart();
+            } else {
+              const gap = seg.x - prevEnd;
+              if (gap > Math.max(14, seg.h * 1.9)) {
+                line += `   ${seg.str.trimStart()}`;
+              } else if (gap > Math.max(1.2, seg.h * 0.14) && !line.endsWith(' ') && !seg.str.startsWith(' ')) {
+                line += ` ${seg.str}`;
+              } else {
+                line += seg.str;
+              }
+            }
+            prevEnd = seg.x + seg.w;
+          }
+          return line.trim();
+        })
+        .filter(Boolean)
+        .join('\n');
+    };
+
+    // Extract text from Page 1 AND remaining pages (Page 2 holds "Details of Visa Sought" / "Type of Visa" on official Indian Visa webfile PDFs!)
+    const maxPagesToRead = Math.min(pdf.numPages, 4);
+    const textPromise = (async () => {
+      try {
+        const pageTexts: string[] = [];
+        const p1Text = await extractPageAlignedText(page);
+        if (p1Text) pageTexts.push(p1Text);
+
+        if (maxPagesToRead > 1) {
+          const extraIndices: number[] = [];
+          for (let n = 1; n <= maxPagesToRead; n++) {
+            if (n !== targetPage) extraIndices.push(n);
+          }
+          const extraTexts = await Promise.all(
+            extraIndices.map(async (n) => {
+              try {
+                const extraPage = await pdf.getPage(n);
+                return await extractPageAlignedText(extraPage);
+              } catch {
+                return '';
+              }
+            })
+          );
+          for (const txt of extraTexts) {
+            if (txt) pageTexts.push(txt);
           }
         }
-        const joined = rows
-          .map((row) => {
-            row.sort((a, b) => a.x - b.x);
-            let line = '';
-            let prevEnd = -Infinity;
-            for (const seg of row) {
-              if (!line) {
-                line = seg.str.trimStart();
-              } else {
-                const gap = seg.x - prevEnd;
-                if (gap > Math.max(14, seg.h * 1.9)) {
-                  line += `   ${seg.str.trimStart()}`;
-                } else if (gap > Math.max(1.2, seg.h * 0.14) && !line.endsWith(' ') && !seg.str.startsWith(' ')) {
-                  line += ` ${seg.str}`;
-                } else {
-                  line += seg.str;
-                }
-              }
-              prevEnd = seg.x + seg.w;
-            }
-            return line.trim();
-          })
-          .filter(Boolean)
-          .join('\n');
+
+        const joined = pageTexts.join('\n');
         if (joined && onRawTextReady) {
           try {
             onRawTextReady(joined);
@@ -1542,8 +1845,10 @@ async function renderPdfPageAndText(
           }
         }
         return joined;
-      })
-      .catch(() => '');
+      } catch {
+        return '';
+      }
+    })();
 
     const renderTask = page.render({
       canvasContext: ctx,
@@ -1583,7 +1888,32 @@ async function renderPdfPageAndText(
       }
     }
 
-    return {canvas, rawText, imageCandidates: mergedCandidates};
+    // 4. For scanned or image-only 2-page PDFs (or when a valid Visa Category wasn't recognized in embedded text),
+    // render Page 2 as a compact JPEG so server Vision OCR can read "Details of Visa Sought" / "Type of Visa" on Page 2!
+    let page2JpegDataUrl: string | null = null;
+    const localRawVisa = extractVisaCategoryFromText(rawText);
+    if (pdf.numPages >= 2 && (rawText.trim().length < 120 || !isRecognizedVisaValue(localRawVisa))) {
+      try {
+        const page2 = await pdf.getPage(2);
+        const p2Base = page2.getViewport({scale: 1});
+        const p2Scale = Math.min(1.1, Math.max(0.75, 640 / p2Base.width));
+        const p2Viewport = page2.getViewport({scale: p2Scale});
+        const p2Canvas = document.createElement('canvas');
+        p2Canvas.width = Math.round(p2Viewport.width);
+        p2Canvas.height = Math.round(p2Viewport.height);
+        const p2Ctx = p2Canvas.getContext('2d');
+        if (p2Ctx) {
+          p2Ctx.fillStyle = '#ffffff';
+          p2Ctx.fillRect(0, 0, p2Canvas.width, p2Canvas.height);
+          await page2.render({canvasContext: p2Ctx, viewport: p2Viewport, canvas: p2Canvas}).promise;
+          page2JpegDataUrl = p2Canvas.toDataURL('image/jpeg', 0.64);
+        }
+      } catch {
+        page2JpegDataUrl = null;
+      }
+    }
+
+    return {canvas, rawText, imageCandidates: mergedCandidates, page2JpegDataUrl};
   } finally {
     await loadingTask.destroy();
   }
@@ -1599,7 +1929,7 @@ export async function extractApplicantFromPdf(
   const forceServerOcr = Boolean(options?.forceServerOcr);
   let emittedTextPreview = false;
 
-  const {canvas, rawText, imageCandidates} = await renderPdfPageAndText(
+  const {canvas, rawText, imageCandidates, page2JpegDataUrl} = await renderPdfPageAndText(
     fileOrBlob,
     1,
     (earlyRawText) => {
@@ -1659,10 +1989,12 @@ export async function extractApplicantFromPdf(
     onFastExtract(localResult);
   }
 
-  // FAST PATH: Standard digital Indian Visa / IVAC PDFs already have exact embedded text + crisp portrait photo locally (~150ms)!
+  // FAST PATH: Only short-circuit server Vision OCR when embedded text yielded a REAL recognized IVAC Visa Category + Name + ID + Photo!
+  const localMatchedVisaId = matchProfileFieldsFromApplicant(localResult).visaCategory;
   const hasCompleteLocalFields = Boolean(
     rawText.trim().length >= 80 &&
       localResult.fullName &&
+      localMatchedVisaId &&
       (localResult.bgdrNo || localResult.passportNo)
   );
   if (!forceServerOcr && hasCompleteLocalFields && Boolean(strictLocalPortrait)) {
@@ -1673,7 +2005,7 @@ export async function extractApplicantFromPdf(
     // Compact JPEG (~35KB) for fast upload when server Vision OCR is needed (scanned/image PDFs or missing fields)
     const pageJpegDataUrl = canvas.toDataURL('image/jpeg', 0.68);
     const controller = new AbortController();
-    const abortTimer = window.setTimeout(() => controller.abort(), 6500);
+    const abortTimer = window.setTimeout(() => controller.abort(), page2JpegDataUrl ? 12000 : 8500);
 
     try {
       const response = await fetch('/api/pdf/extract-applicant', {
@@ -1682,9 +2014,10 @@ export async function extractApplicantFromPdf(
         signal: controller.signal,
         body: JSON.stringify({
           imageBase64: pageJpegDataUrl,
+          secondaryImageBase64: page2JpegDataUrl || undefined,
           mimeType: 'image/jpeg',
           fileName,
-          rawText: rawText.slice(0, 6000),
+          rawText: rawText.slice(0, 12000),
         }),
       });
 
@@ -1738,6 +2071,13 @@ export async function extractApplicantFromPdf(
         }
       }
 
+      const cleanServerVisa = sanitizeVisaCandidate(info.visaCategory);
+      const resolvedVisaCategory = isRecognizedVisaValue(cleanServerVisa)
+        ? cleanServerVisa
+        : isRecognizedVisaValue(fastPartial?.visaCategory || '')
+          ? fastPartial?.visaCategory || ''
+          : cleanServerVisa || fastPartial?.visaCategory || '';
+
       return {
         sourceSlotIndex: slotIndex,
         sourceFileName: fileName,
@@ -1749,7 +2089,7 @@ export async function extractApplicantFromPdf(
         dateOfBirth: resolvedDob,
         missionName: info.missionName || fastPartial?.missionName || '',
         centerName: info.centerName || fastPartial?.centerName || '',
-        visaCategory: info.visaCategory || fastPartial?.visaCategory || '',
+        visaCategory: resolvedVisaCategory,
         photoDataUrl: resolvedPhoto,
         extractedAt: new Date().toISOString(),
       };
@@ -1776,6 +2116,9 @@ export async function extractApplicantFromPdf(
             (enriched.mobileNo && enriched.mobileNo !== localResult.mobileNo) ||
             (enriched.email && enriched.email !== localResult.email) ||
             (enriched.dateOfBirth && enriched.dateOfBirth !== localResult.dateOfBirth) ||
+            (enriched.visaCategory && enriched.visaCategory !== localResult.visaCategory) ||
+            (enriched.missionName && enriched.missionName !== localResult.missionName) ||
+            (enriched.centerName && enriched.centerName !== localResult.centerName) ||
             (enriched.photoDataUrl && enriched.photoDataUrl !== localResult.photoDataUrl);
           if (improved) {
             options.onEnriched?.(enriched);
@@ -1839,48 +2182,50 @@ const BGDR_PREFIX_MISSIONS: Record<string, string> = {
   BGDS: 'sylhet',
 };
 
-// Priority-ordered regex matchers so "TOURIST VISA (DOUBLE ENTRY)" maps to "tourist",
-// "MEDICAL ATTENDANT" maps to "medical-attendant", and "SINGLE/MULTIPLE ENTRY" never mis-maps!
+// Priority-ordered regex matchers covering all official Indian Visa / IVAC categories & codes.
+// Ensures "MEDICAL ATTENDANT" / "MX" / "MEDX" maps to "medical-attendant",
+// "TOURIST VISA (DOUBLE ENTRY)" maps to "tourist", and "DOUBLE ENTRY VISA" maps to "double-entry".
 const VISA_MATCHERS: {id: string; pattern: RegExp}[] = [
   {
     id: 'medical-attendant',
-    pattern: /\b(medical\s*attendant|med\.?\s*attendant|attendant\s*visa|\bmx\b|attendant)\b/i,
+    pattern:
+      /\b(e[\s\-]?medical\s*attendant|medical\s*attendant|med\.?\s*attendant|attendant\s*(?:of\s*patient|visa)|patient\s*attendant|accompanying\s*patient|med[\s\-]?x|mx[\s\-]?\d*|m[\s\-]x|attendant)\b/i,
   },
   {
     id: 'medical',
-    pattern: /\b(medical|med\.?\s*visa|treatment|\bm\s*visa\b)\b/i,
+    pattern: /\b(e[\s\-]?medical|medical|med\.?\s*visa|med[\s\-]?1|ayush|treatment|m[\s\-]?1|m[\s\-]?visa)\b/i,
   },
   {
     id: 'tourist',
-    pattern: /\b(tourist|tourism|sightseeing)\b/i,
+    pattern: /\b(e[\s\-]?tourist|tourist|tourism|sightseeing|recreation|t[\s\-]?1|t[\s\-]?2|t[\s\-]?visa)\b/i,
   },
   {
     id: 'business',
-    pattern: /\b(business|commercial|trade\s*visa)\b/i,
+    pattern: /\b(e[\s\-]?business|business|commercial|trade\s*visa|b[\s\-]?1|b[\s\-]?2|b[\s\-]?visa)\b/i,
   },
   {
     id: 'student',
-    pattern: /\b(student|study|education|academic)\b/i,
+    pattern: /\b(student|study|education|academic|s[\s\-]?1|s[\s\-]?2|s[\s\-]?visa)\b/i,
   },
   {
     id: 'employment',
-    pattern: /\b(employment|work\s*visa|employee)\b/i,
+    pattern: /\b(employment|work\s*visa|employee|e[\s\-]?1|e[\s\-]?visa)\b/i,
   },
   {
     id: 'conference',
-    pattern: /\b(conference|seminar|symposium)\b/i,
+    pattern: /\b(e[\s\-]?conference|conference|seminar|symposium|c[\s\-]?1)\b/i,
   },
   {
     id: 'research',
-    pattern: /\b(research|scholar)\b/i,
+    pattern: /\b(research|scholar|r[\s\-]?1)\b/i,
   },
   {
     id: 'journalist',
-    pattern: /\b(journalist|media\s*visa|press\s*visa)\b/i,
+    pattern: /\b(journalist|media\s*visa|press\s*visa|j[\s\-]?1)\b/i,
   },
   {
     id: 'transit',
-    pattern: /\b(transit)\b/i,
+    pattern: /\b(transit|tr[\s\-]?1|tr\s*visa)\b/i,
   },
   {
     id: 'double-entry',
@@ -1888,11 +2233,11 @@ const VISA_MATCHERS: {id: string; pattern: RegExp}[] = [
   },
   {
     id: 'entry',
-    pattern: /\b(entry\s*visa|x[\s\-]*entry|entry\s*\(\s*x\s*\)|^entry$)\b/i,
+    pattern: /\b(entry\s*visa|x[\s\-]*entry|entry\s*\(\s*x\s*\)|x[\s\-]*1|x[\s\-]*2|x[\s\-]*misc|x\s*visa|^entry$|^x$)\b/i,
   },
   {
     id: 'others',
-    pattern: /\b(other|others|misc|miscellaneous|diplomatic|official|missionary|sports|film)\b/i,
+    pattern: /\b(other|others|misc|miscellaneous|diplomatic|official|missionary|sports|film|project|intern|mountaineering)\b/i,
   },
 ];
 
@@ -1971,3 +2316,103 @@ export function matchProfileFieldsFromApplicant(
 
   return result;
 }
+
+export function normalizeMobileForMatch(mobile?: string | null): string {
+  const digits = String(mobile || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('880') && digits.length === 13) {
+    return `0${digits.slice(3)}`;
+  }
+  if (digits.startsWith('1') && digits.length === 10) {
+    return `0${digits}`;
+  }
+  return digits;
+}
+
+export function normalizeEmailForMatch(email?: string | null): string {
+  return String(email || '').trim().toLowerCase();
+}
+
+export interface AdditionalPdfContactCheckResult {
+  allowed: boolean;
+  mobileMatched: boolean;
+  emailMatched: boolean;
+  mainMobile: string;
+  mainEmail: string;
+  candidateMobile: string;
+  candidateEmail: string;
+  reasonEn: string;
+  reasonBn: string;
+}
+
+/**
+ * Verifies that an additional PDF (Slots #2, #3, #4) has the EXACT same mobile number
+ * AND email address as the Main PDF (Slot #1) before allowing upload into the same profile.
+ */
+export function validateAdditionalPdfContactMatch(
+  mainContact: {mobileNo?: string | null; email?: string | null},
+  candidateContact: {mobileNo?: string | null; email?: string | null},
+  serialNumber: number
+): AdditionalPdfContactCheckResult {
+  const mainMobile = normalizeMobileForMatch(mainContact.mobileNo);
+  const mainEmail = normalizeEmailForMatch(mainContact.email);
+  const candidateMobile = normalizeMobileForMatch(candidateContact.mobileNo);
+  const candidateEmail = normalizeEmailForMatch(candidateContact.email);
+
+  if (!mainMobile || !mainEmail) {
+    const missingEn = !mainMobile && !mainEmail ? 'mobile number and email' : !mainMobile ? 'mobile number' : 'email';
+    const missingBn = !mainMobile && !mainEmail ? 'মোবাইল নাম্বার ও ইমেইল' : !mainMobile ? 'মোবাইল নাম্বার' : 'ইমেইল';
+    return {
+      allowed: false,
+      mobileMatched: false,
+      emailMatched: false,
+      mainMobile,
+      mainEmail,
+      candidateMobile,
+      candidateEmail,
+      reasonEn: `Upload blocked (PDF #${serialNumber}): Main PDF (#1) is missing ${missingEn}. Re-scan or upload a valid Main PDF first.`,
+      reasonBn: `আপলোড বাতিল (PDF #${serialNumber}): মেইন পিডিএফ (#1)-এ ${missingBn} পাওয়া যায়নি। আগে PDF #1 রিস্ক্যান বা সঠিক মেইন পিডিএফ আপলোড করুন।`,
+    };
+  }
+
+  const mobileMatched = Boolean(candidateMobile && candidateMobile === mainMobile);
+  const emailMatched = Boolean(candidateEmail && candidateEmail === mainEmail);
+
+  if (mobileMatched && emailMatched) {
+    return {
+      allowed: true,
+      mobileMatched: true,
+      emailMatched: true,
+      mainMobile,
+      mainEmail,
+      candidateMobile,
+      candidateEmail,
+      reasonEn: `PDF #${serialNumber} verified: mobile & email match Main PDF (#1).`,
+      reasonBn: `PDF #${serialNumber} যাচাই সম্পন্ন: মোবাইল নাম্বার ও ইমেইল মেইন পিডিএফ (#1)-এর সাথে মিলেছে।`,
+    };
+  }
+
+  const mismatchPartsEn: string[] = [];
+  const mismatchPartsBn: string[] = [];
+  if (!mobileMatched) {
+    mismatchPartsEn.push(`Mobile (Main: ${mainMobile} vs PDF #${serialNumber}: ${candidateMobile || 'Not found'})`);
+    mismatchPartsBn.push(`মোবাইল (মেইন: ${mainMobile} | এই PDF: ${candidateMobile || 'পাওয়া যায়নি'})`);
+  }
+  if (!emailMatched) {
+    mismatchPartsEn.push(`Email (Main: ${mainEmail} vs PDF #${serialNumber}: ${candidateEmail || 'Not found'})`);
+    mismatchPartsBn.push(`ইমেইল (মেইন: ${mainEmail} | এই PDF: ${candidateEmail || 'পাওয়া যায়নি'})`);
+  }
+
+  return {
+    allowed: false,
+    mobileMatched,
+    emailMatched,
+    mainMobile,
+    mainEmail,
+    candidateMobile,
+    candidateEmail,
+    reasonEn: `Upload blocked for PDF #${serialNumber} — does not match Main PDF (#1): ${mismatchPartsEn.join(' · ')}`,
+    reasonBn: `PDF #${serialNumber} আপলোড বাতিল — মেইন পিডিএফের সাথে মেলেনি: ${mismatchPartsBn.join(' · ')}`,
+  };
+}
+

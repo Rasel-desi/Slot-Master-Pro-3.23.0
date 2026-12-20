@@ -1,34 +1,69 @@
 import {
-  Download,
-  Check,
-  User,
-  Mail,
-  MessageCircle,
-  Copy,
-  Chrome,
-  FolderOpen,
-  ToggleRight,
-  Pin,
-  RefreshCw,
-  CheckCircle2,
   AlertCircle,
+  ArrowUpCircle,
+  Check,
+  CheckCircle2,
+  Chrome,
+  Copy,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  FolderSync,
   Globe,
+  Loader2,
+  Pin,
+  Puzzle,
+  RefreshCw,
+  RotateCw,
+  ToggleRight,
 } from 'lucide-react';
-import {useState} from 'react';
+import {useEffect, useState} from 'react';
 import {COPY} from '../data/i18n';
-import type {Language} from '../types';
+import type {
+  AudioConfig,
+  Language,
+  ProfileSettings,
+  ScheduleConfig,
+  ThemeMode,
+  WebhookConfig,
+} from '../types';
+import {
+  getInstalledExtensionBuildId,
+  isChromeExtension,
+  isChromeExtensionToolbarPopup,
+  openChromeExtensionsPage,
+  openPersistentExtensionWindow,
+  reloadChromeExtension,
+} from '../utils/extRuntime';
+import {
+  clearRememberedExtensionDir,
+  isDirectFolderUpdateSupported,
+  loadRememberedExtensionDir,
+  performDirectFolderUpdate,
+  type DirectUpdateProgress,
+  type ExtensionUpdateInfo,
+} from '../utils/extUpdater';
 
 import promoBannerUrl from '../assets/images/ivac_promo_banner_1797159605260.jpg';
 import extensionIconUrl from '../assets/images/ivac_extension_icon_1797159605518.jpg';
 
-const BANNER_PATH = promoBannerUrl;
-const ICON_PATH = extensionIconUrl;
-
 interface ExtensionShowcaseProps {
   lang: Language;
-  profileCount: number;
+  theme: ThemeMode;
+  profiles: ProfileSettings[];
+  audio: AudioConfig;
+  webhook: WebhookConfig;
+  schedule: ScheduleConfig;
+  appEnabled: boolean;
+  extUpdateInfo: ExtensionUpdateInfo | null;
+  checkingExtUpdate: boolean;
+  onCheckExtensionUpdate: () => Promise<void>;
   onExportExtension: () => void;
-  onExportAndroid: () => void;
+  onLog: (
+    level: 'info' | 'success' | 'warn' | 'error',
+    messageEn: string,
+    messageBn: string
+  ) => void;
 }
 
 type BrowserId = 'chrome' | 'edge' | 'brave' | 'opera';
@@ -42,25 +77,146 @@ const BROWSER_URLS: {id: BrowserId; name: string; url: string}[] = [
 
 export function ExtensionShowcase({
   lang,
-  profileCount,
+  theme,
+  profiles,
+  audio,
+  webhook,
+  schedule,
+  appEnabled,
+  extUpdateInfo,
+  checkingExtUpdate,
+  onCheckExtensionUpdate,
   onExportExtension,
-  onExportAndroid,
+  onLog,
 }: ExtensionShowcaseProps) {
   const t = COPY[lang];
   const [selectedBrowser, setSelectedBrowser] = useState<BrowserId>('chrome');
-  const [copiedKey, setCopiedKey] = useState<'email' | 'wa' | 'url' | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+  const [updatingFolder, setUpdatingFolder] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<DirectUpdateProgress | null>(null);
+  const [updateMessage, setUpdateMessage] = useState<{
+    kind: 'success' | 'error' | 'info';
+    text: string;
+  } | null>(null);
+  const [rememberedFolder, setRememberedFolder] = useState<string | null>(null);
+
+  const inExtension = isChromeExtension();
+  const inToolbarPopup = isChromeExtensionToolbarPopup();
+  const directFolderSupported = isDirectFolderUpdateSupported();
+  const installedBuildId = getInstalledExtensionBuildId();
+
+  useEffect(() => {
+    let active = true;
+    loadRememberedExtensionDir().then((h) => {
+      if (active && h?.name) setRememberedFolder(h.name);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const activeBrowser =
     BROWSER_URLS.find((b) => b.id === selectedBrowser) || BROWSER_URLS[0];
 
-  const copyValue = async (key: 'email' | 'wa' | 'url', value: string) => {
+  const handleCopyUrl = async () => {
     try {
-      await navigator.clipboard.writeText(value);
-      setCopiedKey(key);
-      setTimeout(() => setCopiedKey(null), 1600);
+      await navigator.clipboard.writeText(activeBrowser.url);
+      setCopiedUrl(true);
+      setTimeout(() => setCopiedUrl(false), 1600);
     } catch {
       // ignore clipboard errors
     }
+  };
+
+  const handleDirectFolderUpdate = async (forceRepick = false) => {
+    // Chrome's toolbar popup closes when a native folder dialog opens; launch persistent window automatically
+    if (inToolbarPopup) {
+      openPersistentExtensionWindow('action=update');
+      return;
+    }
+
+    setUpdatingFolder(true);
+    setUpdateMessage(null);
+    setUpdateProgress({phase: 'picking', written: 0, total: 0});
+    try {
+      const result = await performDirectFolderUpdate({
+        profiles,
+        prefs: {lang, theme, audio, webhook, schedule, appEnabled},
+        lang,
+        forceRepick,
+        onProgress: setUpdateProgress,
+      });
+      setRememberedFolder(result.folderName);
+      onLog(
+        'success',
+        `Updated ${result.writtenCount} extension files (${result.buildId}) directly in "${result.folderName}".`,
+        `"${result.folderName}" ফোল্ডারে এক্সটেনশনের ${result.writtenCount}টি ফাইল (${result.buildId}) সরাসরি আপডেট সম্পন্ন হয়েছে।`
+      );
+
+      if (inExtension) {
+        if (result.folderMismatchWarning) {
+          setUpdateMessage({
+            kind: 'error',
+            text:
+              lang === 'en'
+                ? `Updated "${result.folderName}" to ${result.buildId}, BUT that folder had a different build (${result.previousFolderBuildId}) than this running extension (${installedBuildId}). Click "Pick Another Folder" and select the exact folder loaded in chrome://extensions, or click Reload.`
+                : `"${result.folderName}" ফোল্ডারটি ${result.buildId}-এ আপডেট হয়েছে, তবে এই ফোল্ডারে ভিন্ন বিল্ড (${result.previousFolderBuildId}) ছিল (চলমান এক্সটেনশন: ${installedBuildId})। chrome://extensions-এ লোড করা সঠিক ফোল্ডার বাছাই করতে "অন্য ফোল্ডার বাছাই" ক্লিক করুন, অথবা রিলোড দিন।`,
+          });
+        } else {
+          setUpdateProgress({
+            phase: 'reloading',
+            written: result.writtenCount,
+            total: result.writtenCount,
+          });
+          setUpdateMessage({
+            kind: 'success',
+            text:
+              lang === 'en'
+                ? `Verified ${result.buildId} (${result.writtenCount} files) in "${result.folderName}". Reloading extension...`
+                : `"${result.folderName}" ফোল্ডারে ${result.buildId} (${result.writtenCount}টি ফাইল) যাচাইসহ আপডেট সম্পন্ন! এক্সটেনশন রিলোড হচ্ছে...`,
+          });
+          window.setTimeout(() => {
+            reloadChromeExtension();
+          }, 700);
+        }
+      } else {
+        setUpdateMessage({
+          kind: 'success',
+          text:
+            lang === 'en'
+              ? `Verified ${result.writtenCount} files (${result.buildId}) in "${result.folderName}". Click Reload (↻) in chrome://extensions.`
+              : `"${result.folderName}" ফোল্ডারে ${result.writtenCount}টি ফাইল (${result.buildId}) যাচাইসহ আপডেট সম্পন্ন হয়েছে। এবার chrome://extensions থেকে Reload (↻) করুন।`,
+        });
+      }
+    } catch (err) {
+      const isAbort =
+        err instanceof DOMException && (err.name === 'AbortError' || err.name === 'NotAllowedError');
+      if (isAbort) {
+        setUpdateMessage({
+          kind: 'info',
+          text:
+            lang === 'en'
+              ? 'Folder selection cancelled.'
+              : 'ফোল্ডার নির্বাচন বাতিল করা হয়েছে।',
+        });
+      } else {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : lang === 'en'
+            ? 'Direct folder update failed.'
+            : 'সরাসরি ফোল্ডার আপডেট করা যায়নি।';
+        setUpdateMessage({kind: 'error', text: msg});
+        onLog('error', `Extension update failed: ${msg}`, `এক্সটেনশন আপডেট ব্যর্থ: ${msg}`);
+      }
+    } finally {
+      setUpdatingFolder(false);
+    }
+  };
+
+  const handleClearRememberedFolder = async () => {
+    await clearRememberedExtensionDir();
+    setRememberedFolder(null);
   };
 
   const setupSteps =
@@ -70,13 +226,13 @@ export function ExtensionShowcase({
             step: 1,
             icon: Download,
             title: 'Download the Extension ZIP File',
-            desc: `Click "Download Chrome Extension ZIP" above (or from Settings) to save the package bundled with your ${profileCount} saved profile(s).`,
+            desc: `Click "Download Chrome Extension ZIP" above to save the package bundled with your ${profiles.length} saved profile(s).`,
           },
           {
             step: 2,
             icon: FolderOpen,
             title: 'Unzip / Extract to a Permanent Folder',
-            desc: 'Right-click the downloaded ZIP file and click "Extract All..." (Windows) or double-click (Mac). Keep the extracted folder in a safe location like Documents so it is not deleted.',
+            desc: 'Right-click the downloaded ZIP file and click "Extract All..." (Windows) or double-click (Mac). Keep the extracted folder in a safe location like Documents.',
           },
           {
             step: 3,
@@ -94,13 +250,13 @@ export function ExtensionShowcase({
             step: 5,
             icon: Chrome,
             title: 'Click "Load unpacked" and Select the Folder',
-            desc: 'Click the "Load unpacked" button at the top-left, browse to the extracted folder (the folder that contains manifest.json), and click "Select Folder".',
+            desc: 'Click the "Load unpacked" button at the top-left, browse to the extracted folder (containing manifest.json), and click "Select Folder".',
           },
           {
             step: 6,
             icon: Pin,
-            title: 'Pin to Toolbar & Connect OTP Code',
-            desc: 'Click the Puzzle icon on your browser toolbar, click the Pin icon beside Slot Master Pro 3.26.0, then open payment.ivacbd.com and verify your Android Pairing Code inside the popup.',
+            title: 'Pin to Toolbar & Use Live on IVAC',
+            desc: 'Click the Puzzle icon on your browser toolbar, pin Slot Master Pro 3.26.0, then open appointment.ivacbd.com and hit Sign-In from the extension.',
           },
         ]
       : [
@@ -108,13 +264,13 @@ export function ExtensionShowcase({
             step: 1,
             icon: Download,
             title: 'এক্সটেনশন ZIP ফাইল ডাউনলোড করুন',
-            desc: `উপরের "ক্রোম এক্সটেনশন ZIP ডাউনলোড" বাটনে (অথবা সেটিংস মেনু থেকে) ক্লিক করে আপনার ${profileCount}টি প্রোফাইলসহ ZIP ফাইলটি কম্পিউটারে সেভ করুন।`,
+            desc: `উপরের "ক্রোম এক্সটেনশন ZIP ডাউনলোড" বাটনে ক্লিক করে আপনার ${profiles.length}টি প্রোফাইলসহ ZIP ফাইলটি কম্পিউটারে সেভ করুন।`,
           },
           {
             step: 2,
             icon: FolderOpen,
             title: 'ZIP ফাইলটি আনজিপ (Extract) করুন',
-            desc: 'ডাউনলোড করা ZIP ফাইলের ওপর রাইট-ক্লিক করে "Extract All..." এ ক্লিক করুন। আনজিপ করা ফোল্ডারটি নিরাপদ কোনো জায়গায় (যেমন: Documents বা D: ড্রাইভে) রাখুন এবং পরবর্তীতে ডিলিট করবেন না।',
+            desc: 'ডাউনলোড করা ZIP ফাইলের ওপর রাইট-ক্লিক করে "Extract All..." এ ক্লিক করুন। আনজিপ করা ফোল্ডারটি নিরাপদ কোনো জায়গায় (যেমন: Documents বা D: ড্রাইভে) রাখুন এবং ডিলিট করবেন না।',
           },
           {
             step: 3,
@@ -138,70 +294,318 @@ export function ExtensionShowcase({
             step: 6,
             icon: Pin,
             title: 'টুলবারে পিন করুন ও ব্যবহার শুরু করুন',
-            desc: 'ব্রাউজারের উপরের ডান পাশে পাজল (🧩) আইকনে ক্লিক করে Slot Master Pro 3.26.0 এর পাশের Pin আইকনে ক্লিক করুন। এরপর payment.ivacbd.com ওয়েবসাইট খুলে পপআপ থেকে পেয়ারিং কোড মিলিয়ে ব্যবহার শুরু করুন।',
+            desc: 'ব্রাউজারের উপরের ডান পাশে পাজল আইকনে ক্লিক করে Slot Master Pro 3.26.0 এর পাশের Pin আইকনে ক্লিক করুন। এরপর appointment.ivacbd.com খুলে এক্সটেনশন থেকে ব্যবহার শুরু করুন।',
           },
         ];
 
   return (
     <div className="space-y-6">
-      {/* Compact Hero Header with Download Actions */}
-      <section className="relative overflow-hidden rounded-2xl border border-slate-800 bg-[#081018] min-h-[240px] flex items-center">
+      {/* Compact Hero Header */}
+      <section className="relative overflow-hidden rounded-2xl border border-slate-800 bg-[#081018] min-h-[160px] flex items-center">
         <img
-          src={BANNER_PATH}
+          src={promoBannerUrl}
           alt="Slot Master Pro 3.26.0 banner"
           referrerPolicy="no-referrer"
           className="absolute inset-0 h-full w-full object-cover object-center"
         />
-        <div className="absolute inset-0 bg-gradient-to-r from-[#060D14]/95 via-[#060D14]/80 to-[#060D14]/35" />
-        <div className="relative z-10 p-6 md:p-8 max-w-2xl space-y-4">
+        <div className="absolute inset-0 bg-gradient-to-r from-[#060D14]/95 via-[#060D14]/82 to-[#060D14]/40" />
+        <div className="relative z-10 p-5 md:p-7 max-w-2xl">
           <div className="flex items-center gap-3.5">
             <img
-              src={ICON_PATH}
+              src={extensionIconUrl}
               alt="Slot Master Pro 3.26.0 icon"
               referrerPolicy="no-referrer"
-              className="h-12 w-12 rounded-xl border border-emerald-400/30 shadow-lg"
+              className="h-12 w-12 rounded-xl border border-emerald-400/30 shadow-lg shrink-0"
             />
-            <div>
-              <h2 className="text-xl md:text-2xl font-bold tracking-tight text-white">
+            <div className="min-w-0">
+              <h2 className="text-lg md:text-2xl font-bold tracking-tight text-white">
                 {lang === 'en'
-                  ? 'Browser Extension Setup Guide'
-                  : 'ব্রাউজারে এক্সটেনশন সেটাপ নির্দেশনা'}
+                  ? 'Chrome Extension Updater & Setup Guide'
+                  : 'ক্রোম এক্সটেনশন আপডেট ও সেটাপ নির্দেশনা'}
               </h2>
               <p className="text-xs font-mono text-emerald-300 mt-0.5">
-                {t.brand} · Chrome · Edge · Brave · Opera
+                {t.brand} · Manifest V3 · Chrome · Edge · Brave · Opera
               </p>
             </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3 pt-1">
-            <button
-              type="button"
-              onClick={onExportExtension}
-              className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 px-4 py-2.5 text-xs sm:text-sm font-bold text-slate-950 transition-colors cursor-pointer"
-            >
-              <Download className="h-4 w-4" />
-              <span>{t.downloadExtZip}</span>
-            </button>
-            <button
-              type="button"
-              onClick={onExportAndroid}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-500/60 bg-slate-900/60 hover:bg-slate-800/80 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white transition-colors cursor-pointer"
-            >
-              <Download className="h-4 w-4" />
-              <span>{t.downloadAndroidZip}</span>
-            </button>
           </div>
         </div>
       </section>
 
-      {/* Browser Quick Selector & Copyable Extensions URL */}
+      {/* Single Unified Chrome Extension Update Center & ZIP Download */}
+      <section
+        id="extension-updater-section"
+        className={`rounded-xl border p-5 space-y-4 transition-colors ${
+          extUpdateInfo?.updateAvailable
+            ? 'border-amber-500/45 bg-amber-500/[0.06] dark:bg-[#131922]'
+            : 'border-emerald-500/30 bg-emerald-500/[0.04] dark:bg-[#0D1624]'
+        }`}
+      >
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div
+              className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
+                extUpdateInfo?.updateAvailable
+                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                  : 'border-emerald-500/35 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+              }`}
+            >
+              {extUpdateInfo?.updateAvailable ? (
+                <ArrowUpCircle className="h-5 w-5" />
+              ) : (
+                <Puzzle className="h-5 w-5" />
+              )}
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm md:text-base font-bold text-slate-900 dark:text-slate-100">
+                  {lang === 'en'
+                    ? 'Extension Update Center & ZIP Download'
+                    : 'এক্সটেনশন আপডেট সিস্টেম ও ZIP ডাউনলোড'}
+                </h3>
+                <span className="inline-flex items-center rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+                  Manifest V3
+                </span>
+                {extUpdateInfo?.ok && (
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                      extUpdateInfo.updateAvailable
+                        ? 'bg-amber-500/20 text-amber-800 dark:text-amber-300'
+                        : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    }`}
+                  >
+                    {extUpdateInfo.updateAvailable ? (
+                      <>
+                        <ArrowUpCircle className="h-3 w-3" />
+                        <span>{lang === 'en' ? 'Update Ready' : 'নতুন আপডেট আছে'}</span>
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="h-3 w-3" />
+                        <span>{lang === 'en' ? 'Up to Date' : 'আপ-টু-ডেট'}</span>
+                      </>
+                    )}
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                {inExtension
+                  ? lang === 'en'
+                    ? 'Keep your installed Chrome extension synced with the latest features, UI fixes, and live date-server updates — update directly into your unpacked folder and reload in one click without losing profiles.'
+                    : 'আপনার ইনস্টল করা ক্রোম এক্সটেনশনটিকে সর্বশেষ ফিচার ও লাইভ আপডেটের সাথে সিঙ্ক রাখুন — প্রোফাইল না হারিয়েই সরাসরি এক্সটেনশন ফোল্ডারে আপডেট করে এক ক্লিকে রিলোড করুন।'
+                  : lang === 'en'
+                  ? `Download the Chrome Extension ZIP (${profiles.length} profile(s) bundled) or write updates directly into your existing unpacked extension folder.`
+                  : `আপনার ${profiles.length}টি প্রোফাইলসহ ক্রোম এক্সটেনশন ZIP ডাউনলোড করুন, অথবা আগে থেকে ইনস্টল করা ফোল্ডারে সরাসরি আপডেট করুন।`}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onCheckExtensionUpdate()}
+            disabled={checkingExtUpdate || updatingFolder}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${checkingExtUpdate ? 'animate-spin' : ''}`} />
+            <span>
+              {checkingExtUpdate
+                ? lang === 'en'
+                  ? 'Checking...'
+                  : 'চেক হচ্ছে...'
+                : lang === 'en'
+                ? 'Check Update'
+                : 'আপডেট চেক করুন'}
+            </span>
+          </button>
+        </div>
+
+        {/* Version & Build Comparison Strip */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-[#08101C] p-3 text-xs">
+          <div>
+            <div className="text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+              {inExtension
+                ? lang === 'en'
+                  ? 'Installed Build'
+                  : 'ইনস্টলকৃত ভার্সন'
+                : lang === 'en'
+                ? 'Running Mode'
+                : 'বর্তমান মোড'}
+            </div>
+            <div className="mt-0.5 font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
+              {inExtension ? installedBuildId : lang === 'en' ? 'Web Dashboard' : 'ওয়েব ড্যাশবোর্ড'}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+              {lang === 'en' ? 'Latest Server Build' : 'সার্ভারের সর্বশেষ ভার্সন'}
+            </div>
+            <div className="mt-0.5 font-mono font-bold text-emerald-700 dark:text-emerald-400 truncate">
+              {extUpdateInfo?.ok
+                ? extUpdateInfo.latestBuildId
+                : checkingExtUpdate
+                ? '...'
+                : lang === 'en'
+                ? 'Tap Check Update'
+                : 'আপডেট চেক করুন'}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+              {lang === 'en' ? 'Linked Extension Folder' : 'সংযুক্ত ফোল্ডার'}
+            </div>
+            <div className="mt-0.5 flex items-center gap-1.5 font-mono font-semibold text-slate-800 dark:text-slate-200 truncate">
+              <span className="truncate">
+                {rememberedFolder ||
+                  (lang === 'en' ? 'Not selected yet' : 'এখনো বাছাই করা হয়নি')}
+              </span>
+              {rememberedFolder && (
+                <button
+                  type="button"
+                  onClick={handleClearRememberedFolder}
+                  title={lang === 'en' ? 'Change saved folder' : 'ফোল্ডার পরিবর্তন করুন'}
+                  className="text-[10px] font-sans font-semibold text-cyan-600 dark:text-cyan-400 hover:underline cursor-pointer shrink-0"
+                >
+                  {lang === 'en' ? 'Change' : 'বদলান'}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Live Progress Indicator */}
+        {updatingFolder && updateProgress && (
+          <div className="rounded-lg border border-cyan-500/35 bg-cyan-500/10 px-3.5 py-2.5 text-xs text-cyan-900 dark:text-cyan-200 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <Loader2 className="h-4 w-4 animate-spin shrink-0 text-cyan-600 dark:text-cyan-400" />
+              <span className="truncate font-medium">
+                {updateProgress.phase === 'picking'
+                  ? lang === 'en'
+                    ? 'Select your unpacked extension folder (the one with manifest.json)...'
+                    : 'আপনার এক্সটেনশন ফোল্ডারটি (যেখানে manifest.json আছে) বাছাই করুন...'
+                  : updateProgress.phase === 'downloading'
+                  ? lang === 'en'
+                    ? 'Downloading latest extension build from server...'
+                    : 'সার্ভার থেকে সর্বশেষ এক্সটেনশন বিল্ড ডাউনলোড হচ্ছে...'
+                  : updateProgress.phase === 'writing'
+                  ? lang === 'en'
+                    ? `Writing files (${updateProgress.written}/${updateProgress.total}): ${updateProgress.currentFile || ''}`
+                    : `ফাইল আপডেট হচ্ছে (${updateProgress.written}/${updateProgress.total}): ${updateProgress.currentFile || ''}`
+                  : lang === 'en'
+                  ? 'Reloading Chrome Extension...'
+                  : 'ক্রোম এক্সটেনশন রিলোড হচ্ছে...'}
+              </span>
+            </div>
+            {updateProgress.total > 0 && (
+              <span className="font-mono font-bold tabular-nums shrink-0">
+                {Math.round((updateProgress.written / updateProgress.total) * 100)}%
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Update Result Banner */}
+        {updateMessage && (
+          <div
+            className={`rounded-lg border px-3.5 py-2.5 text-xs flex items-start gap-2 ${
+              updateMessage.kind === 'success'
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                : updateMessage.kind === 'error'
+                ? 'border-rose-500/40 bg-rose-500/10 text-rose-800 dark:text-rose-200'
+                : 'border-slate-300 dark:border-slate-700 bg-slate-100/70 dark:bg-slate-800/60 text-slate-700 dark:text-slate-300'
+            }`}
+          >
+            {updateMessage.kind === 'success' ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-500" />
+            ) : (
+              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+            )}
+            <span className="leading-relaxed">{updateMessage.text}</span>
+          </div>
+        )}
+
+        {/* Action Buttons */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          {directFolderSupported && (
+            <button
+              type="button"
+              disabled={updatingFolder}
+              onClick={() => handleDirectFolderUpdate(false)}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                extUpdateInfo?.updateAvailable
+                  ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-xs shadow-amber-500/20'
+                  : 'bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 text-white dark:text-slate-950'
+              }`}
+            >
+              <FolderSync className="h-3.5 w-3.5" />
+              <span>
+                {inToolbarPopup
+                  ? lang === 'en'
+                    ? 'Open Updater Window'
+                    : 'আপডেটার উইন্ডো খুলুন'
+                  : inExtension
+                  ? lang === 'en'
+                    ? 'Direct Folder Update & Reload'
+                    : 'ফোল্ডারে সরাসরি আপডেট ও রিলোড'
+                  : lang === 'en'
+                  ? 'Update Extension Folder Directly'
+                  : 'এক্সটেনশন ফোল্ডারে সরাসরি আপডেট'}
+              </span>
+            </button>
+          )}
+
+          {directFolderSupported && rememberedFolder && !inToolbarPopup && (
+            <button
+              type="button"
+              disabled={updatingFolder}
+              onClick={() => handleDirectFolderUpdate(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 px-3 py-2 text-xs font-semibold text-cyan-800 dark:text-cyan-300 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <FolderSync className="h-3.5 w-3.5" />
+              <span>{lang === 'en' ? 'Pick Another Folder' : 'অন্য ফোল্ডার বাছাই'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={updatingFolder}
+            onClick={onExportExtension}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3.5 py-2 text-xs font-semibold text-emerald-800 dark:text-emerald-300 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>{t.downloadExtZip}</span>
+          </button>
+
+          {inExtension && (
+            <>
+              <button
+                type="button"
+                disabled={updatingFolder}
+                onClick={() => reloadChromeExtension()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+                <span>{lang === 'en' ? 'Reload Extension' : 'এক্সটেনশন রিলোড'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openChromeExtensionsPage()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>chrome://extensions</span>
+              </button>
+            </>
+          )}
+        </div>
+      </section>
+
+      {/* Browser Quick Selector & Step-by-Step Guide */}
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 md:p-6 space-y-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
           <div>
             <h3 className="text-base md:text-lg font-bold text-slate-900 dark:text-slate-100">
               {lang === 'en'
-                ? 'Step-by-Step Installation in Your Browser'
-                : 'ব্রাউজারে ধাপে ধাপে সেটাপ করার নিয়ম'}
+                ? 'First-Time Installation in Your Browser'
+                : 'প্রথমবার ব্রাউজারে সেটাপ করার নিয়ম'}
             </h3>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
               {lang === 'en'
@@ -210,7 +614,6 @@ export function ExtensionShowcase({
             </p>
           </div>
 
-          {/* Browser Tabs */}
           <div className="flex flex-wrap items-center gap-1.5">
             {BROWSER_URLS.map((browser) => {
               const active = selectedBrowser === browser.id;
@@ -246,10 +649,10 @@ export function ExtensionShowcase({
           </div>
           <button
             type="button"
-            onClick={() => copyValue('url', activeBrowser.url)}
+            onClick={handleCopyUrl}
             className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-white dark:bg-[#0F1B2B] hover:bg-cyan-50 dark:hover:bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-700 dark:text-cyan-300 transition-colors cursor-pointer shrink-0"
           >
-            {copiedKey === 'url' ? (
+            {copiedUrl ? (
               <>
                 <Check className="h-3.5 w-3.5 text-emerald-500" />
                 <span>{lang === 'en' ? 'Copied!' : 'কপি হয়েছে!'}</span>
@@ -291,95 +694,23 @@ export function ExtensionShowcase({
           })}
         </ol>
 
-        {/* Important Post-Setup Tips */}
+        {/* Post-Setup Tips */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
           <div className="flex items-start gap-2.5 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.05] px-3.5 py-3 text-xs text-slate-700 dark:text-slate-300">
             <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0 mt-0.5" />
             <span>
               {lang === 'en'
-                ? 'After installing, refresh any open payment.ivacbd.com tab once so the extension activates immediately.'
-                : 'ইনস্টল করার পর ব্রাউজারে payment.ivacbd.com ট্যাব খোলা থাকলে একবার রিলোড (Refresh) দিন, তাহলেই এক্সটেনশন সাথে সাথে কাজ শুরু করবে।'}
+                ? 'After installing, refresh any open appointment.ivacbd.com tab once so the extension activates immediately.'
+                : 'ইনস্টল করার পর ব্রাউজারে appointment.ivacbd.com ট্যাব খোলা থাকলে একবার রিলোড দিন, তাহলেই এক্সটেনশন সাথে সাথে কাজ করবে।'}
             </span>
           </div>
           <div className="flex items-start gap-2.5 rounded-lg border border-amber-500/25 bg-amber-500/[0.05] px-3.5 py-3 text-xs text-slate-700 dark:text-slate-300">
             <AlertCircle className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
             <span>
               {lang === 'en'
-                ? 'Updating later? Extract the new ZIP into the same folder and click the Reload (↻) button on the Extensions page.'
-                : 'পরবর্তীতে নতুন প্রোফাইল আপডেট করতে চাইলে নতুন ZIP আনজিপ করে Extensions পেজে Reload (↻) আইকনে ক্লিক করলেই আপডেট হয়ে যাবে।'}
+                ? 'Keep the unpacked folder permanently on disk — browsers load unpacked extensions directly from it.'
+                : 'আনজিপ করা ফোল্ডারটি কম্পিউটার থেকে ডিলিট করবেন না — ব্রাউজার সরাসরি ওই ফোল্ডার থেকেই এক্সটেনশনটি চালায়।'}
             </span>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-          <RefreshCw className="h-3.5 w-3.5 text-cyan-500 shrink-0" />
-          <span>
-            {lang === 'en'
-              ? 'Tip: Do not delete the extracted folder from your computer — browsers load the unpacked extension directly from that folder.'
-              : 'টিপস: আনজিপ করা ফোল্ডারটি কম্পিউটার থেকে ডিলিট করবেন না — ব্রাউজার সরাসরি ওই ফোল্ডার থেকেই এক্সটেনশনটি চালায়।'}
-          </span>
-        </div>
-      </section>
-
-      {/* Developer Details Card */}
-      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-6">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2 text-slate-900 dark:text-slate-100">
-              <User className="h-4 w-4 text-emerald-500" />
-              <h3 className="text-base font-bold">
-                {lang === 'en' ? 'Developer Details' : 'ডেভেলপার ডিটেইলস'}
-              </h3>
-            </div>
-            <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-              {lang === 'en'
-                ? 'মোঃ মনিরুজ্জামান রাসেল (Md. Moniruzzaman Rasel)'
-                : 'মোঃ মনিরুজ্জামান রাসেল'}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            <a
-              href="mailto:017rasel@gmail.com"
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] px-3.5 py-2 text-xs font-mono font-medium text-slate-800 dark:text-slate-200 hover:border-emerald-500 transition-colors"
-            >
-              <Mail className="h-3.5 w-3.5 text-emerald-500" />
-              <span>017rasel@gmail.com</span>
-            </a>
-            <button
-              type="button"
-              onClick={() => copyValue('email', '017rasel@gmail.com')}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              title={lang === 'en' ? 'Copy email' : 'ইমেইল কপি করুন'}
-            >
-              {copiedKey === 'email' ? (
-                <Check className="h-3.5 w-3.5 text-emerald-500" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
-              )}
-            </button>
-
-            <a
-              href="https://wa.me/8801740610375"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs font-semibold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors tabular-nums"
-            >
-              <MessageCircle className="h-3.5 w-3.5" />
-              <span>{lang === 'en' ? 'WhatsApp: 01740610375' : 'হোয়াটসঅ্যাপ: ০১৭৪০৬১০৩৭৫'}</span>
-            </a>
-            <button
-              type="button"
-              onClick={() => copyValue('wa', '01740610375')}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              title={lang === 'en' ? 'Copy WhatsApp number' : 'নম্বর কপি করুন'}
-            >
-              {copiedKey === 'wa' ? (
-                <Check className="h-3.5 w-3.5 text-emerald-500" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
-              )}
-            </button>
           </div>
         </div>
       </section>
