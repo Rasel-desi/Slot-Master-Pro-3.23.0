@@ -297,3 +297,26 @@ export interface RoundRobinState {
   serverVersion: number;
   autoHealedCount: number;
 }
+
+export type RetryPresetId = 'turbo' | 'balanced' | 'stealth';
+
+export type ConsoleViewMode = 'cards' | 'matrix' | 'split';
+
+export interface SmartRetryConfig {
+  preset: RetryPresetId;
+  autoCooldownOnBlock: boolean;
+  cooldownUntil: number | null;
+  cooldownReasonEn: string | null;
+  cooldownReasonBn: string | null;
+  consecutiveBlocks: number;
+  lastCooldownSec: number;
+}
+
+export interface ProfileTabBinding {
+  profileId: string;
+  tabId: number;
+  url: string;
+  active: boolean;
+  updatedAt: number;
+}
+

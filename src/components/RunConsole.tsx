@@ -31,24 +31,37 @@ import {
   Send,
   Siren,
   VolumeX,
+  LayoutGrid,
+  Table2,
+  Columns2,
+  ExternalLink,
+  Copy,
+  Check,
 } from 'lucide-react';
 import {useMemo, useState} from 'react';
 import {AnimatePresence, motion} from 'motion/react';
 import {COPY} from '../data/i18n';
 import {IVAC_MISSIONS, PAYMENT_PROVIDERS} from '../data/ivacCatalog';
 import {matchProfileFieldsFromApplicant} from '../utils/pdfExtractor';
+import {isChromeExtension} from '../utils/extRuntime';
 import {DateDemoChecker} from './DateDemoChecker';
 import {ProfileOtpTimerBar} from './ProfileOtpTimerBar';
+import {ProfileStatusMatrix} from './ProfileStatusMatrix';
 import {ScheduleTimerBar} from './ScheduleTimerBar';
+import {SmartRetryBar} from './SmartRetryBar';
+import {SplitConsoleDock} from './SplitConsoleDock';
 import type {
   AutomationStage,
+  ConsoleViewMode,
   DateServerSyncStatus,
   Language,
   LiveOtpTimerState,
   LogEntry,
   ProfileSettings,
+  RetryPresetId,
   RoundRobinState,
   ScheduleConfig,
+  SmartRetryConfig,
   VaultCredential,
 } from '../types';
 
@@ -102,6 +115,15 @@ interface RunConsoleProps {
   onOpenVault: () => void;
   sirenActive?: boolean;
   onStopSiren?: () => void;
+  consoleViewMode: ConsoleViewMode;
+  onConsoleViewModeChange: (mode: ConsoleViewMode) => void;
+  smartRetry: SmartRetryConfig;
+  onSelectRetryPreset: (preset: RetryPresetId) => void;
+  onToggleAutoCooldown: (enabled: boolean) => void;
+  onCancelCooldown: () => void;
+  boundTabs: Record<string, {tabId: number; url: string; active: boolean}>;
+  onLaunchProfileTab: (profile: ProfileSettings) => void;
+  onExpressAutoFillPayment: () => void;
   schedule: ScheduleConfig;
   onScheduleChange: (next: ScheduleConfig) => void;
   onLog: (level: LogEntry['level'], en: string, bn: string) => void;
@@ -246,6 +268,15 @@ export function RunConsole({
   onOpenVault,
   sirenActive = false,
   onStopSiren,
+  consoleViewMode,
+  onConsoleViewModeChange,
+  smartRetry,
+  onSelectRetryPreset,
+  onToggleAutoCooldown,
+  onCancelCooldown,
+  boundTabs,
+  onLaunchProfileTab,
+  onExpressAutoFillPayment,
   schedule,
   onScheduleChange,
   onLog,
@@ -256,6 +287,23 @@ export function RunConsole({
   >('all');
   const [showFullHealReport, setShowFullHealReport] = useState(false);
   const [visiblePasswords, setVisiblePasswords] = useState<Record<string, boolean>>({});
+  const [copiedPaymentField, setCopiedPaymentField] = useState<string | null>(null);
+  const inExt = isChromeExtension();
+  const inCooldown = Boolean(smartRetry.cooldownUntil && smartRetry.cooldownUntil > otpTimerNow);
+
+  const handleCopyPaymentQuick = async (field: string, val: string) => {
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      setCopiedPaymentField(field);
+      window.setTimeout(
+        () => setCopiedPaymentField((prev) => (prev === field ? null : prev)),
+        1500
+      );
+    } catch {
+      // Ignore clipboard denial
+    }
+  };
 
   const realProfiles = useMemo(() => profiles.filter((p) => !p.isDemo), [profiles]);
   const firstRealProfile = realProfiles[0] || profiles[0];
@@ -516,6 +564,53 @@ export function RunConsole({
               <Plus className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">{lang === 'en' ? 'Add' : 'যোগ'}</span>
             </button>
+
+            {/* 3-Mode Workspace View Toggle: Cards · Status Grid · Split Console */}
+            <div
+              className="inline-flex items-center gap-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 p-0.5 border border-slate-200 dark:border-slate-800"
+              role="group"
+              aria-label={lang === 'en' ? 'Runner layout mode' : 'রানার ভিউ মোড'}
+            >
+              <button
+                type="button"
+                onClick={() => onConsoleViewModeChange('cards')}
+                title={lang === 'en' ? 'Detailed Cards View' : 'বিস্তারিত কার্ড ভিউ'}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  consoleViewMode === 'cards'
+                    ? 'bg-white dark:bg-[#132238] text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <LayoutGrid className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden md:inline">{lang === 'en' ? 'Cards' : 'কার্ড'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onConsoleViewModeChange('matrix')}
+                title={lang === 'en' ? 'Live Status Grid & Tab Launcher' : 'লাইভ স্ট্যাটাস গ্রিড ও ট্যাব'}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  consoleViewMode === 'matrix'
+                    ? 'bg-white dark:bg-[#132238] text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <Table2 className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden md:inline">{lang === 'en' ? 'Status Grid' : 'স্ট্যাটাস গ্রিড'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onConsoleViewModeChange('split')}
+                title={lang === 'en' ? 'Side-by-Side Split Console (Runners + Live OTPs)' : 'পাশাপাশি স্প্লিট কনসোল (রানার + লাইভ OTP)'}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  consoleViewMode === 'split'
+                    ? 'bg-white dark:bg-[#132238] text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <Columns2 className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden md:inline">{lang === 'en' ? 'Split Console' : 'স্প্লিট কনসোল'}</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -528,7 +623,68 @@ export function RunConsole({
           onScheduleChange={onScheduleChange}
         />
 
-        {/* Selectable Parallel Profile Tiles with Photo, Main Name & Large Controls */}
+        {/* Smart Retry Presets & Adaptive Auto-Cooldown Bar */}
+        <SmartRetryBar
+          lang={lang}
+          config={smartRetry}
+          nowMs={otpTimerNow}
+          selectedCount={selectedProfileIds.length}
+          onSelectPreset={onSelectRetryPreset}
+          onToggleAutoCooldown={onToggleAutoCooldown}
+          onCancelCooldown={onCancelCooldown}
+        />
+
+        {consoleViewMode === 'matrix' ? (
+          <ProfileStatusMatrix
+            lang={lang}
+            profiles={profiles}
+            activeProfileId={profile.id}
+            profileStates={profileStates}
+            selectedProfileIds={selectedProfileIds}
+            boundTabs={boundTabs}
+            inCooldown={inCooldown}
+            onSelectProfile={onSelectProfile}
+            onToggleSelectProfile={onToggleSelectProfile}
+            onLaunchProfileTab={onLaunchProfileTab}
+            onHitProfileSignIn={onHitProfileSignIn}
+            onUpdateProfileOtp={onUpdateProfileOtp}
+            onStartProfile={onStartProfile}
+            onPauseResumeProfile={onPauseResumeProfile}
+            onStopProfile={onStopProfile}
+            onConfirmPaymentForProfile={onConfirmPaymentForProfile}
+            onDownloadSlip={onDownloadSlip}
+            onEditProfile={onEditProfile}
+          />
+        ) : consoleViewMode === 'split' ? (
+          <SplitConsoleDock
+            lang={lang}
+            profiles={profiles}
+            activeProfile={profile}
+            profileStates={profileStates}
+            selectedProfileIds={selectedProfileIds}
+            boundTabs={boundTabs}
+            linkedCredential={linkedCredential}
+            liveOtpTimer={liveOtpTimer}
+            otpTimerNow={otpTimerNow}
+            sirenActive={sirenActive}
+            inCooldown={inCooldown}
+            onSelectProfile={onSelectProfile}
+            onToggleSelectProfile={onToggleSelectProfile}
+            onLaunchProfileTab={onLaunchProfileTab}
+            onHitProfileSignIn={onHitProfileSignIn}
+            onUpdateProfileCredentials={onUpdateProfileCredentials}
+            onUpdateProfileOtp={onUpdateProfileOtp}
+            onResendProfileOtp={onResendProfileOtp}
+            onStartProfile={onStartProfile}
+            onPauseResumeProfile={onPauseResumeProfile}
+            onStopProfile={onStopProfile}
+            onExpressAutoFillPayment={onExpressAutoFillPayment}
+            onConfirmPaymentForProfile={onConfirmPaymentForProfile}
+            onDownloadSlip={onDownloadSlip}
+            onStopSiren={onStopSiren}
+          />
+        ) : (
+        /* Selectable Parallel Profile Tiles with Photo, Main Name & Large Controls */
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
           {profiles.map((p) => {
             const pState = profileStates[p.id];
@@ -829,19 +985,58 @@ export function RunConsole({
                         })()}
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onEditProfile(p.id);
-                        }}
-                        title={lang === 'en' ? `Edit ${p.label}` : `${p.label} এডিট করুন`}
-                        aria-label={`Edit ${p.label}`}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white/85 dark:bg-[#0F1B2B] hover:border-cyan-500/60 hover:text-cyan-700 dark:hover:text-cyan-300 px-2 py-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300 shrink-0 cursor-pointer transition-colors"
-                      >
-                        <Pencil className="h-3 w-3" />
-                        <span>{lang === 'en' ? 'Edit' : 'এডিট'}</span>
-                      </button>
+                      <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                        {inExt ? (
+                          <button
+                            type="button"
+                            onClick={() => onLaunchProfileTab(p)}
+                            title={
+                              boundTabs[p.id]
+                                ? lang === 'en'
+                                  ? `Focus bound IVAC tab #${boundTabs[p.id].tabId}`
+                                  : `ট্যাব #${boundTabs[p.id].tabId} ফোকাস করুন`
+                                : lang === 'en'
+                                ? `Open live IVAC tab for ${p.label}`
+                                : `${p.label}-এর লাইভ IVAC ট্যাব খুলুন`
+                            }
+                            aria-label={`Open IVAC tab for ${p.label}`}
+                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10px] font-semibold cursor-pointer transition-colors ${
+                              boundTabs[p.id]
+                                ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
+                                : 'border-slate-300 dark:border-slate-700 bg-white/85 dark:bg-[#0F1B2B] text-slate-600 dark:text-slate-300 hover:border-emerald-500/60'
+                            }`}
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            <span>{lang === 'en' ? 'Tab' : 'ট্যাব'}</span>
+                          </button>
+                        ) : (
+                          <a
+                            href="https://appointment.ivacbd.com/signin"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() => onLaunchProfileTab(p)}
+                            title={
+                              lang === 'en'
+                                ? `Open live IVAC portal for ${p.label}`
+                                : `${p.label}-এর জন্য IVAC পেজ খুলুন`
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white/85 dark:bg-[#0F1B2B] hover:border-emerald-500/60 hover:text-emerald-700 dark:hover:text-emerald-300 px-2 py-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300 transition-colors"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            <span>{lang === 'en' ? 'Tab' : 'ট্যাব'}</span>
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onEditProfile(p.id)}
+                          title={lang === 'en' ? `Edit ${p.label}` : `${p.label} এডিট করুন`}
+                          aria-label={`Edit ${p.label}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white/85 dark:bg-[#0F1B2B] hover:border-cyan-500/60 hover:text-cyan-700 dark:hover:text-cyan-300 px-2 py-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300 shrink-0 cursor-pointer transition-colors"
+                        >
+                          <Pencil className="h-3 w-3" />
+                          <span>{lang === 'en' ? 'Edit' : 'এডিট'}</span>
+                        </button>
+                      </div>
                     </div>
 
                     {/* Stage & Attempts Info */}
@@ -1325,6 +1520,7 @@ export function RunConsole({
             );
           })}
         </div>
+        )}
       </section>
 
       {/* Date Server Update Auto-Detect & Self-Heal Full Report Panel */}
@@ -1617,35 +1813,128 @@ export function RunConsole({
               </div>
 
               {state.stage !== 'confirmed' && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={onProceedToPayment}
-                    className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                  >
-                    1. {t.proceedPayment}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onAutoFillPaymentPin}
-                    className="rounded-lg border border-cyan-500/40 bg-cyan-500/12 px-3 py-2 text-xs font-semibold text-cyan-800 dark:text-cyan-200 hover:bg-cyan-500/20 cursor-pointer"
-                  >
-                    2. {lang === 'en' ? 'Auto-Fill Saved PIN' : 'সেভ পিন ফিলাপ'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onAutoFillPaymentOtp}
-                    className="rounded-lg border border-amber-500/40 bg-amber-500/12 px-3 py-2 text-xs font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-500/20 cursor-pointer"
-                  >
-                    3. {t.fillPaymentOtp}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onConfirmPayment}
-                    className="rounded-lg bg-green-600 hover:bg-green-500 dark:bg-green-500 dark:hover:bg-green-400 px-3 py-2 text-xs font-bold text-white dark:text-slate-950 cursor-pointer"
-                  >
-                    4. {t.confirmPayment}
-                  </button>
+                <div className="space-y-3">
+                  {/* Express Slot-to-Payment Speed Strip */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/[0.07] dark:bg-[#08101C] px-3 py-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={onExpressAutoFillPayment}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-gradient-to-r from-cyan-600 to-emerald-600 hover:from-cyan-500 hover:to-emerald-500 px-3 py-1.5 text-xs font-bold text-white shadow-xs cursor-pointer whitespace-nowrap"
+                      >
+                        <Zap className="h-3.5 w-3.5 shrink-0" />
+                        <span>
+                          {lang === 'en'
+                            ? 'Express Auto-Fill (Step 1→3)'
+                            : '১-ক্লিক অটো-ফিলাপ (ধাপ ১→৩)'}
+                        </span>
+                      </button>
+
+                      {inExt ? (
+                        <button
+                          type="button"
+                          onClick={() => onLaunchProfileTab(profile)}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] hover:bg-slate-100 dark:hover:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer whitespace-nowrap"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                          <span>{lang === 'en' ? 'Jump to Live Tab' : 'লাইভ ট্যাবে যান'}</span>
+                        </button>
+                      ) : (
+                        <a
+                          href="https://appointment.ivacbd.com/signin"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => onLaunchProfileTab(profile)}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] hover:bg-slate-100 dark:hover:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                          <span>{lang === 'en' ? 'Jump to Live Tab' : 'লাইভ ট্যাবে যান'}</span>
+                        </a>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {linkedCredential && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleCopyPaymentQuick('account', linkedCredential.accountNumber)
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] hover:bg-slate-100 dark:hover:bg-slate-800 px-2.5 py-1 text-[11px] font-mono font-semibold text-slate-700 dark:text-slate-200 cursor-pointer whitespace-nowrap"
+                          >
+                            {copiedPaymentField === 'account' ? (
+                              <Check className="h-3 w-3 text-emerald-500" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            <span>{lang === 'en' ? 'Copy Account' : 'একাউন্ট কপি'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleCopyPaymentQuick('pin', linkedCredential.secretPin)
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/12 hover:bg-cyan-500/20 px-2.5 py-1 text-[11px] font-mono font-semibold text-cyan-800 dark:text-cyan-200 cursor-pointer whitespace-nowrap"
+                          >
+                            {copiedPaymentField === 'pin' ? (
+                              <Check className="h-3 w-3 text-emerald-500" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            <span>{lang === 'en' ? 'Copy PIN' : 'পিন কপি'}</span>
+                          </button>
+                        </>
+                      )}
+                      {state.paymentOtp && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyPaymentQuick('otp', state.paymentOtp)}
+                          className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/15 hover:bg-amber-500/25 px-2.5 py-1 text-[11px] font-mono font-bold text-amber-800 dark:text-amber-200 cursor-pointer whitespace-nowrap"
+                        >
+                          {copiedPaymentField === 'otp' ? (
+                            <Check className="h-3 w-3 text-emerald-500" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          <span>
+                            {lang === 'en' ? `Copy OTP (${state.paymentOtp})` : `OTP কপি (${state.paymentOtp})`}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={onProceedToPayment}
+                      className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      1. {t.proceedPayment}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onAutoFillPaymentPin}
+                      className="rounded-lg border border-cyan-500/40 bg-cyan-500/12 px-3 py-2 text-xs font-semibold text-cyan-800 dark:text-cyan-200 hover:bg-cyan-500/20 cursor-pointer"
+                    >
+                      2. {lang === 'en' ? 'Auto-Fill Saved PIN' : 'সেভ পিন ফিলাপ'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onAutoFillPaymentOtp}
+                      className="rounded-lg border border-amber-500/40 bg-amber-500/12 px-3 py-2 text-xs font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-500/20 cursor-pointer"
+                    >
+                      3. {t.fillPaymentOtp}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onConfirmPayment}
+                      className="rounded-lg bg-green-600 hover:bg-green-500 dark:bg-green-500 dark:hover:bg-green-400 px-3 py-2 text-xs font-bold text-white dark:text-slate-950 cursor-pointer"
+                    >
+                      4. {t.confirmPayment}
+                    </button>
+                  </div>
                 </div>
               )}
 

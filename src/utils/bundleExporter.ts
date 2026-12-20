@@ -4140,6 +4140,49 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }, sendResponse);
   }
 
+  if (msg.type === 'OPEN_PROFILE_TAB') {
+    return runMessageAsync(async () => {
+      const prof = msg.profile || null;
+      const profileId = String(msg.profileId || prof?.id || '');
+      const targetUrl = String(msg.url || 'https://appointment.ivacbd.com/signin');
+      if (prof || profileId) {
+        await chrome.storage.local.set({
+          ...(prof ? { activeProfile: prof } : {}),
+          ...(profileId ? { activeProfileId: profileId } : {}),
+        });
+      }
+      const tabs = await chrome.tabs.query({});
+      let targetTab = findBoundTabForProfile(tabs, profileId);
+      if (targetTab && targetTab.id) {
+        await chrome.tabs.update(targetTab.id, { active: true });
+        if (targetTab.windowId) {
+          await chrome.windows.update(targetTab.windowId, { focused: true }).catch(() => {});
+        }
+      } else {
+        targetTab = await chrome.tabs.create({ url: targetUrl, active: true });
+      }
+      if (targetTab?.id && profileId) {
+        tabProfileMap.set(targetTab.id, profileId);
+      }
+      return { ok: Boolean(targetTab?.id), tabId: targetTab?.id || null, url: targetTab?.url || targetUrl };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'GET_BOUND_TABS') {
+    return runMessageAsync(async () => {
+      const tabs = await chrome.tabs.query({});
+      const bindings = {};
+      for (const tab of tabs) {
+        if (!tab.id || !tab.url || !tab.url.includes('ivacbd.com')) continue;
+        const pid = tabProfileMap.get(tab.id);
+        if (pid) {
+          bindings[pid] = { tabId: tab.id, url: tab.url, active: Boolean(tab.active) };
+        }
+      }
+      return { ok: true, bindings };
+    }, sendResponse);
+  }
+
   if (msg.type === 'HIT_LIVE_SIGNIN') {
     return runMessageAsync(async () => {
       const prof = msg.profile || null;

@@ -1,4 +1,4 @@
-import {Copy, Crop, Download, Eye, EyeOff, FileText, FileUp, Loader2, LogIn, Pencil, Plus, Printer, RefreshCw, Search, Send, Share2, ShieldCheck, Smartphone, Trash2, CheckCircle2, AlertCircle, CalendarDays, Upload, User, X, Zap} from 'lucide-react';
+import {Copy, Crop, Download, Eye, EyeOff, FileText, FileUp, FolderUp, Loader2, LogIn, Pencil, Plus, Printer, RefreshCw, Search, Send, Share2, ShieldCheck, Smartphone, Trash2, CheckCircle2, AlertCircle, CalendarDays, Upload, User, X, Zap} from 'lucide-react';
 import {COPY} from '../data/i18n';
 import {createDefaultProfile, DEFAULT_AVAILABLE_DATES, DEMO_PROFILE_ID, INDIAN_VISA_PRESETS, IVAC_MISSIONS, PAYMENT_PROVIDERS, VISA_CATEGORIES} from '../data/ivacCatalog';
 import type {Language, LiveOtpTimerState, PaymentProvider, ProfileSettings, RoundRobinState, VaultCredential, WebfileSlot} from '../types';
@@ -6,6 +6,7 @@ import {formatBytes, savePdfFile, getPdfFile, deletePdfFile} from '../utils/pdfS
 import {computeBlobSha256, extractApplicantFromPdf, matchProfileFieldsFromApplicant, normalizeDateToIso, normalizeEmailForMatch, normalizeMobileForMatch, prewarmPdfWorker, validateAdditionalPdfContactMatch} from '../utils/pdfExtractor';
 import {syncProfileLabel} from '../utils/profileLabel';
 import {ApplicantDetailsCard} from './ApplicantDetailsCard';
+import {BulkPdfImportModal} from './BulkPdfImportModal';
 import {PdfPreviewModal} from './PdfPreviewModal';
 import {PdfPhotoCropModal} from './PdfPhotoCropModal';
 import {ProfileOtpTimerBar} from './ProfileOtpTimerBar';
@@ -29,6 +30,10 @@ interface ProfilesManagerProps {
   onHitProfileSignIn?: (profileId: string) => void;
   onResendProfileOtp?: (profileId: string) => void;
   onImportProfiles: (imported: ProfileSettings[]) => void;
+  onBulkCreateOrMergeProfiles: (result: {
+    newProfiles: ProfileSettings[];
+    updatedProfiles: ProfileSettings[];
+  }) => void;
   onRunPdfUploadQueue: (profileId: string, onlyFailed?: boolean) => void;
   onDownloadSlip: (profile: ProfileSettings) => void;
   onShareSlip: (profile: ProfileSettings) => void;
@@ -52,6 +57,7 @@ export function ProfilesManager({
   onHitProfileSignIn,
   onResendProfileOtp,
   onImportProfiles,
+  onBulkCreateOrMergeProfiles,
   onRunPdfUploadQueue,
   onDownloadSlip,
   onShareSlip,
@@ -59,6 +65,7 @@ export function ProfilesManager({
 }: ProfilesManagerProps) {
   const t = COPY[lang];
   const [newDateInput, setNewDateInput] = useState('');
+  const [bulkPdfOpen, setBulkPdfOpen] = useState(false);
   const [showPortalPassword, setShowPortalPassword] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
@@ -926,13 +933,21 @@ export function ProfilesManager({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            onClick={() => setBulkPdfOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/45 bg-cyan-500/12 hover:bg-cyan-500/20 px-3 py-2 text-xs font-bold text-cyan-800 dark:text-cyan-200 cursor-pointer whitespace-nowrap"
+          >
+            <FolderUp className="h-3.5 w-3.5 shrink-0" />
+            <span>{lang === 'en' ? 'Bulk Drop PDFs' : 'বাল্ক PDF ড্রপ'}</span>
+          </button>
+          <button
+            type="button"
             onClick={handleExportProfilesJson}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer whitespace-nowrap"
           >
             <Download className="h-3.5 w-3.5" />
             <span>{lang === 'en' ? 'Export JSON' : 'JSON এক্সপোর্ট'}</span>
           </button>
-          <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+          <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer whitespace-nowrap">
             <Upload className="h-3.5 w-3.5" />
             <span>{lang === 'en' ? 'Import JSON' : 'JSON ইমপোর্ট'}</span>
             <input
@@ -948,7 +963,7 @@ export function ProfilesManager({
           <button
             type="button"
             onClick={onAddProfile}
-            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-4 py-2 text-xs md:text-sm font-semibold text-white dark:text-slate-950 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-4 py-2 text-xs md:text-sm font-semibold text-white dark:text-slate-950 transition-colors cursor-pointer whitespace-nowrap"
           >
             <Plus className="h-4 w-4" />
             <span>{t.addProfile}</span>
@@ -2337,6 +2352,15 @@ export function ProfilesManager({
         serialNumber={photoCropTarget?.serialNumber || 1}
         onSelectPhoto={handleSavePickedPhoto}
         onClose={() => setPhotoCropTarget(null)}
+      />
+
+      <BulkPdfImportModal
+        open={bulkPdfOpen}
+        lang={lang}
+        existingProfiles={profiles}
+        onClose={() => setBulkPdfOpen(false)}
+        onCommitProfiles={onBulkCreateOrMergeProfiles}
+        onLog={onLog}
       />
     </div>
   );

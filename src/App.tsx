@@ -44,6 +44,7 @@ import type {
   ActiveTab,
   AndroidOtpEvent,
   AudioConfig,
+  ConsoleViewMode,
   DateServerReportEntry,
   DateServerSnapshot,
   DateServerSyncStatus,
@@ -52,12 +53,15 @@ import type {
   LogEntry,
   PaymentSlipRecord,
   ProfileSettings,
+  RetryPresetId,
   RoundRobinState,
   ScheduleConfig,
+  SmartRetryConfig,
   ThemeMode,
   VaultCredential,
   WebhookConfig,
 } from './types';
+import {RETRY_PRESETS} from './components/SmartRetryBar';
 import {
   DEFAULT_AUDIO_CONFIG,
   mergeAudioConfig,
@@ -95,7 +99,9 @@ import {
   hitMultiLiveSignIn,
   isChromeExtension,
   loadExtUiState,
+  openProfileLiveTab,
   pushOtpToLiveTab,
+  queryBoundProfileTabs,
   readExtLiveDateServerStatus,
   readExtLiveOtpTimerState,
   requestExtLiveDateServerCheck,
@@ -346,6 +352,50 @@ export default function App() {
   const [extUpdateInfo, setExtUpdateInfo] = useState<ExtensionUpdateInfo | null>(null);
   const [checkingExtUpdate, setCheckingExtUpdate] = useState(false);
   const [sirenActive, setSirenActive] = useState(false);
+  const [consoleViewMode, setConsoleViewMode] = useState<ConsoleViewMode>(() => {
+    try {
+      const saved = localStorage.getItem('ivac_pro_console_view_v1');
+      if (saved === 'cards' || saved === 'matrix' || saved === 'split') return saved;
+    } catch {
+      // Ignore storage read errors
+    }
+    return 'cards';
+  });
+  const [smartRetry, setSmartRetry] = useState<SmartRetryConfig>(() => {
+    try {
+      const raw = localStorage.getItem('ivac_pro_smart_retry_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<SmartRetryConfig>;
+        const preset: RetryPresetId =
+          parsed.preset === 'turbo' || parsed.preset === 'balanced' || parsed.preset === 'stealth'
+            ? parsed.preset
+            : 'balanced';
+        return {
+          preset,
+          autoCooldownOnBlock: parsed.autoCooldownOnBlock !== false,
+          cooldownUntil: null,
+          cooldownReasonEn: null,
+          cooldownReasonBn: null,
+          consecutiveBlocks: 0,
+          lastCooldownSec: 0,
+        };
+      }
+    } catch {
+      // Ignore
+    }
+    return {
+      preset: 'balanced',
+      autoCooldownOnBlock: true,
+      cooldownUntil: null,
+      cooldownReasonEn: null,
+      cooldownReasonBn: null,
+      consecutiveBlocks: 0,
+      lastCooldownSec: 0,
+    };
+  });
+  const [boundTabs, setBoundTabs] = useState<
+    Record<string, {tabId: number; url: string; active: boolean}>
+  >({});
 
   // Encrypted local Vault state (passphrase kept only in memory while unlocked)
   const [vaultInitialized, setVaultInitialized] = useState<boolean>(() => hasEncryptedVault());
@@ -364,6 +414,7 @@ export default function App() {
   const langRef = useRef<Language>(lang);
   const appEnabledRef = useRef<boolean>(appEnabled);
   const activeProfileRef = useRef<ProfileSettings>(activeProfile);
+  const smartRetryRef = useRef<SmartRetryConfig>(smartRetry);
   const lastSignInProfileIdRef = useRef<string | null>(null);
   const dateIdxMapRef = useRef<Record<string, number>>({});
   const seenOtpIdsRef = useRef<Set<string>>(new Set());
@@ -381,6 +432,44 @@ export default function App() {
   useEffect(() => {
     profileStatesRef.current = profileStates;
   }, [profileStates]);
+  useEffect(() => {
+    smartRetryRef.current = smartRetry;
+    try {
+      localStorage.setItem(
+        'ivac_pro_smart_retry_v1',
+        JSON.stringify({
+          preset: smartRetry.preset,
+          autoCooldownOnBlock: smartRetry.autoCooldownOnBlock,
+        })
+      );
+    } catch {
+      // Ignore
+    }
+  }, [smartRetry]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('ivac_pro_console_view_v1', consoleViewMode);
+    } catch {
+      // Ignore
+    }
+  }, [consoleViewMode]);
+
+  // Poll bound Chrome IVAC tabs when running inside Chrome Extension
+  useEffect(() => {
+    if (!isChromeExtension()) return;
+    let active = true;
+    const refresh = () => {
+      void queryBoundProfileTabs().then((map) => {
+        if (active) setBoundTabs(map);
+      });
+    };
+    refresh();
+    const id = window.setInterval(refresh, 3000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, []);
 
   // Keep emergency payment siren status synchronized with Web Audio engine
   useEffect(() => {
@@ -939,6 +1028,136 @@ export default function App() {
       setActiveProfileId(cleanImported[0].id);
     },
     []
+  );
+
+  const handleBulkCreateOrMergeProfiles = useCallback(
+    ({
+      newProfiles,
+      updatedProfiles,
+    }: {
+      newProfiles: ProfileSettings[];
+      updatedProfiles: ProfileSettings[];
+    }) => {
+      const updatedMap = new Map(updatedProfiles.map((p) => [p.id, p]));
+      setProfiles((prev) => {
+        const mergedExisting = prev
+          .filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID)
+          .map((p) => updatedMap.get(p.id) || p);
+        const demoList = prev.filter((p) => p.isDemo || p.id === DEMO_PROFILE_ID);
+        return ensureDemoSandboxProfile([...mergedExisting, ...newProfiles, ...demoList]);
+      });
+      if (newProfiles.length > 0) {
+        setProfileStates((prev) => {
+          const next = {...prev};
+          for (const p of newProfiles) {
+            next[p.id] = createInitialRoundRobin(
+              lastSeenVersionRef.current,
+              Math.max(1, Math.min(60, Number(p.retryIntervalSec) || 2))
+            );
+          }
+          profileStatesRef.current = next;
+          return next;
+        });
+      }
+      const affectedIds = [...newProfiles.map((p) => p.id), ...updatedProfiles.map((p) => p.id)];
+      if (affectedIds.length > 0) {
+        setSelectedProfileIds((prev) => Array.from(new Set([...prev, ...affectedIds])));
+        setActiveProfileId(affectedIds[0]);
+      }
+    },
+    []
+  );
+
+  const handleSelectRetryPreset = useCallback(
+    (preset: RetryPresetId) => {
+      const spec = RETRY_PRESETS[preset];
+      if (!spec) return;
+      setSmartRetry((prev) => ({...prev, preset}));
+      const targetIds = new Set(
+        selectedIdsRef.current.length > 0
+          ? selectedIdsRef.current
+          : profilesRef.current
+              .filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID)
+              .map((p) => p.id)
+      );
+      setProfiles((prev) =>
+        prev.map((p) =>
+          targetIds.has(p.id)
+            ? {
+                ...p,
+                retryIntervalSec: spec.retryIntervalSec,
+                maxAttemptsPerDate: spec.maxAttemptsPerDate,
+              }
+            : p
+        )
+      );
+      addLog(
+        'info',
+        `Smart Retry Preset set to ${spec.labelEn} across ${targetIds.size} profile(s).`,
+        `${targetIds.size}টি প্রোফাইলে স্মার্ট রিট্রাই প্রিসেট (${spec.labelBn}) সেট করা হয়েছে।`,
+        {id: 'system', label: 'Retry Engine'}
+      );
+    },
+    [addLog]
+  );
+
+  const handleToggleAutoCooldown = useCallback(
+    (enabled: boolean) => {
+      setSmartRetry((prev) => ({
+        ...prev,
+        autoCooldownOnBlock: enabled,
+        ...(enabled ? {} : {cooldownUntil: null, cooldownReasonEn: null, cooldownReasonBn: null}),
+      }));
+      addLog(
+        'info',
+        enabled
+          ? 'Adaptive auto-cooldown on 429 / Cloudflare blocks enabled.'
+          : 'Adaptive auto-cooldown disabled.',
+        enabled
+          ? '৪২৯ / ক্লাউডফ্লেয়ার ব্লকে অটো-কুলডাউন চালু করা হয়েছে।'
+          : 'অটো-কুলডাউন বন্ধ করা হয়েছে।',
+        {id: 'system', label: 'Retry Engine'}
+      );
+    },
+    [addLog]
+  );
+
+  const handleCancelCooldown = useCallback(() => {
+    setSmartRetry((prev) => ({
+      ...prev,
+      cooldownUntil: null,
+      cooldownReasonEn: null,
+      cooldownReasonBn: null,
+    }));
+    addLog(
+      'success',
+      'Cooldown overridden manually — live runners resumed immediately.',
+      'কুলডাউন ম্যানুয়ালি বাতিল করে লাইভ রানার পুনরায় চালু করা হয়েছে।',
+      {id: 'system', label: 'Retry Engine'}
+    );
+  }, [addLog]);
+
+  const handleLaunchProfileTab = useCallback(
+    (target: ProfileSettings) => {
+      setActiveProfileId(target.id);
+      const handledByExt = openProfileLiveTab(target);
+      if (handledByExt) {
+        window.setTimeout(() => {
+          void queryBoundProfileTabs().then((map) => setBoundTabs(map));
+        }, 700);
+      }
+      addLog(
+        'info',
+        handledByExt
+          ? `Opened/focused bound live IVAC tab for ${target.label}.`
+          : `Opened live IVAC portal tab for ${target.label}.`,
+        handledByExt
+          ? `${target.label}-এর নির্ধারিত লাইভ IVAC ট্যাব খোলা/ফোকাস করা হয়েছে।`
+          : `${target.label}-এর জন্য লাইভ IVAC পোর্টাল খোলা হয়েছে।`,
+        target
+      );
+    },
+    [addLog]
   );
 
   const handleEditProfile = useCallback((profileId: string) => {
@@ -2011,6 +2230,41 @@ export default function App() {
           {id: 'server', label: 'Live Date Server'}
         );
       }
+
+      // Adaptive Auto-Cooldown on HTTP 429 / 503 / Cloudflare blocks
+      const isServerBlocked =
+        status.liveStatus === 'cloudflare_or_busy' ||
+        status.httpStatus === 429 ||
+        status.httpStatus === 503;
+
+      if (isServerBlocked && smartRetryRef.current.autoCooldownOnBlock) {
+        const now = Date.now();
+        if (!smartRetryRef.current.cooldownUntil || smartRetryRef.current.cooldownUntil <= now) {
+          const spec = RETRY_PRESETS[smartRetryRef.current.preset] || RETRY_PRESETS.balanced;
+          const nextBlocks = smartRetryRef.current.consecutiveBlocks + 1;
+          const cooldownSec = Math.min(60, spec.baseCooldownSec * Math.min(4, 2 ** (nextBlocks - 1)));
+          const reasonEn =
+            status.httpStatus === 429
+              ? `HTTP 429 rate-limit detected — cooling down ${cooldownSec}s.`
+              : `Cloudflare/busy response (HTTP ${status.httpStatus || 'busy'}) — cooling down ${cooldownSec}s.`;
+          const reasonBn =
+            status.httpStatus === 429
+              ? `HTTP 429 রেট-লিমিট ধরা পড়েছে — ${cooldownSec} সেকেন্ড অটো-কুলডাউন চলছে।`
+              : `ক্লাউডফ্লেয়ার/সার্ভার ব্যস্ত (HTTP ${status.httpStatus || 'busy'}) — ${cooldownSec} সেকেন্ড অটো-কুলডাউন।`;
+          setSmartRetry((prev) => ({
+            ...prev,
+            cooldownUntil: now + cooldownSec * 1000,
+            cooldownReasonEn: reasonEn,
+            cooldownReasonBn: reasonBn,
+            consecutiveBlocks: nextBlocks,
+            lastCooldownSec: cooldownSec,
+          }));
+          setOtpTimerNow(now);
+          addLog('warn', reasonEn, reasonBn, {id: 'server', label: 'Auto-Cooldown'});
+        }
+      } else if (!isServerBlocked && smartRetryRef.current.consecutiveBlocks > 0) {
+        setSmartRetry((prev) => ({...prev, consecutiveBlocks: 0}));
+      }
     },
     [addLog]
   );
@@ -2173,16 +2427,23 @@ export default function App() {
       const nextStates: Record<string, RoundRobinState> = {...currentStates};
       let changed = false;
 
+      const inActiveCooldown = Boolean(
+        smartRetryRef.current.cooldownUntil && smartRetryRef.current.cooldownUntil > Date.now()
+      );
+
       for (const p of currentProfiles) {
         const prev = currentStates[p.id];
         if (!prev || prev.status !== 'running') continue;
+
+        const isDemoProfile = Boolean(p.isDemo || p.id === DEMO_PROFILE_ID);
+        // Pause real live date-hit cycles automatically while server-block cooldown is active
+        if (!isDemoProfile && inActiveCooldown) continue;
 
         changed = true;
         const safeRetry = Math.max(1, Math.min(60, Number(p.retryIntervalSec) || 2));
         const clampedNext = Math.min(prev.nextInSec, safeRetry);
 
         // Respect each profile's own retryIntervalSec countdown on every stage & round-robin tick
-        const isDemoProfile = Boolean(p.isDemo || p.id === DEMO_PROFILE_ID);
 
         if (isDemoProfile) {
           if (prev.stage === 'login' || prev.stage === 'mission' || prev.stage === 'upload' || prev.stage === 'otp') {
@@ -2463,15 +2724,31 @@ export default function App() {
     [addLog, triggerOtpAlert]
   );
 
-  // Smooth 1-second local countdown tick whenever live IVAC SMS OTP timer is active
+  // Smooth 1-second local countdown tick whenever live IVAC SMS OTP timer OR Auto-Cooldown is active
   useEffect(() => {
-    if (!liveOtpTimer?.active) return;
+    const hasCooldown = Boolean(smartRetry.cooldownUntil);
+    if (!liveOtpTimer?.active && !hasCooldown) return;
     setOtpTimerNow(Date.now());
     const id = window.setInterval(() => {
-      setOtpTimerNow(Date.now());
+      const now = Date.now();
+      setOtpTimerNow(now);
+      if (smartRetryRef.current.cooldownUntil && now >= smartRetryRef.current.cooldownUntil) {
+        setSmartRetry((prev) => ({
+          ...prev,
+          cooldownUntil: null,
+          cooldownReasonEn: null,
+          cooldownReasonBn: null,
+        }));
+        addLog(
+          'success',
+          'Server block cooldown finished — live date runners resumed automatically.',
+          'সার্ভার ব্লক কুলডাউন শেষ হয়েছে — লাইভ ডেট রানার স্বয়ংক্রিয়ভাবে পুনরায় চালু হয়েছে।',
+          {id: 'server', label: 'Auto-Cooldown'}
+        );
+      }
     }, 1000);
     return () => window.clearInterval(id);
-  }, [liveOtpTimer?.active, liveOtpTimer?.updatedAt]);
+  }, [addLog, liveOtpTimer?.active, liveOtpTimer?.updatedAt, smartRetry.cooldownUntil]);
 
   // Inside Chrome Extension: receive real-time OTPs, OTP expiry timer & live IVAC step logs directly from background.js/content.js
   useEffect(() => {
@@ -2831,9 +3108,38 @@ export default function App() {
             }}
             onConfirmPayment={() => handleConfirmPayment()}
             onConfirmPaymentForProfile={(profileId) => handleConfirmPayment(profileId)}
+            onExpressAutoFillPayment={() => {
+              const target = activeProfileRef.current;
+              updateProfileState(target.id, (prev) => ({
+                ...prev,
+                stage: 'payment',
+                paymentStep: 'pin_filled',
+              }));
+              if (target.isDemo || target.id === DEMO_PROFILE_ID) {
+                triggerOtpAlert(undefined, 'payment', demoProfile);
+              }
+              addLog(
+                'payment',
+                linkedCredential
+                  ? `Express Fast-Pay ready: opened checkout & auto-filled PIN (${linkedCredential.label}).`
+                  : 'Express Fast-Pay ready: opened checkout & waiting for live payment OTP.',
+                linkedCredential
+                  ? `এক্সপ্রেস ফাস্ট-পে প্রস্তুত: চেকআউট ওপেন ও ভল্ট পিন (${linkedCredential.label}) অটো-ফিলাপ হয়েছে।`
+                  : 'এক্সপ্রেস ফাস্ট-পে প্রস্তুত: চেকআউট ওপেন হয়েছে, পেমেন্ট OTP-এর জন্য অপেক্ষা করছে।',
+                target
+              );
+            }}
             onClearLogs={() => setLogs([])}
             onEditProfile={handleEditProfile}
             onOpenVault={() => setActiveTab('vault')}
+            consoleViewMode={consoleViewMode}
+            onConsoleViewModeChange={setConsoleViewMode}
+            smartRetry={smartRetry}
+            onSelectRetryPreset={handleSelectRetryPreset}
+            onToggleAutoCooldown={handleToggleAutoCooldown}
+            onCancelCooldown={handleCancelCooldown}
+            boundTabs={boundTabs}
+            onLaunchProfileTab={handleLaunchProfileTab}
             schedule={schedule}
             onScheduleChange={setSchedule}
             sirenActive={sirenActive}
@@ -2861,6 +3167,7 @@ export default function App() {
               onHitProfileSignIn={handleHitProfileSignIn}
               onResendProfileOtp={handleResendProfileOtp}
               onImportProfiles={handleImportProfiles}
+              onBulkCreateOrMergeProfiles={handleBulkCreateOrMergeProfiles}
               onRunPdfUploadQueue={runPdfUploadQueue}
               onDownloadSlip={handleDownloadSlip}
               onShareSlip={handleShareSlip}

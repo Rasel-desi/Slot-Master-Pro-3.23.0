@@ -296,6 +296,45 @@ export function resendLiveOtp(profile: ProfileSettings): void {
   });
 }
 
+export function openProfileLiveTab(profile: ProfileSettings, targetUrl?: string): boolean {
+  if (!isChromeExtension() || !isExtContextValid()) return false;
+  const payload = buildExtProfilePayload(profile);
+  sendExtMessage({
+    type: 'OPEN_PROFILE_TAB',
+    profileId: profile.id,
+    profile: payload,
+    url: targetUrl || 'https://appointment.ivacbd.com/signin',
+  });
+  return true;
+}
+
+export async function queryBoundProfileTabs(): Promise<
+  Record<string, {tabId: number; url: string; active: boolean}>
+> {
+  if (!isChromeExtension() || !isExtContextValid()) return {};
+  const ch = getChrome();
+  if (!ch?.runtime?.sendMessage) return {};
+  return new Promise((resolve) => {
+    try {
+      ch.runtime?.sendMessage?.({type: 'GET_BOUND_TABS'}, (resp?: unknown) => {
+        try {
+          void ch.runtime?.lastError;
+        } catch {
+          // Ignore
+        }
+        const data = resp as {ok?: boolean; bindings?: Record<string, {tabId: number; url: string; active: boolean}>} | undefined;
+        if (data?.ok && data.bindings && typeof data.bindings === 'object') {
+          resolve(data.bindings);
+        } else {
+          resolve({});
+        }
+      });
+    } catch {
+      resolve({});
+    }
+  });
+}
+
 export function pushOtpToLiveTab(
   otpCode: string,
   options?: {
