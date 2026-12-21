@@ -1,8 +1,40 @@
 import {Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Power, Puzzle, Settings, Smartphone} from 'lucide-react';
+import {Crown, Power, Puzzle, Settings, ShieldCheck, Smartphone} from 'lucide-react';
+import {onAuthStateChanged, type User} from 'firebase/auth';
 import {ExtensionHeader} from './components/ExtensionHeader';
 import {RunConsole} from './components/RunConsole';
 import {TopSlotOpenBanner} from './components/TopSlotOpenBanner';
+import {SubscriptionGate} from './components/SubscriptionGate';
+import {SessionLimitOverlay, type SessionBlockState} from './components/SessionLimitOverlay';
+import {auth} from './firebase';
+import {
+  bindFirstDeviceToSubscription,
+  checkIsAdminUser,
+  claimActiveSessionLease,
+  clearStoredExtPass,
+  DEFAULT_SUBSCRIPTION_CONFIG,
+  ensureLoginApprovalRequest,
+  fetchSubscriptionConfig,
+  getEffectiveQuotas,
+  isSubscriptionCurrentlyActive,
+  loadStoredExtPass,
+  releaseActiveSessionLease,
+  signOutUser,
+  subscribeAllSubscriptionRequests,
+  subscribeSubscriptionConfig,
+  subscribeUserSubscription,
+  verifyExtensionAccessPass,
+  type SubscriptionAppConfig,
+  type UserSubscriptionRecord,
+  type VerifiedExtPassInfo,
+} from './utils/subscriptionService';
+import {
+  getBrowserDeviceLabel,
+  getOrCreateBrowserDeviceId,
+  getOrCreateTabSessionId,
+  startLocalTabGuard,
+  type LocalTabGuardHandle,
+} from './utils/sessionGuard';
 
 const ProfilesManager = lazy(() =>
   import('./components/ProfilesManager').then((m) => ({default: m.ProfilesManager}))
@@ -30,6 +62,11 @@ const EncryptedBackupModal = lazy(() =>
 );
 const SettingsPanel = lazy(() =>
   import('./components/SettingsPanel').then((m) => ({default: m.SettingsPanel}))
+);
+const SubscriptionAdminPanel = lazy(() =>
+  import('./components/SubscriptionAdminPanel').then((m) => ({
+    default: m.SubscriptionAdminPanel,
+  }))
 );
 import {COPY} from './data/i18n';
 import {
@@ -121,6 +158,32 @@ const BANNER_URL = promoBannerUrl;
 const STORAGE_PROFILES_KEY = 'ivac_pro_profiles_v1';
 const STORAGE_PREFS_KEY = 'ivac_pro_prefs_v1';
 
+function isUntouchedDummyProfile(p: ProfileSettings): boolean {
+  if (p.isDemo || p.id === DEMO_PROFILE_ID) return false;
+  const hasAnyPdf = p.webfiles.some((w) => Boolean(w.fileName || w.fileId));
+  if (hasAnyPdf) return false;
+  const isLegacyDummy =
+    p.applicantName.trim() === 'MD Rasel Hossain' &&
+    p.email.trim().toLowerCase() === 'applicant1@example.com' &&
+    p.phone.trim() === '01700000000';
+  return isLegacyDummy;
+}
+
+function isCompletelyEmptyRealProfile(p: ProfileSettings): boolean {
+  if (p.isDemo || p.id === DEMO_PROFILE_ID) return false;
+  const hasAnyPdf = p.webfiles.some((w) => Boolean(w.fileName || w.fileId));
+  if (hasAnyPdf) return false;
+  if (isUntouchedDummyProfile(p)) return true;
+  return (
+    !p.applicantName.trim() &&
+    !p.phone.trim() &&
+    !p.email.trim() &&
+    !(p.portalPassword || '').trim() &&
+    !p.portalUserNote.trim() &&
+    !p.extractedApplicant
+  );
+}
+
 function ensureDemoSandboxProfile(list: ProfileSettings[]): ProfileSettings[] {
   const realProfiles: ProfileSettings[] = [];
   let existingDemo: ProfileSettings | null = null;
@@ -133,12 +196,9 @@ function ensureDemoSandboxProfile(list: ProfileSettings[]): ProfileSettings[] {
           isDemo: true,
         };
       }
-    } else {
+    } else if (!isUntouchedDummyProfile(raw)) {
       realProfiles.push(syncProfileLabel(raw));
     }
-  }
-  if (realProfiles.length === 0) {
-    realProfiles.push(syncProfileLabel(createDefaultProfile(1)));
   }
   const demo = existingDemo || createDemoSandboxProfile();
   return [...realProfiles, demo];
@@ -154,9 +214,9 @@ function loadInitialProfiles(): ProfileSettings[] {
       }
     }
   } catch {
-    // Fallback to default
+    // Fallback to clean empty state (Demo Sandbox only)
   }
-  return ensureDemoSandboxProfile([syncProfileLabel(createDefaultProfile(1))]);
+  return ensureDemoSandboxProfile([]);
 }
 
 function loadInitialPrefs(): {
@@ -228,8 +288,39 @@ export default function App() {
   const initialPrefs = useMemo(() => loadInitialPrefs(), []);
   const initialProfiles = useMemo(() => loadInitialProfiles(), []);
 
+  const isExtMode = useMemo(() => isChromeExtension(), []);
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [isAdminUser, setIsAdminUser] = useState(false);
+  const [userSubscription, setUserSubscription] = useState<UserSubscriptionRecord | null>(null);
+  const [subConfig, setSubConfig] = useState<SubscriptionAppConfig>(DEFAULT_SUBSCRIPTION_CONFIG);
+  const [extPassInfo, setExtPassInfo] = useState<VerifiedExtPassInfo | null>(() =>
+    isChromeExtension() ? loadStoredExtPass() : null
+  );
+  const [subRefreshNonce, setSubRefreshNonce] = useState(0);
+  const [sessionCheckNonce, setSessionCheckNonce] = useState(0);
+  const [sessionBlock, setSessionBlock] = useState<SessionBlockState | null>(null);
+  const localTabGuardRef = useRef<LocalTabGuardHandle | null>(null);
+  const browserDeviceId = useMemo(() => getOrCreateBrowserDeviceId(), []);
+  const browserDeviceLabel = useMemo(() => getBrowserDeviceLabel(), []);
+  const tabSessionId = useMemo(() => getOrCreateTabSessionId(), []);
+  const effectiveQuotas = useMemo(
+    () => getEffectiveQuotas(userSubscription, isAdminUser, extPassInfo),
+    [userSubscription, isAdminUser, extPassInfo]
+  );
+  const effectiveQuotasRef = useRef(effectiveQuotas);
+  effectiveQuotasRef.current = effectiveQuotas;
+  const isAdminUserRef = useRef(isAdminUser);
+  isAdminUserRef.current = isAdminUser;
+  const initialAdminRoutedRef = useRef(false);
+  const autoRequestedUidRef = useRef<string | null>(null);
+  const [accessClockMs, setAccessClockMs] = useState<number>(() => Date.now());
+  const [adminPendingRequestCount, setAdminPendingRequestCount] = useState(0);
+
   const initialExtUi = useMemo(() => loadExtUiState(), []);
-  const [settingsSubTab, setSettingsSubTab] = useState<'general' | 'extension' | 'android'>(() => {
+  const [settingsSubTab, setSettingsSubTab] = useState<
+    'general' | 'extension' | 'android' | 'subscription'
+  >(() => {
     if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('action') === 'update') {
       return 'extension';
     }
@@ -278,13 +369,15 @@ export default function App() {
 
   const [profiles, setProfiles] = useState<ProfileSettings[]>(initialProfiles);
   const firstRealInitial =
-    initialProfiles.find((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID) || initialProfiles[0];
+    initialProfiles.find((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID) || null;
   const [activeProfileId, setActiveProfileId] = useState<string>(() => {
     const saved = initialExtUi?.activeProfileId;
     if (saved && initialProfiles.some((p) => p.id === saved)) return saved;
-    return firstRealInitial.id;
+    return firstRealInitial?.id || initialProfiles[0].id;
   });
-  const [selectedProfileIds, setSelectedProfileIds] = useState<string[]>([firstRealInitial.id]);
+  const [selectedProfileIds, setSelectedProfileIds] = useState<string[]>(() =>
+    firstRealInitial ? [firstRealInitial.id] : []
+  );
 
   const activeProfile = useMemo(
     () => profiles.find((p) => p.id === activeProfileId) || profiles[0],
@@ -396,6 +489,8 @@ export default function App() {
   const [boundTabs, setBoundTabs] = useState<
     Record<string, {tabId: number; url: string; active: boolean}>
   >({});
+  const boundTabsRef = useRef(boundTabs);
+  boundTabsRef.current = boundTabs;
 
   // Encrypted local Vault state (passphrase kept only in memory while unlocked)
   const [vaultInitialized, setVaultInitialized] = useState<boolean>(() => hasEncryptedVault());
@@ -898,10 +993,23 @@ export default function App() {
       return;
     }
 
-    lastSignInProfileIdRef.current = prepared[0].id;
-    setActiveProfileId(prepared[0].id);
+    const maxAllowedTabs = effectiveQuotasRef.current.maxTabs;
+    const allowedPrepared =
+      !isAdminUserRef.current && prepared.length > maxAllowedTabs
+        ? prepared.slice(0, maxAllowedTabs)
+        : prepared;
+    if (!isAdminUserRef.current && prepared.length > maxAllowedTabs) {
+      addLog(
+        'warn',
+        `Single-Tab Limit (${maxAllowedTabs} tab): Only launching ${allowedPrepared.length} profile tab. Admin permission is required for Multi-Tab.`,
+        `এক-ট্যাব সীমা (সর্বোচ্চ ${maxAllowedTabs}টি ট্যাব): শুধুমাত্র ${allowedPrepared.length}টি প্রোফাইল ট্যাব চালু হচ্ছে। একাধিক ট্যাবে কাজ করতে অ্যাডমিনের পারমিশন লাগবে।`
+      );
+    }
 
-    for (const target of prepared) {
+    lastSignInProfileIdRef.current = allowedPrepared[0].id;
+    setActiveProfileId(allowedPrepared[0].id);
+
+    for (const target of allowedPrepared) {
       updateProfileState(target.id, (prev) => ({
         ...prev,
         stage: 'login',
@@ -910,14 +1018,14 @@ export default function App() {
     }
 
     if (isChromeExtension()) {
-      syncExtActiveProfile(prepared[0], profilesRef.current);
-      hitMultiLiveSignIn(prepared);
+      syncExtActiveProfile(allowedPrepared[0], profilesRef.current);
+      hitMultiLiveSignIn(allowedPrepared);
     }
 
     addLog(
       'success',
-      `Multi-Tab Live Sign-In HIT dispatched across ${prepared.length} IVAC tab(s) simultaneously (${prepared.map((p) => p.label).join(', ')}).`,
-      `একসাথে ${prepared.length}টি লাইভ IVAC ট্যাবে মাল্টি সাইন-ইন হিট পাঠানো হয়েছে (${prepared.map((p) => p.label).join(', ')})।`
+      `Live Sign-In HIT dispatched across ${allowedPrepared.length} IVAC tab(s) (${allowedPrepared.map((p) => p.label).join(', ')}).`,
+      `${allowedPrepared.length}টি লাইভ IVAC ট্যাবে সাইন-ইন হিট পাঠানো হয়েছে (${allowedPrepared.map((p) => p.label).join(', ')})।`
     );
   }, [addLog, updateProfileState]);
 
@@ -967,8 +1075,6 @@ export default function App() {
   const handleDeleteProfile = (id: string) => {
     const victim = profilesRef.current.find((p) => p.id === id);
     if (!victim || victim.isDemo || id === DEMO_PROFILE_ID) return;
-    const realProfiles = profilesRef.current.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID);
-    if (realProfiles.length <= 1) return;
     clearPdfTimers(id);
     let clearedPdfs = 0;
     for (const slot of victim.webfiles) {
@@ -978,19 +1084,21 @@ export default function App() {
       }
     }
     const remaining = ensureDemoSandboxProfile(profilesRef.current.filter((p) => p.id !== id));
-    const fallbackReal = remaining.find((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID) || remaining[0];
+    const fallbackReal = remaining.find((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID) || null;
+    const fallbackActive = fallbackReal || remaining[0];
     setProfiles(remaining);
     setSelectedProfileIds((prev) => {
       const filtered = prev.filter((item) => item !== id);
-      return filtered.length > 0 ? filtered : [fallbackReal.id];
+      if (filtered.length > 0) return filtered;
+      return fallbackReal ? [fallbackReal.id] : [];
     });
     const nextStates = {...profileStatesRef.current};
     delete nextStates[id];
     profileStatesRef.current = nextStates;
     setProfileStates(nextStates);
     delete dateIdxMapRef.current[id];
-    if (activeProfileId === id) {
-      setActiveProfileId(fallbackReal.id);
+    if (activeProfileId === id && fallbackActive) {
+      setActiveProfileId(fallbackActive.id);
     }
     addLog(
       'warn',
@@ -1006,7 +1114,9 @@ export default function App() {
       if (cleanImported.length === 0) return;
       setProfiles((prev) =>
         ensureDemoSandboxProfile([
-          ...prev.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID),
+          ...prev.filter(
+            (p) => !p.isDemo && p.id !== DEMO_PROFILE_ID && !isCompletelyEmptyRealProfile(p)
+          ),
           ...cleanImported,
           ...prev.filter((p) => p.isDemo || p.id === DEMO_PROFILE_ID),
         ])
@@ -1039,10 +1149,12 @@ export default function App() {
       updatedProfiles: ProfileSettings[];
     }) => {
       const updatedMap = new Map(updatedProfiles.map((p) => [p.id, p]));
+      const hasIncoming = newProfiles.length > 0 || updatedProfiles.length > 0;
       setProfiles((prev) => {
         const mergedExisting = prev
           .filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID)
-          .map((p) => updatedMap.get(p.id) || p);
+          .map((p) => updatedMap.get(p.id) || p)
+          .filter((p) => !hasIncoming || updatedMap.has(p.id) || !isCompletelyEmptyRealProfile(p));
         const demoList = prev.filter((p) => p.isDemo || p.id === DEMO_PROFILE_ID);
         return ensureDemoSandboxProfile([...mergedExisting, ...newProfiles, ...demoList]);
       });
@@ -1139,6 +1251,19 @@ export default function App() {
 
   const handleLaunchProfileTab = useCallback(
     (target: ProfileSettings) => {
+      if (!isAdminUserRef.current && !target.isDemo && target.id !== DEMO_PROFILE_ID) {
+        const activeBound = boundTabsRef.current;
+        const maxAllowedTabs = effectiveQuotasRef.current.maxTabs;
+        if (!activeBound[target.id] && Object.keys(activeBound).length >= maxAllowedTabs) {
+          addLog(
+            'warn',
+            `Tab limit reached (${maxAllowedTabs} live tab allowed). Close an existing IVAC tab or ask Admin for Multi-Tab permission.`,
+            `ট্যাব লিমিট পূর্ণ হয়েছে (সর্বোচ্চ ${maxAllowedTabs}টি লাইভ ট্যাব অনুমোদিত)। আগের IVAC ট্যাব বন্ধ করুন অথবা একাধিক ট্যাবের জন্য অ্যাডমিনের পারমিশন নিন।`,
+            target
+          );
+          return;
+        }
+      }
       setActiveProfileId(target.id);
       const handledByExt = openProfileLiveTab(target);
       if (handledByExt) {
@@ -1690,6 +1815,26 @@ export default function App() {
         );
         return;
       }
+      const isDemoTarget = Boolean(target.isDemo || target.id === DEMO_PROFILE_ID);
+      if (!isAdminUserRef.current && !isDemoTarget) {
+        const runningOtherReal = profilesRef.current.filter(
+          (p) =>
+            p.id !== target.id &&
+            !p.isDemo &&
+            p.id !== DEMO_PROFILE_ID &&
+            profileStatesRef.current[p.id]?.status === 'running'
+        ).length;
+        const maxAllowedTabs = effectiveQuotasRef.current.maxTabs;
+        if (runningOtherReal >= maxAllowedTabs) {
+          addLog(
+            'warn',
+            `Tab Limit (${maxAllowedTabs} active live profile/tab allowed). Stop the running profile first or request Multi-Tab permission from Admin.`,
+            `ট্যাব লিমিট (সর্বোচ্চ ${maxAllowedTabs}টি লাইভ প্রোফাইল/ট্যাব): আগে চালু থাকা প্রোফাইলটি বন্ধ করুন অথবা একাধিক ট্যাবে চালাতে অ্যাডমিনের পারমিশন নিন।`,
+            target
+          );
+          return;
+        }
+      }
       unlockAudioContext();
       const status = profileStatesRef.current[target.id]?.status;
       if (status === 'paused') {
@@ -1759,7 +1904,22 @@ export default function App() {
     if (ids.length === 0) return;
 
     clearBatchStartTimers();
-    const toStart = profilesRef.current.filter((p) => ids.includes(p.id));
+    const rawToStart = profilesRef.current.filter((p) => ids.includes(p.id));
+    let toStart = rawToStart;
+    if (!isAdminUserRef.current) {
+      const maxAllowedTabs = effectiveQuotasRef.current.maxTabs;
+      const realCandidates = rawToStart.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID);
+      const demoCandidates = rawToStart.filter((p) => p.isDemo || p.id === DEMO_PROFILE_ID);
+      if (realCandidates.length > maxAllowedTabs) {
+        toStart = [...realCandidates.slice(0, maxAllowedTabs), ...demoCandidates];
+        addLog(
+          'warn',
+          `Tab Limit (${maxAllowedTabs} tab): Only starting ${maxAllowedTabs} live profile at a time. Request Multi-Tab permission from Admin to run more.`,
+          `ট্যাব লিমিট (সর্বোচ্চ ${maxAllowedTabs}টি ট্যাব): একসাথে সর্বোচ্চ ${maxAllowedTabs}টি লাইভ প্রোফাইল চালু করা যাবে। একাধিক ট্যাবে চালাতে অ্যাডমিনের পারমিশন লাগবে।`,
+          {id: 'system', label: 'Batch Runner'}
+        );
+      }
+    }
     let started = 0;
     toStart.forEach((p, idx) => {
       const status = profileStatesRef.current[p.id]?.status;
@@ -2813,6 +2973,62 @@ export default function App() {
     });
   }, [addLog, applyLiveDateServerStatus, handleIncomingAndroidOtp, triggerSlotFound]);
 
+  // Global non-intrusive keyboard hotkeys for live slot drops (never fires inside input/textarea/select)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (key === 'm') {
+        e.preventDefault();
+        handleStopEmergencySiren();
+      } else if (key === '1') {
+        e.preventDefault();
+        setConsoleViewMode('cards');
+      } else if (key === '2') {
+        e.preventDefault();
+        setConsoleViewMode('matrix');
+      } else if (key === '3') {
+        e.preventDefault();
+        setConsoleViewMode('split');
+      } else if (key === 'r' && appEnabledRef.current) {
+        e.preventDefault();
+        void handleCheckRealDateServer();
+      } else if (key === 'l' && appEnabledRef.current) {
+        e.preventDefault();
+        handleHitSelectedSignIn();
+      } else if (key === 's' && appEnabledRef.current) {
+        e.preventDefault();
+        const selected = selectedIdsRef.current;
+        const anySelRunning = selected.some(
+          (id) => profileStatesRef.current[id]?.status === 'running'
+        );
+        if (anySelRunning) {
+          handlePauseSelected();
+        } else {
+          handleStartSelected();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    handleCheckRealDateServer,
+    handleHitSelectedSignIn,
+    handlePauseSelected,
+    handleStartSelected,
+    handleStopEmergencySiren,
+  ]);
+
   const allPairingCodesKey = useMemo(
     () =>
       Array.from(
@@ -2919,6 +3135,342 @@ export default function App() {
     </div>
   );
 
+  // ---- Subscription Access & Firebase Auth Lifecycle ----
+  useEffect(() => {
+    if (isExtMode) {
+      const stored = loadStoredExtPass();
+      setExtPassInfo(stored);
+      setIsAdminUser(stored?.role === 'admin');
+      setAuthReady(true);
+      if (stored?.token) {
+        void verifyExtensionAccessPass(stored.token)
+          .then((verified) => {
+            setExtPassInfo(verified);
+            setIsAdminUser(verified.role === 'admin');
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : '';
+            if (msg.includes('invalid') || msg.includes('expired') || msg.includes('revoked')) {
+              clearStoredExtPass();
+              setExtPassInfo(null);
+              setIsAdminUser(false);
+            }
+          });
+      }
+      return;
+    }
+
+    let unsubSubDoc: (() => void) | null = null;
+    let unsubCfgDoc: (() => void) | null = null;
+    let unsubPendingReqs: (() => void) | null = null;
+    const unsubAuth = onAuthStateChanged(auth, (nextUser) => {
+      if (unsubSubDoc) {
+        unsubSubDoc();
+        unsubSubDoc = null;
+      }
+      if (unsubCfgDoc) {
+        unsubCfgDoc();
+        unsubCfgDoc = null;
+      }
+      if (unsubPendingReqs) {
+        unsubPendingReqs();
+        unsubPendingReqs = null;
+      }
+      setAuthUser(nextUser);
+      if (!nextUser) {
+        setIsAdminUser(false);
+        setUserSubscription(null);
+        setAdminPendingRequestCount(0);
+        initialAdminRoutedRef.current = false;
+        autoRequestedUidRef.current = null;
+        setAuthReady(true);
+        return;
+      }
+
+      setAuthReady(false);
+      void Promise.all([checkIsAdminUser(nextUser), fetchSubscriptionConfig()])
+        .then(([adminFlag, cfg]) => {
+          setIsAdminUser(adminFlag);
+          setSubConfig(cfg);
+          unsubCfgDoc = subscribeSubscriptionConfig((liveCfg) => {
+            setSubConfig(liveCfg);
+          });
+          const isUpdateParam =
+            typeof window !== 'undefined' &&
+            new URLSearchParams(window.location.search).get('action') === 'update';
+          if (adminFlag) {
+            if (!initialAdminRoutedRef.current && !isUpdateParam) {
+              initialAdminRoutedRef.current = true;
+              setActiveTab('subscription');
+            }
+            unsubPendingReqs = subscribeAllSubscriptionRequests(
+              (list) => {
+                setAdminPendingRequestCount(list.filter((r) => r.status === 'pending').length);
+              },
+              () => {
+                // ignore non-fatal count error
+              }
+            );
+          } else {
+            setAdminPendingRequestCount(0);
+          }
+          unsubSubDoc = subscribeUserSubscription(
+            nextUser.uid,
+            (subDoc) => {
+              setUserSubscription(subDoc);
+              setAccessClockMs(Date.now());
+              setAuthReady(true);
+            },
+            () => {
+              setAuthReady(true);
+            }
+          );
+        })
+        .catch(() => {
+          setAuthReady(true);
+        });
+    });
+
+    return () => {
+      unsubAuth();
+      if (unsubSubDoc) unsubSubDoc();
+      if (unsubCfgDoc) unsubCfgDoc();
+      if (unsubPendingReqs) unsubPendingReqs();
+    };
+  }, [isExtMode, subRefreshNonce]);
+
+  // Live expiry ticker so timed trials (minutes/hours/days) automatically lock the exact second they expire
+  useEffect(() => {
+    if (isAdminUser) return;
+    const expiryMs = isExtMode ? extPassInfo?.expiresAtMs || 0 : userSubscription?.expiresAtMs || 0;
+    if (!expiryMs) return;
+    const remaining = expiryMs - Date.now();
+    if (remaining <= 0) {
+      setAccessClockMs(Date.now());
+      return;
+    }
+    const intervalMs = remaining <= 5 * 60_000 ? 1000 : 10_000;
+    const timer = window.setInterval(() => {
+      setAccessClockMs(Date.now());
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [isAdminUser, isExtMode, extPassInfo?.expiresAtMs, userSubscription?.expiresAtMs]);
+
+  // Automatically register a pending Admin approval request whenever a non-admin user signs in without active access
+  useEffect(() => {
+    if (isExtMode || !authReady || !authUser || isAdminUser) return;
+    if (isSubscriptionCurrentlyActive(userSubscription, accessClockMs)) return;
+    if (userSubscription?.status === 'suspended') return;
+    if (autoRequestedUidRef.current === authUser.uid) return;
+    autoRequestedUidRef.current = authUser.uid;
+    void ensureLoginApprovalRequest(authUser);
+  }, [isExtMode, authReady, authUser, isAdminUser, userSubscription, accessClockMs]);
+
+  const hasSubscriptionAccess = useMemo(() => {
+    if (isExtMode) {
+      return Boolean(extPassInfo && extPassInfo.expiresAtMs > accessClockMs);
+    }
+    if (!authUser) return false;
+    if (isAdminUser) return true;
+    // STRICT: Every non-admin account MUST have an active Admin-approved subscription or active Trial
+    return isSubscriptionCurrentlyActive(userSubscription, accessClockMs);
+  }, [isExtMode, extPassInfo, authUser, isAdminUser, userSubscription, accessClockMs]);
+
+  const handleGlobalSignOut = useCallback(() => {
+    const activeUid = isExtMode ? extPassInfo?.uid || '' : authUser?.uid || '';
+    if (activeUid) {
+      releaseActiveSessionLease(activeUid, tabSessionId);
+    }
+    setSessionBlock(null);
+    if (isExtMode) {
+      clearStoredExtPass();
+      setExtPassInfo(null);
+      setIsAdminUser(false);
+    } else {
+      void signOutUser();
+    }
+  }, [isExtMode, extPassInfo?.uid, authUser?.uid, tabSessionId]);
+
+  // ---- 1-PC / 1-Browser / 1-Tab Session Enforcement (Non-Admin Subscribers) ----
+  useEffect(() => {
+    if (mobileSenderMode || !hasSubscriptionAccess || isAdminUser) {
+      setSessionBlock(null);
+      localTabGuardRef.current?.cleanup();
+      localTabGuardRef.current = null;
+      return;
+    }
+
+    const sessionUid = isExtMode ? extPassInfo?.uid || '' : authUser?.uid || '';
+    if (!sessionUid) return;
+
+    let cancelled = false;
+    let localTabBlocked = false;
+
+    // 1. Web Firestore one-time device binding & immediate cross-PC/browser check
+    if (!isExtMode && authUser && userSubscription && !effectiveQuotas.allowMultiBrowser) {
+      if (!userSubscription.boundDeviceId) {
+        void bindFirstDeviceToSubscription(authUser.uid, browserDeviceId, browserDeviceLabel);
+      } else if (userSubscription.boundDeviceId !== browserDeviceId) {
+        setSessionBlock({
+          reason: 'BROWSER_LOCKED_OTHER_DEVICE',
+          boundDeviceLabel: userSubscription.boundDeviceLabel || undefined,
+          maxBrowsers: effectiveQuotas.maxBrowsers,
+          maxTabs: effectiveQuotas.maxTabs,
+        });
+      }
+    }
+
+    // 2. Same-browser instant BroadcastChannel + localStorage tab guard
+    localTabGuardRef.current?.cleanup();
+    const guard = startLocalTabGuard({
+      uid: sessionUid,
+      tabId: tabSessionId,
+      maxTabs: effectiveQuotas.maxTabs,
+      onConflictChange: (blocked, activeCount) => {
+        if (cancelled) return;
+        localTabBlocked = blocked;
+        if (blocked) {
+          setSessionBlock((prev) =>
+            prev &&
+            (prev.reason === 'BROWSER_LOCKED_OTHER_DEVICE' ||
+              prev.reason === 'BROWSER_LIMIT_EXCEEDED')
+              ? prev
+              : {
+                  reason: 'TAB_LIMIT_EXCEEDED',
+                  activeTabs: activeCount,
+                  maxBrowsers: effectiveQuotas.maxBrowsers,
+                  maxTabs: effectiveQuotas.maxTabs,
+                }
+          );
+        } else {
+          setSessionBlock((prev) => (prev?.reason === 'TAB_LIMIT_EXCEEDED' ? null : prev));
+        }
+      },
+    });
+    localTabGuardRef.current = guard;
+
+    // 3. Server-authoritative session lease heartbeat (cross-PC / cross-browser / cross-tab)
+    const runServerClaim = async () => {
+      try {
+        const res = await claimActiveSessionLease({
+          user: isExtMode ? null : authUser,
+          passToken: isExtMode ? extPassInfo?.token || null : null,
+          deviceId: browserDeviceId,
+          deviceLabel: browserDeviceLabel,
+          tabSessionId,
+        });
+        if (cancelled) return;
+
+        if (!res.ok) {
+          if (
+            res.code === 'BROWSER_LOCKED_OTHER_DEVICE' ||
+            res.code === 'BROWSER_LIMIT_EXCEEDED' ||
+            res.code === 'TAB_LIMIT_EXCEEDED'
+          ) {
+            setSessionBlock({
+              reason: res.code,
+              boundDeviceLabel: res.boundDeviceLabel,
+              activeBrowsers: res.activeBrowsers,
+              maxBrowsers: res.maxBrowsers ?? effectiveQuotas.maxBrowsers,
+              activeTabs: res.activeTabs,
+              maxTabs: res.maxTabs ?? effectiveQuotas.maxTabs,
+            });
+          } else if (res.code === 'PASS_INVALID' && isExtMode) {
+            clearStoredExtPass();
+            setExtPassInfo(null);
+            setIsAdminUser(false);
+          }
+          return;
+        }
+
+        // Sync live Admin quota overrides back to Extension Pass state if changed
+        if (
+          isExtMode &&
+          extPassInfo &&
+          (res.maxBrowsers !== undefined || res.maxTabs !== undefined)
+        ) {
+          const nextMaxB = res.maxBrowsers ?? extPassInfo.maxBrowsers ?? 1;
+          const nextMaxT = res.maxTabs ?? extPassInfo.maxTabs ?? 1;
+          const nextAllowB = Boolean(res.allowMultiBrowser ?? nextMaxB > 1);
+          const nextAllowT = Boolean(res.allowMultiTab ?? nextMaxT > 1);
+          if (
+            extPassInfo.maxBrowsers !== nextMaxB ||
+            extPassInfo.maxTabs !== nextMaxT ||
+            Boolean(extPassInfo.allowMultiBrowser) !== nextAllowB ||
+            Boolean(extPassInfo.allowMultiTab) !== nextAllowT
+          ) {
+            setExtPassInfo((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    allowMultiBrowser: nextAllowB,
+                    maxBrowsers: nextMaxB,
+                    allowMultiTab: nextAllowT,
+                    maxTabs: nextMaxT,
+                  }
+                : prev
+            );
+          }
+        }
+
+        if (!localTabBlocked) {
+          // Only clear if Firestore device binding also allows this browser
+          const blockedByFirestoreBind =
+            !isExtMode &&
+            Boolean(userSubscription?.boundDeviceId) &&
+            userSubscription?.boundDeviceId !== browserDeviceId &&
+            !effectiveQuotas.allowMultiBrowser;
+          if (!blockedByFirestoreBind) {
+            setSessionBlock(null);
+          }
+        }
+      } catch {
+        // Network hiccup: keep local tab guard & Firestore binding active
+      }
+    };
+
+    void runServerClaim();
+    const heartbeatTimer = window.setInterval(() => {
+      void runServerClaim();
+    }, 25_000);
+
+    const handleUnload = () => {
+      releaseActiveSessionLease(sessionUid, tabSessionId);
+      guard.cleanup();
+    };
+    window.addEventListener('beforeunload', handleUnload);
+    window.addEventListener('pagehide', handleUnload);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(heartbeatTimer);
+      window.removeEventListener('beforeunload', handleUnload);
+      window.removeEventListener('pagehide', handleUnload);
+      guard.cleanup();
+      if (localTabGuardRef.current === guard) {
+        localTabGuardRef.current = null;
+      }
+      releaseActiveSessionLease(sessionUid, tabSessionId);
+    };
+  }, [
+    authUser,
+    browserDeviceId,
+    browserDeviceLabel,
+    effectiveQuotas.allowMultiBrowser,
+    effectiveQuotas.maxBrowsers,
+    effectiveQuotas.maxTabs,
+    extPassInfo?.token,
+    extPassInfo?.uid,
+    hasSubscriptionAccess,
+    isAdminUser,
+    isExtMode,
+    mobileSenderMode,
+    sessionCheckNonce,
+    tabSessionId,
+    userSubscription?.boundDeviceId,
+    userSubscription?.boundDeviceLabel,
+  ]);
+
   if (mobileSenderMode) {
     return (
       <Suspense fallback={tabFallback}>
@@ -2933,6 +3485,106 @@ export default function App() {
           }}
         />
       </Suspense>
+    );
+  }
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#060C16] text-slate-700 dark:text-slate-200 p-6">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <div className="h-9 w-9 rounded-full border-2 border-emerald-500 border-t-transparent animate-spin" />
+          <p className="text-xs font-semibold">
+            {lang === 'en'
+              ? 'Verifying subscription access...'
+              : 'সাবস্ক্রিপশন অ্যাক্সেস যাচাই হচ্ছে...'}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!hasSubscriptionAccess) {
+    return (
+      <SubscriptionGate
+        lang={lang}
+        onLangChange={setLang}
+        theme={theme}
+        onThemeToggle={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+        isExtensionMode={isExtMode}
+        user={authUser}
+        subscription={userSubscription}
+        config={subConfig}
+        onRefreshStatus={() => setSubRefreshNonce((n) => n + 1)}
+        onExtPassVerified={(verified) => {
+          setExtPassInfo(verified);
+          setIsAdminUser(verified.role === 'admin');
+        }}
+      />
+    );
+  }
+
+  if (sessionBlock && !isAdminUser) {
+    const activeUid = isExtMode ? extPassInfo?.uid || '' : authUser?.uid || '';
+    const activeEmail = isExtMode
+      ? extPassInfo?.email || ''
+      : authUser?.email || userSubscription?.email || '';
+    return (
+      <SessionLimitOverlay
+        lang={lang}
+        block={sessionBlock}
+        userEmail={activeEmail}
+        whatsappNumber={subConfig.whatsappNumber}
+        onTakeOverTab={() => {
+          localTabGuardRef.current?.claimTakeover();
+          void claimActiveSessionLease({
+            user: isExtMode ? null : authUser,
+            passToken: isExtMode ? extPassInfo?.token || null : null,
+            deviceId: browserDeviceId,
+            deviceLabel: browserDeviceLabel,
+            tabSessionId,
+            forceTakeover: true,
+          })
+            .then((res) => {
+              if (res.ok) {
+                setSessionBlock(null);
+                setSessionCheckNonce((n) => n + 1);
+              } else if (
+                res.code === 'BROWSER_LOCKED_OTHER_DEVICE' ||
+                res.code === 'BROWSER_LIMIT_EXCEEDED' ||
+                res.code === 'TAB_LIMIT_EXCEEDED'
+              ) {
+                setSessionBlock({
+                  reason: res.code,
+                  boundDeviceLabel: res.boundDeviceLabel,
+                  activeBrowsers: res.activeBrowsers,
+                  maxBrowsers: res.maxBrowsers ?? effectiveQuotas.maxBrowsers,
+                  activeTabs: res.activeTabs,
+                  maxTabs: res.maxTabs ?? effectiveQuotas.maxTabs,
+                });
+              }
+            })
+            .catch(() => {
+              setSessionBlock(null);
+            });
+        }}
+        onRetryCheck={() => {
+          setSubRefreshNonce((n) => n + 1);
+          setSessionCheckNonce((n) => n + 1);
+        }}
+        onSignOut={() => {
+          if (activeUid) {
+            releaseActiveSessionLease(activeUid, tabSessionId);
+          }
+          setSessionBlock(null);
+          if (isExtMode) {
+            clearStoredExtPass();
+            setExtPassInfo(null);
+            setIsAdminUser(false);
+          } else {
+            void signOutUser();
+          }
+        }}
+      />
     );
   }
 
@@ -2951,6 +3603,11 @@ export default function App() {
         appEnabled={appEnabled}
         onToggleAppEnabled={() => handleSetAppEnabled(!appEnabled)}
         updateAvailable={Boolean(extUpdateInfo?.updateAvailable)}
+        isAdmin={isAdminUser}
+        isExtensionMode={isExtMode}
+        pendingRequestCount={adminPendingRequestCount}
+        userEmail={isExtMode ? extPassInfo?.email || '' : authUser?.email || ''}
+        onSignOut={handleGlobalSignOut}
         onOpenExtensionUpdater={() => {
           setActiveTab('settings');
           setSettingsSubTab('extension');
@@ -3020,6 +3677,27 @@ export default function App() {
 
       {/* Main Content Container */}
       <main className="flex-1 mx-auto w-full max-w-7xl px-4 md:px-6 py-6 md:py-8">
+        {activeTab === 'subscription' && (
+          <Suspense fallback={tabFallback}>
+            <SubscriptionAdminPanel
+              lang={lang}
+              isExtensionMode={isExtMode}
+              user={authUser}
+              isAdmin={isAdminUser}
+              subscription={userSubscription}
+              extPassInfo={extPassInfo}
+              config={subConfig}
+              onConfigUpdated={setSubConfig}
+              onRefreshStatus={() => setSubRefreshNonce((n) => n + 1)}
+              onClearExtPass={() => {
+                setExtPassInfo(null);
+                setIsAdminUser(false);
+              }}
+              onLog={(level, en, bn) => addLog(level, en, bn)}
+            />
+          </Suspense>
+        )}
+
         {activeTab === 'run' && (
           <RunConsole
             lang={lang}
@@ -3140,6 +3818,19 @@ export default function App() {
             onCancelCooldown={handleCancelCooldown}
             boundTabs={boundTabs}
             onLaunchProfileTab={handleLaunchProfileTab}
+            vaultCredentials={vaultCredentials}
+            vaultUnlocked={vaultUnlocked}
+            onOpenCookiesSettings={(profileId) => {
+              setActiveProfileId(profileId);
+              setActiveTab('settings');
+              setSettingsSubTab('general');
+              window.setTimeout(() => {
+                document.getElementById('session-cookies-section')?.scrollIntoView({
+                  behavior: 'smooth',
+                  block: 'center',
+                });
+              }, 140);
+            }}
             schedule={schedule}
             onScheduleChange={setSchedule}
             sirenActive={sirenActive}
@@ -3253,6 +3944,33 @@ export default function App() {
                 <Smartphone className="h-3.5 w-3.5 shrink-0" />
                 <span>{t.navAndroid}</span>
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('settings');
+                  setSettingsSubTab('subscription');
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                  settingsSubTab === 'subscription'
+                    ? 'bg-sky-600 text-white dark:bg-sky-500 dark:text-slate-950 shadow-xs'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                {isAdminUser ? (
+                  <Crown className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span>
+                  {isAdminUser
+                    ? lang === 'en'
+                      ? 'Subscriptions (Admin)'
+                      : 'সাবস্ক্রিপশন (অ্যাডমিন)'
+                    : lang === 'en'
+                    ? 'Subscription'
+                    : 'সাবস্ক্রিপশন'}
+                </span>
+              </button>
             </div>
 
             {settingsSubTab === 'general' && (
@@ -3302,6 +4020,17 @@ export default function App() {
               <Suspense fallback={tabFallback}>
                 <AndroidBridgePanel
                   lang={lang}
+                  isAdmin={isAdminUser}
+                  androidApkUrl={subConfig.androidApkUrl}
+                  androidApkVersion={subConfig.androidApkVersion}
+                  whatsappNumber={subConfig.whatsappNumber}
+                  onOpenAdminApkSettings={
+                    isAdminUser
+                      ? () => {
+                          setActiveTab('subscription');
+                        }
+                      : undefined
+                  }
                   profiles={profiles}
                   activeProfile={activeProfile}
                   onSelectProfile={setActiveProfileId}
@@ -3312,6 +4041,27 @@ export default function App() {
                   lastSyncStatus={lastSyncStatus}
                   onIncomingOtp={handleIncomingAndroidOtp}
                   onOpenMobileSender={() => setMobileSenderMode(true)}
+                  onLog={(level, en, bn) => addLog(level, en, bn)}
+                />
+              </Suspense>
+            )}
+
+            {settingsSubTab === 'subscription' && (
+              <Suspense fallback={tabFallback}>
+                <SubscriptionAdminPanel
+                  lang={lang}
+                  isExtensionMode={isExtMode}
+                  user={authUser}
+                  isAdmin={isAdminUser}
+                  subscription={userSubscription}
+                  extPassInfo={extPassInfo}
+                  config={subConfig}
+                  onConfigUpdated={setSubConfig}
+                  onRefreshStatus={() => setSubRefreshNonce((n) => n + 1)}
+                  onClearExtPass={() => {
+                    setExtPassInfo(null);
+                    setIsAdminUser(false);
+                  }}
                   onLog={(level, en, bn) => addLog(level, en, bn)}
                 />
               </Suspense>

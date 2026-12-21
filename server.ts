@@ -142,7 +142,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', '*');
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Pairing-Code');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Pairing-Code, Authorization');
     res.setHeader(
       'Access-Control-Expose-Headers',
       'X-Extension-Build-Id, X-Extension-Built-At, Content-Disposition'
@@ -1336,6 +1336,9 @@ async function startServer() {
             'https://*.run.app/*',
             'https://api.telegram.org/*',
             'https://discord.com/*',
+            'https://firestore.googleapis.com/*',
+            'https://identitytoolkit.googleapis.com/*',
+            'https://securetoken.googleapis.com/*',
             `${relayOrigin}/*`,
             `${rawOrigin}/*`,
           ])
@@ -1502,6 +1505,646 @@ async function startServer() {
       }
     }
   );
+
+  // ---- Signed Chrome Extension Subscription Pass & 1-PC/1-Browser/1-Tab Session Guard ----
+  const OWNER_ADMIN_EMAIL = '017rasel@gmail.com';
+  const SUB_PASS_SECRET =
+    process.env.SUBSCRIPTION_TOKEN_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+  const revokedExtUids = new Set<string>();
+
+  interface LiveQuotaOverride {
+    allowMultiBrowser: boolean;
+    maxBrowsers: number;
+    allowMultiTab: boolean;
+    maxTabs: number;
+    updatedAtMs: number;
+  }
+
+  interface ActiveSessionState {
+    boundDeviceId: string;
+    boundDeviceLabel: string;
+    devices: Map<string, {label: string; lastSeenMs: number}>;
+    tabs: Map<string, {deviceId: string; lastSeenMs: number}>;
+  }
+
+  const liveQuotaOverrides = new Map<string, LiveQuotaOverride>();
+  const activeSessionsByUid = new Map<string, ActiveSessionState>();
+  const DEVICE_LEASE_TTL_MS = 90_000;
+  const TAB_LEASE_TTL_MS = 65_000;
+
+  function getOrCreateSessionState(uid: string): ActiveSessionState {
+    let state = activeSessionsByUid.get(uid);
+    if (!state) {
+      state = {
+        boundDeviceId: '',
+        boundDeviceLabel: '',
+        devices: new Map(),
+        tabs: new Map(),
+      };
+      activeSessionsByUid.set(uid, state);
+    }
+    const now = Date.now();
+    for (const [dId, info] of state.devices.entries()) {
+      if (now - info.lastSeenMs > DEVICE_LEASE_TTL_MS) {
+        state.devices.delete(dId);
+      }
+    }
+    for (const [tId, info] of state.tabs.entries()) {
+      if (now - info.lastSeenMs > TAB_LEASE_TTL_MS) {
+        state.tabs.delete(tId);
+      }
+    }
+    return state;
+  }
+
+  interface FirebaseConfigFile {
+    projectId: string;
+    apiKey: string;
+    firestoreDatabaseId: string;
+  }
+
+  function loadFirebaseConfigFile(): FirebaseConfigFile | null {
+    try {
+      const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+      if (!fs.existsSync(cfgPath)) return null;
+      return JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as FirebaseConfigFile;
+    } catch {
+      return null;
+    }
+  }
+
+  async function verifyFirebaseIdTokenOnServer(idToken: string): Promise<{
+    uid: string;
+    email: string;
+    emailVerified: boolean;
+    displayName: string;
+  } | null> {
+    const cfg = loadFirebaseConfigFile();
+    if (!cfg?.apiKey || !idToken || idToken.length > 4096) return null;
+    try {
+      const resp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({idToken}),
+        }
+      );
+      if (!resp.ok) return null;
+      const data = (await resp.json()) as {
+        users?: Array<{
+          localId?: string;
+          email?: string;
+          emailVerified?: boolean;
+          displayName?: string;
+        }>;
+      };
+      const user = data.users?.[0];
+      if (!user?.localId || !user?.email) return null;
+      return {
+        uid: user.localId,
+        email: user.email,
+        emailVerified: Boolean(user.emailVerified),
+        displayName: user.displayName || user.email.split('@')[0],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  interface SubscriberEntitlement {
+    status: string;
+    planId: string;
+    expiresAtMs: number;
+    allowMultiBrowser: boolean;
+    maxBrowsers: number;
+    allowMultiTab: boolean;
+    maxTabs: number;
+    boundDeviceId: string;
+    boundDeviceLabel: string;
+  }
+
+  async function fetchSubscriberEntitlementViaCallerToken(
+    uid: string,
+    idToken: string
+  ): Promise<SubscriberEntitlement | null> {
+    const cfg = loadFirebaseConfigFile();
+    if (!cfg?.projectId || !cfg?.firestoreDatabaseId) return null;
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) return null;
+    try {
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        cfg.projectId
+      )}/databases/${encodeURIComponent(
+        cfg.firestoreDatabaseId
+      )}/documents/subscriptions/${encodeURIComponent(uid)}`;
+      const resp = await fetch(url, {
+        method: 'GET',
+        headers: {Authorization: `Bearer ${idToken}`},
+      });
+      if (!resp.ok) return null;
+      const docData = (await resp.json()) as {
+        fields?: Record<
+          string,
+          {
+            stringValue?: string;
+            integerValue?: string;
+            doubleValue?: number;
+            booleanValue?: boolean;
+          }
+        >;
+      };
+      const fields = docData.fields;
+      if (!fields) return null;
+      const status = fields.status?.stringValue || '';
+      const planId = fields.planId?.stringValue || 'monthly';
+      const expiresRaw =
+        fields.expiresAtMs?.integerValue ?? fields.expiresAtMs?.doubleValue ?? 0;
+      const expiresAtMs = Number(expiresRaw);
+      if (!Number.isFinite(expiresAtMs)) return null;
+      const rawMaxBrowsers = Number(
+        fields.maxBrowsers?.integerValue ?? fields.maxBrowsers?.doubleValue ?? 1
+      );
+      const rawMaxTabs = Number(
+        fields.maxTabs?.integerValue ?? fields.maxTabs?.doubleValue ?? 1
+      );
+      const allowMultiBrowser =
+        typeof fields.allowMultiBrowser?.booleanValue === 'boolean'
+          ? fields.allowMultiBrowser.booleanValue
+          : rawMaxBrowsers > 1;
+      const allowMultiTab =
+        typeof fields.allowMultiTab?.booleanValue === 'boolean'
+          ? fields.allowMultiTab.booleanValue
+          : rawMaxTabs > 1;
+      const maxBrowsers = allowMultiBrowser
+        ? Math.max(2, Math.min(20, Math.round(rawMaxBrowsers || 2)))
+        : 1;
+      const maxTabs = allowMultiTab
+        ? Math.max(2, Math.min(20, Math.round(rawMaxTabs || 2)))
+        : 1;
+      return {
+        status,
+        planId,
+        expiresAtMs,
+        allowMultiBrowser,
+        maxBrowsers,
+        allowMultiTab,
+        maxTabs,
+        boundDeviceId: fields.boundDeviceId?.stringValue || '',
+        boundDeviceLabel: fields.boundDeviceLabel?.stringValue || '',
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  interface ExtPassPayload {
+    uid: string;
+    email: string;
+    displayName: string;
+    role: 'admin' | 'subscriber';
+    planId: string;
+    expiresAtMs: number;
+    allowMultiBrowser: boolean;
+    maxBrowsers: number;
+    allowMultiTab: boolean;
+    maxTabs: number;
+    issuedAtMs: number;
+  }
+
+  function signExtPassPayload(payload: ExtPassPayload): string {
+    const bodyB64 = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
+    const sig = crypto
+      .createHmac('sha256', SUB_PASS_SECRET)
+      .update(bodyB64)
+      .digest('base64url');
+    return `SMPPASS.${bodyB64}.${sig}`;
+  }
+
+  function verifySignedExtPassToken(token: string): ExtPassPayload | null {
+    if (typeof token !== 'string' || !token.startsWith('SMPPASS.') || token.length > 2048) {
+      return null;
+    }
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const [, bodyB64, sigB64] = parts;
+    const expectedSig = crypto
+      .createHmac('sha256', SUB_PASS_SECRET)
+      .update(bodyB64)
+      .digest('base64url');
+    const sigBuf = Buffer.from(sigB64);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(Buffer.from(bodyB64, 'base64url').toString('utf-8')) as Partial<ExtPassPayload>;
+      if (
+        !parsed.uid ||
+        !parsed.email ||
+        !parsed.expiresAtMs ||
+        parsed.expiresAtMs <= Date.now()
+      ) {
+        return null;
+      }
+      if (revokedExtUids.has(parsed.uid)) {
+        return null;
+      }
+      const isAdminRole = parsed.role === 'admin';
+      const override = !isAdminRole ? liveQuotaOverrides.get(parsed.uid) : undefined;
+      const allowMultiBrowser = isAdminRole
+        ? true
+        : override
+        ? override.allowMultiBrowser
+        : Boolean(parsed.allowMultiBrowser);
+      const maxBrowsers = isAdminRole
+        ? 20
+        : override
+        ? override.maxBrowsers
+        : allowMultiBrowser
+        ? Math.max(2, Math.min(20, Number(parsed.maxBrowsers) || 2))
+        : 1;
+      const allowMultiTab = isAdminRole
+        ? true
+        : override
+        ? override.allowMultiTab
+        : Boolean(parsed.allowMultiTab);
+      const maxTabs = isAdminRole
+        ? 20
+        : override
+        ? override.maxTabs
+        : allowMultiTab
+        ? Math.max(2, Math.min(20, Number(parsed.maxTabs) || 2))
+        : 1;
+      return {
+        uid: parsed.uid,
+        email: parsed.email,
+        displayName: parsed.displayName || parsed.email,
+        role: isAdminRole ? 'admin' : 'subscriber',
+        planId: parsed.planId || 'monthly',
+        expiresAtMs: parsed.expiresAtMs,
+        allowMultiBrowser,
+        maxBrowsers,
+        allowMultiTab,
+        maxTabs,
+        issuedAtMs: parsed.issuedAtMs || Date.now(),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  app.post('/api/subscription/issue-ext-pass', async (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization || '';
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!idToken) {
+      res.status(401).json({ok: false, error: 'Missing authentication token.'});
+      return;
+    }
+
+    const verifiedUser = await verifyFirebaseIdTokenOnServer(idToken);
+    if (!verifiedUser || !verifiedUser.emailVerified) {
+      res.status(401).json({ok: false, error: 'Invalid or unverified Google account.'});
+      return;
+    }
+
+    const nowMs = Date.now();
+    const isOwner = verifiedUser.email.toLowerCase() === OWNER_ADMIN_EMAIL.toLowerCase();
+
+    let role: 'admin' | 'subscriber' = 'subscriber';
+    let planId = 'monthly';
+    let expiresAtMs = 0;
+    let allowMultiBrowser = false;
+    let maxBrowsers = 1;
+    let allowMultiTab = false;
+    let maxTabs = 1;
+
+    if (isOwner) {
+      role = 'admin';
+      planId = 'lifetime';
+      expiresAtMs = nowMs + 30 * 86_400_000;
+      allowMultiBrowser = true;
+      maxBrowsers = 20;
+      allowMultiTab = true;
+      maxTabs = 20;
+      revokedExtUids.delete(verifiedUser.uid);
+    } else {
+      const entitlement = await fetchSubscriberEntitlementViaCallerToken(
+        verifiedUser.uid,
+        idToken
+      );
+      if (!entitlement || entitlement.status !== 'active' || entitlement.expiresAtMs <= nowMs) {
+        res
+          .status(403)
+          .json({ok: false, error: 'No active subscription found for this account.'});
+        return;
+      }
+      role = 'subscriber';
+      planId = entitlement.planId;
+      expiresAtMs = Math.min(entitlement.expiresAtMs, nowMs + 30 * 86_400_000);
+      allowMultiBrowser = entitlement.allowMultiBrowser;
+      maxBrowsers = entitlement.maxBrowsers;
+      allowMultiTab = entitlement.allowMultiTab;
+      maxTabs = entitlement.maxTabs;
+      revokedExtUids.delete(verifiedUser.uid);
+      liveQuotaOverrides.set(verifiedUser.uid, {
+        allowMultiBrowser,
+        maxBrowsers,
+        allowMultiTab,
+        maxTabs,
+        updatedAtMs: nowMs,
+      });
+    }
+
+    const passToken = signExtPassPayload({
+      uid: verifiedUser.uid,
+      email: verifiedUser.email,
+      displayName: verifiedUser.displayName,
+      role,
+      planId,
+      expiresAtMs,
+      allowMultiBrowser,
+      maxBrowsers,
+      allowMultiTab,
+      maxTabs,
+      issuedAtMs: nowMs,
+    });
+
+    res.json({
+      ok: true,
+      passToken,
+      expiresAtMs,
+      role,
+      planId,
+      allowMultiBrowser,
+      maxBrowsers,
+      allowMultiTab,
+      maxTabs,
+    });
+  });
+
+  app.post('/api/subscription/verify-ext-pass', (req: Request, res: Response) => {
+    const passToken = typeof req.body?.passToken === 'string' ? req.body.passToken.trim() : '';
+    const verified = verifySignedExtPassToken(passToken);
+    if (!verified) {
+      res.status(403).json({
+        ok: false,
+        error: 'Extension Access Pass is invalid, expired, or revoked.',
+      });
+      return;
+    }
+    res.json({ok: true, payload: verified});
+  });
+
+  app.post('/api/subscription/session-claim', async (req: Request, res: Response) => {
+    const deviceId =
+      typeof req.body?.deviceId === 'string' ? req.body.deviceId.trim().slice(0, 128) : '';
+    const deviceLabel =
+      typeof req.body?.deviceLabel === 'string'
+        ? req.body.deviceLabel.trim().slice(0, 120)
+        : 'Browser';
+    const tabSessionId =
+      typeof req.body?.tabSessionId === 'string'
+        ? req.body.tabSessionId.trim().slice(0, 128)
+        : '';
+    const forceTakeover = Boolean(req.body?.forceTakeover);
+    const passToken =
+      typeof req.body?.passToken === 'string' ? req.body.passToken.trim() : '';
+
+    if (
+      !/^[a-zA-Z0-9_-]{8,128}$/.test(deviceId) ||
+      !/^[a-zA-Z0-9_-]{8,128}$/.test(tabSessionId)
+    ) {
+      res.status(400).json({ok: false, error: 'Invalid device or tab session ID.'});
+      return;
+    }
+
+    let uid = '';
+    let isAdminCaller = false;
+    let allowMultiBrowser = false;
+    let maxBrowsers = 1;
+    let allowMultiTab = false;
+    let maxTabs = 1;
+    let firestoreBoundDeviceId = '';
+    let firestoreBoundDeviceLabel = '';
+
+    const authHeader = req.headers.authorization || '';
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+    if (idToken) {
+      const verifiedUser = await verifyFirebaseIdTokenOnServer(idToken);
+      if (!verifiedUser || !verifiedUser.emailVerified) {
+        res.status(401).json({ok: false, error: 'Unauthorized session.'});
+        return;
+      }
+      uid = verifiedUser.uid;
+      isAdminCaller = verifiedUser.email.toLowerCase() === OWNER_ADMIN_EMAIL.toLowerCase();
+      if (!isAdminCaller) {
+        const entitlement = await fetchSubscriberEntitlementViaCallerToken(uid, idToken);
+        if (!entitlement || entitlement.status !== 'active' || entitlement.expiresAtMs <= Date.now()) {
+          res.status(403).json({ok: false, code: 'SUBSCRIPTION_INACTIVE', error: 'Subscription inactive.'});
+          return;
+        }
+        allowMultiBrowser = entitlement.allowMultiBrowser;
+        maxBrowsers = entitlement.maxBrowsers;
+        allowMultiTab = entitlement.allowMultiTab;
+        maxTabs = entitlement.maxTabs;
+        firestoreBoundDeviceId = entitlement.boundDeviceId;
+        firestoreBoundDeviceLabel = entitlement.boundDeviceLabel;
+      }
+    } else if (passToken) {
+      const verified = verifySignedExtPassToken(passToken);
+      if (!verified) {
+        res.status(403).json({ok: false, code: 'PASS_INVALID', error: 'Invalid or expired pass.'});
+        return;
+      }
+      uid = verified.uid;
+      isAdminCaller = verified.role === 'admin';
+      allowMultiBrowser = verified.allowMultiBrowser;
+      maxBrowsers = verified.maxBrowsers;
+      allowMultiTab = verified.allowMultiTab;
+      maxTabs = verified.maxTabs;
+    } else {
+      res.status(401).json({ok: false, error: 'Authentication required.'});
+      return;
+    }
+
+    if (isAdminCaller) {
+      res.json({
+        ok: true,
+        isAdmin: true,
+        allowMultiBrowser: true,
+        maxBrowsers: 20,
+        allowMultiTab: true,
+        maxTabs: 20,
+        activeBrowsers: 1,
+        activeTabs: 1,
+      });
+      return;
+    }
+
+    const state = getOrCreateSessionState(uid);
+    const now = Date.now();
+
+    // Enforce single-PC / single-browser permanent binding when multi-browser is NOT permitted by Admin
+    if (!allowMultiBrowser || maxBrowsers <= 1) {
+      const primaryBoundId = firestoreBoundDeviceId || state.boundDeviceId;
+      const primaryBoundLabel = firestoreBoundDeviceLabel || state.boundDeviceLabel || 'Authorized Browser';
+      if (primaryBoundId && primaryBoundId !== deviceId) {
+        res.status(403).json({
+          ok: false,
+          code: 'BROWSER_LOCKED_OTHER_DEVICE',
+          boundDeviceLabel: primaryBoundLabel,
+          maxBrowsers: 1,
+          maxTabs,
+          error:
+            'This subscription is locked to 1 PC / 1 Browser. Admin permission is required to use multiple browsers or reset device binding.',
+        });
+        return;
+      }
+      if (!state.boundDeviceId) {
+        state.boundDeviceId = deviceId;
+        state.boundDeviceLabel = deviceLabel;
+      }
+    }
+
+    // Check concurrent browser count
+    if (!state.devices.has(deviceId) && state.devices.size >= maxBrowsers) {
+      res.status(403).json({
+        ok: false,
+        code: 'BROWSER_LIMIT_EXCEEDED',
+        activeBrowsers: state.devices.size,
+        maxBrowsers,
+        maxTabs,
+        error: `Active browser limit reached (${state.devices.size}/${maxBrowsers}). Admin permission is required for additional browsers.`,
+      });
+      return;
+    }
+
+    // Optional same-device tab takeover (lets user recover cleanly if another tab in the same browser is stale)
+    if (forceTakeover) {
+      for (const [existingTabId, info] of state.tabs.entries()) {
+        if (info.deviceId === deviceId && existingTabId !== tabSessionId) {
+          state.tabs.delete(existingTabId);
+        }
+      }
+    }
+
+    // Check concurrent tab count
+    if (!state.tabs.has(tabSessionId) && state.tabs.size >= maxTabs) {
+      res.status(403).json({
+        ok: false,
+        code: 'TAB_LIMIT_EXCEEDED',
+        activeTabs: state.tabs.size,
+        maxTabs,
+        maxBrowsers,
+        error: `Active tab limit reached (${state.tabs.size}/${maxTabs}). Admin permission is required to run multiple tabs simultaneously.`,
+      });
+      return;
+    }
+
+    state.devices.set(deviceId, {label: deviceLabel, lastSeenMs: now});
+    state.tabs.set(tabSessionId, {deviceId, lastSeenMs: now});
+
+    res.json({
+      ok: true,
+      allowMultiBrowser,
+      maxBrowsers,
+      allowMultiTab,
+      maxTabs,
+      activeBrowsers: state.devices.size,
+      activeTabs: state.tabs.size,
+      boundDeviceLabel: state.boundDeviceLabel || firestoreBoundDeviceLabel || deviceLabel,
+    });
+  });
+
+  app.post('/api/subscription/session-release', (req: Request, res: Response) => {
+    const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+    const tabSessionId =
+      typeof req.body?.tabSessionId === 'string' ? req.body.tabSessionId.trim() : '';
+    if (uid && tabSessionId) {
+      const state = activeSessionsByUid.get(uid);
+      if (state) {
+        state.tabs.delete(tabSessionId);
+      }
+    }
+    res.json({ok: true});
+  });
+
+  app.post('/api/subscription/admin-sync-quota', async (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization || '';
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const verifiedUser = idToken ? await verifyFirebaseIdTokenOnServer(idToken) : null;
+    if (
+      !verifiedUser ||
+      !verifiedUser.emailVerified ||
+      verifiedUser.email.toLowerCase() !== OWNER_ADMIN_EMAIL.toLowerCase()
+    ) {
+      res.status(403).json({ok: false, error: 'Admin authorization required.'});
+      return;
+    }
+
+    const targetUid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(targetUid)) {
+      res.status(400).json({ok: false, error: 'Invalid target UID.'});
+      return;
+    }
+
+    const allowMultiBrowser = Boolean(req.body?.allowMultiBrowser);
+    const maxBrowsers = allowMultiBrowser
+      ? Math.max(2, Math.min(20, Math.round(Number(req.body?.maxBrowsers) || 2)))
+      : 1;
+    const allowMultiTab = Boolean(req.body?.allowMultiTab);
+    const maxTabs = allowMultiTab
+      ? Math.max(2, Math.min(20, Math.round(Number(req.body?.maxTabs) || 2)))
+      : 1;
+    const resetDeviceBinding = Boolean(req.body?.resetDeviceBinding);
+
+    liveQuotaOverrides.set(targetUid, {
+      allowMultiBrowser,
+      maxBrowsers,
+      allowMultiTab,
+      maxTabs,
+      updatedAtMs: Date.now(),
+    });
+
+    const state = activeSessionsByUid.get(targetUid);
+    if (state && resetDeviceBinding) {
+      state.boundDeviceId = '';
+      state.boundDeviceLabel = '';
+      state.devices.clear();
+      state.tabs.clear();
+    }
+
+    res.json({ok: true, uid: targetUid, allowMultiBrowser, maxBrowsers, allowMultiTab, maxTabs});
+  });
+
+  app.post('/api/subscription/revoke-uid', async (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization || '';
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const verifiedUser = idToken ? await verifyFirebaseIdTokenOnServer(idToken) : null;
+    if (
+      !verifiedUser ||
+      !verifiedUser.emailVerified ||
+      verifiedUser.email.toLowerCase() !== OWNER_ADMIN_EMAIL.toLowerCase()
+    ) {
+      res.status(403).json({ok: false, error: 'Admin authorization required.'});
+      return;
+    }
+
+    const targetUid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+    const revoked = Boolean(req.body?.revoked);
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(targetUid)) {
+      res.status(400).json({ok: false, error: 'Invalid target UID.'});
+      return;
+    }
+    if (revoked) {
+      revokedExtUids.add(targetUid);
+      activeSessionsByUid.delete(targetUid);
+    } else {
+      revokedExtUids.delete(targetUid);
+    }
+    res.json({ok: true, uid: targetUid, revoked});
+  });
 
   // ---- Static / Vite Middleware ----
   if (!isProduction) {

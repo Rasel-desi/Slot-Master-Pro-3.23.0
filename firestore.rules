@@ -1,0 +1,552 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1: Default-Deny Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Hardened Primitives ----
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == '017rasel@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPlanId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidKeyId(id) {
+      return id is string && id.size() >= 8 && id.size() <= 64 && id.matches('^[A-Z0-9\\-]+$');
+    }
+
+    // ---- Validation Blueprints (Anti-Update-Gap) ----
+    function isValidAdminUser(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'role', 'createdAt']) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.role is string && data.role == 'admin' &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAppConfig(data) {
+      return data.keys().hasAll([
+          'subscriptionRequired',
+          'monthlyPriceBdt',
+          'quarterlyPriceBdt',
+          'yearlyPriceBdt',
+          'bkashNumber',
+          'nagadNumber',
+          'whatsappNumber',
+          'supportNoticeEn',
+          'supportNoticeBn',
+          'updatedAt',
+          'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'subscriptionRequired',
+          'monthlyPriceBdt',
+          'quarterlyPriceBdt',
+          'yearlyPriceBdt',
+          'packages',
+          'bkashNumber',
+          'nagadNumber',
+          'whatsappNumber',
+          'supportNoticeEn',
+          'supportNoticeBn',
+          'androidApkUrl',
+          'androidApkVersion',
+          'trialEnabled',
+          'trialDurationValue',
+          'trialDurationUnit',
+          'defaultAdminTrialValue',
+          'defaultAdminTrialUnit',
+          'updatedAt',
+          'updatedBy'
+        ]) &&
+        data.subscriptionRequired is bool &&
+        data.monthlyPriceBdt is number && data.monthlyPriceBdt >= 0 && data.monthlyPriceBdt <= 1000000 &&
+        data.quarterlyPriceBdt is number && data.quarterlyPriceBdt >= 0 && data.quarterlyPriceBdt <= 1000000 &&
+        data.yearlyPriceBdt is number && data.yearlyPriceBdt >= 0 && data.yearlyPriceBdt <= 1000000 &&
+        (!('packages' in data) || (
+          data.packages is list &&
+          data.packages.size() <= 12 &&
+          (data.packages.size() == 0 || data.packages[0] is map)
+        )) &&
+        data.bkashNumber is string && data.bkashNumber.size() <= 40 &&
+        data.nagadNumber is string && data.nagadNumber.size() <= 40 &&
+        data.whatsappNumber is string && data.whatsappNumber.size() <= 40 &&
+        data.supportNoticeEn is string && data.supportNoticeEn.size() <= 400 &&
+        data.supportNoticeBn is string && data.supportNoticeBn.size() <= 400 &&
+        (!('androidApkUrl' in data) || (
+          data.androidApkUrl is string &&
+          data.androidApkUrl.size() <= 600 &&
+          (data.androidApkUrl == '' || data.androidApkUrl.matches('^https://.*'))
+        )) &&
+        (!('androidApkVersion' in data) || (
+          data.androidApkVersion is string &&
+          data.androidApkVersion.size() <= 40
+        )) &&
+        (!('trialEnabled' in data) || data.trialEnabled is bool) &&
+        (!('trialDurationValue' in data) || (data.trialDurationValue is number && data.trialDurationValue >= 1 && data.trialDurationValue <= 3650)) &&
+        (!('trialDurationUnit' in data) || (data.trialDurationUnit is string && data.trialDurationUnit in ['minutes', 'hours', 'days'])) &&
+        (!('defaultAdminTrialValue' in data) || (data.defaultAdminTrialValue is number && data.defaultAdminTrialValue >= 1 && data.defaultAdminTrialValue <= 3650)) &&
+        (!('defaultAdminTrialUnit' in data) || (data.defaultAdminTrialUnit is string && data.defaultAdminTrialUnit in ['minutes', 'hours', 'days'])) &&
+        data.updatedAt is timestamp &&
+        data.updatedBy is string && isValidId(data.updatedBy);
+    }
+
+    function isValidSubscription(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'planId',
+          'status',
+          'startsAtMs',
+          'expiresAtMs',
+          'activatedBy',
+          'licenseKey',
+          'note',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'planId',
+          'planName',
+          'status',
+          'startsAtMs',
+          'expiresAtMs',
+          'allowMultiBrowser',
+          'maxBrowsers',
+          'allowMultiTab',
+          'maxTabs',
+          'boundDeviceId',
+          'boundDeviceLabel',
+          'activatedBy',
+          'licenseKey',
+          'note',
+          'isTrial',
+          'trialUsed',
+          'durationLabel',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.displayName is string && data.displayName.size() <= 120 &&
+        isValidPlanId(data.planId) &&
+        (!('planName' in data) || (data.planName is string && data.planName.size() <= 120)) &&
+        data.status is string && data.status in ['active', 'expired', 'suspended'] &&
+        data.startsAtMs is number && data.startsAtMs >= 0 &&
+        data.expiresAtMs is number && data.expiresAtMs >= data.startsAtMs &&
+        (!('allowMultiBrowser' in data) || data.allowMultiBrowser is bool) &&
+        (!('maxBrowsers' in data) || (data.maxBrowsers is number && data.maxBrowsers >= 1 && data.maxBrowsers <= 20)) &&
+        (!('allowMultiTab' in data) || data.allowMultiTab is bool) &&
+        (!('maxTabs' in data) || (data.maxTabs is number && data.maxTabs >= 1 && data.maxTabs <= 20)) &&
+        (!('boundDeviceId' in data) || (data.boundDeviceId is string && data.boundDeviceId.size() <= 128)) &&
+        (!('boundDeviceLabel' in data) || (data.boundDeviceLabel is string && data.boundDeviceLabel.size() <= 120)) &&
+        data.activatedBy is string && data.activatedBy.size() >= 1 && data.activatedBy.size() <= 128 &&
+        data.licenseKey is string && data.licenseKey.size() <= 64 &&
+        data.note is string && data.note.size() <= 300 &&
+        (!('isTrial' in data) || data.isTrial is bool) &&
+        (!('trialUsed' in data) || data.trialUsed is bool) &&
+        (!('durationLabel' in data) || (data.durationLabel is string && data.durationLabel.size() <= 60)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSubscriptionRequest(data, requestId) {
+      return data.keys().hasAll([
+          'id',
+          'uid',
+          'email',
+          'displayName',
+          'phone',
+          'planId',
+          'amountBdt',
+          'paymentMethod',
+          'transactionId',
+          'note',
+          'status',
+          'adminNote',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'uid',
+          'email',
+          'displayName',
+          'phone',
+          'planId',
+          'planName',
+          'requestType',
+          'durationDays',
+          'maxBrowsers',
+          'maxTabs',
+          'amountBdt',
+          'paymentMethod',
+          'transactionId',
+          'note',
+          'status',
+          'adminNote',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string && data.id == requestId && isValidId(data.id) &&
+        data.uid is string && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.displayName is string && data.displayName.size() <= 120 &&
+        data.phone is string && data.phone.size() <= 30 &&
+        isValidPlanId(data.planId) &&
+        (!('planName' in data) || (data.planName is string && data.planName.size() <= 120)) &&
+        (!('requestType' in data) || (data.requestType is string && data.requestType in ['payment', 'login_approval', 'trial_request'])) &&
+        (!('durationDays' in data) || (data.durationDays is number && data.durationDays >= 0 && data.durationDays <= 3650)) &&
+        (!('maxBrowsers' in data) || (data.maxBrowsers is number && data.maxBrowsers >= 1 && data.maxBrowsers <= 20)) &&
+        (!('maxTabs' in data) || (data.maxTabs is number && data.maxTabs >= 1 && data.maxTabs <= 20)) &&
+        data.amountBdt is number && data.amountBdt >= 0 && data.amountBdt <= 1000000 &&
+        data.paymentMethod is string && data.paymentMethod in ['bkash', 'nagad', 'rocket', 'bank', 'other'] &&
+        data.transactionId is string && data.transactionId.size() <= 80 &&
+        data.note is string && data.note.size() <= 300 &&
+        data.status is string && data.status in ['pending', 'approved', 'rejected'] &&
+        data.adminNote is string && data.adminNote.size() <= 300 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLicenseKey(data, keyId) {
+      return data.keys().hasAll([
+          'keyCode',
+          'planId',
+          'durationDays',
+          'status',
+          'assignedEmail',
+          'label',
+          'redeemedByUid',
+          'redeemedByEmail',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'keyCode',
+          'planId',
+          'planName',
+          'durationDays',
+          'durationMinutes',
+          'isTrial',
+          'maxBrowsers',
+          'maxTabs',
+          'status',
+          'assignedEmail',
+          'label',
+          'redeemedByUid',
+          'redeemedByEmail',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keyCode is string && data.keyCode == keyId && isValidKeyId(data.keyCode) &&
+        isValidPlanId(data.planId) &&
+        (!('planName' in data) || (data.planName is string && data.planName.size() <= 120)) &&
+        data.durationDays is number && data.durationDays >= 0 && data.durationDays <= 3650 &&
+        (!('durationMinutes' in data) || (data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 5256000)) &&
+        (!('isTrial' in data) || data.isTrial is bool) &&
+        (!('maxBrowsers' in data) || (data.maxBrowsers is number && data.maxBrowsers >= 1 && data.maxBrowsers <= 20)) &&
+        (!('maxTabs' in data) || (data.maxTabs is number && data.maxTabs >= 1 && data.maxTabs <= 20)) &&
+        data.status is string && data.status in ['active', 'redeemed', 'revoked'] &&
+        data.assignedEmail is string && data.assignedEmail.size() <= 200 &&
+        data.label is string && data.label.size() <= 120 &&
+        data.redeemedByUid is string && data.redeemedByUid.size() <= 128 &&
+        data.redeemedByEmail is string && data.redeemedByEmail.size() <= 200 &&
+        data.createdBy is string && isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Pillar 7: Atomic Key Redemption Helper for /subscriptions/{userId}
+    function isValidAtomicKeyRedemption(userId) {
+      let keyCode = incoming().licenseKey;
+      let keyBefore = get(/databases/$(database)/documents/licenseKeys/$(keyCode)).data;
+      let keyAfter = getAfter(/databases/$(database)/documents/licenseKeys/$(keyCode)).data;
+      let grantMs = ('durationMinutes' in keyBefore && keyBefore.durationMinutes > 0)
+        ? (keyBefore.durationMinutes * 60000)
+        : (keyBefore.durationDays * 86400000);
+      let maxExpiryMs = request.time.toMillis() + grantMs + 120000;
+      let expectedBrowsers = ('maxBrowsers' in keyBefore) ? keyBefore.maxBrowsers : 1;
+      let expectedTabs = ('maxTabs' in keyBefore) ? keyBefore.maxTabs : 1;
+      let incomingBrowsers = ('maxBrowsers' in incoming()) ? incoming().maxBrowsers : 1;
+      let incomingTabs = ('maxTabs' in incoming()) ? incoming().maxTabs : 1;
+      let incomingMultiBrowser = ('allowMultiBrowser' in incoming()) ? incoming().allowMultiBrowser : false;
+      let incomingMultiTab = ('allowMultiTab' in incoming()) ? incoming().allowMultiTab : false;
+      return isOwner(userId) &&
+        isValidKeyId(keyCode) &&
+        incoming().email == request.auth.token.email &&
+        incoming().status == 'active' &&
+        incoming().activatedBy == 'license_key' &&
+        incoming().planId == keyBefore.planId &&
+        incomingBrowsers <= expectedBrowsers &&
+        incomingTabs <= expectedTabs &&
+        incomingMultiBrowser == (expectedBrowsers > 1) &&
+        incomingMultiTab == (expectedTabs > 1) &&
+        incoming().startsAtMs <= request.time.toMillis() + 120000 &&
+        incoming().expiresAtMs <= maxExpiryMs &&
+        keyBefore.status == 'active' &&
+        (keyBefore.assignedEmail == '' || keyBefore.assignedEmail == request.auth.token.email) &&
+        keyAfter.status == 'redeemed' &&
+        keyAfter.redeemedByUid == request.auth.uid &&
+        keyAfter.redeemedByEmail == request.auth.token.email;
+    }
+
+    // One-time Self-Claim Experimental Trial (STRICTLY gated by Admin config trialEnabled == true, create-only)
+    function isValidSelfClaimTrial(userId) {
+      let cfg = get(/databases/$(database)/documents/appConfig/subscriptionSettings).data;
+      let unit = ('trialDurationUnit' in cfg) ? cfg.trialDurationUnit : 'hours';
+      let val = ('trialDurationValue' in cfg) ? cfg.trialDurationValue : 24;
+      let multiplier = unit == 'minutes' ? 60000 : (unit == 'days' ? 86400000 : 3600000);
+      let allowedTrialMs = val * multiplier;
+      let maxExpiryMs = request.time.toMillis() + allowedTrialMs + 120000;
+      let incomingBrowsers = ('maxBrowsers' in incoming()) ? incoming().maxBrowsers : 1;
+      let incomingTabs = ('maxTabs' in incoming()) ? incoming().maxTabs : 1;
+      let incomingMultiBrowser = ('allowMultiBrowser' in incoming()) ? incoming().allowMultiBrowser : false;
+      let incomingMultiTab = ('allowMultiTab' in incoming()) ? incoming().allowMultiTab : false;
+      return isOwner(userId) &&
+        ('trialEnabled' in cfg) && cfg.trialEnabled == true &&
+        incoming().email == request.auth.token.email &&
+        incoming().status == 'active' &&
+        incoming().planId == 'trial' &&
+        incoming().activatedBy == 'self_trial' &&
+        incoming().licenseKey == '' &&
+        ('isTrial' in incoming()) && incoming().isTrial == true &&
+        ('trialUsed' in incoming()) && incoming().trialUsed == true &&
+        incomingBrowsers == 1 &&
+        incomingTabs == 1 &&
+        incomingMultiBrowser == false &&
+        incomingMultiTab == false &&
+        incoming().startsAtMs <= request.time.toMillis() + 120000 &&
+        incoming().expiresAtMs > incoming().startsAtMs &&
+        incoming().expiresAtMs <= maxExpiryMs;
+    }
+
+    // First-time PC/Browser binding by owner (only allowed once while boundDeviceId is empty; Admin must reset to change)
+    function isFirstTimeDeviceBind(userId) {
+      let existingBound = ('boundDeviceId' in existing()) ? existing().boundDeviceId : '';
+      return isOwner(userId) &&
+        existing().status == 'active' &&
+        existingBound == '' &&
+        ('boundDeviceId' in incoming()) &&
+        incoming().boundDeviceId is string &&
+        incoming().boundDeviceId.size() >= 8 &&
+        incoming().boundDeviceId.size() <= 128 &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'boundDeviceId',
+          'boundDeviceLabel',
+          'updatedAt'
+        ]);
+    }
+
+    // ---- Collection Rules ----
+
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(userId) &&
+        isValidAdminUser(incoming(), userId) &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    match /appConfig/{configId} {
+      allow get: if isSignedIn() && isValidId(configId) && configId == 'subscriptionSettings';
+      allow list: if false;
+      allow create: if isAdmin() &&
+        isValidId(configId) &&
+        configId == 'subscriptionSettings' &&
+        isValidAppConfig(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid;
+      allow update: if isAdmin() &&
+        isValidId(configId) &&
+        configId == 'subscriptionSettings' &&
+        isValidAppConfig(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid;
+      allow delete: if false;
+    }
+
+    match /subscriptions/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isValidSubscription(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          isValidAtomicKeyRedemption(userId) ||
+          isValidSelfClaimTrial(userId)
+        );
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isValidSubscription(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          isFirstTimeDeviceBind(userId) ||
+          (
+            existing().status != 'suspended' &&
+            isValidAtomicKeyRedemption(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'email',
+              'displayName',
+              'planId',
+              'planName',
+              'status',
+              'startsAtMs',
+              'expiresAtMs',
+              'allowMultiBrowser',
+              'maxBrowsers',
+              'allowMultiTab',
+              'maxTabs',
+              'activatedBy',
+              'licenseKey',
+              'note',
+              'isTrial',
+              'trialUsed',
+              'durationLabel',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    match /subscriptionRequests/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) && (isAdmin() || existing().uid == request.auth.uid);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.uid == request.auth.uid);
+      allow create: if isVerified() &&
+        isValidId(requestId) &&
+        isValidSubscriptionRequest(incoming(), requestId) &&
+        incoming().uid == request.auth.uid &&
+        incoming().email == request.auth.token.email &&
+        incoming().status == 'pending' &&
+        incoming().adminNote == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(requestId) &&
+        isValidSubscriptionRequest(incoming(), requestId) &&
+        incoming().id == existing().id &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().uid == request.auth.uid &&
+            existing().status == 'pending' &&
+            incoming().status == 'pending' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'phone',
+              'planId',
+              'planName',
+              'requestType',
+              'durationDays',
+              'maxBrowsers',
+              'maxTabs',
+              'amountBdt',
+              'paymentMethod',
+              'transactionId',
+              'note',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(requestId);
+    }
+
+    match /licenseKeys/{keyId} {
+      allow get: if isVerified() && isValidKeyId(keyId) && (
+        isAdmin() ||
+        (resource != null && existing().redeemedByUid == request.auth.uid) ||
+        (
+          resource != null &&
+          existing().status == 'active' &&
+          (existing().assignedEmail == '' || existing().assignedEmail == request.auth.token.email)
+        )
+      );
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidKeyId(keyId) &&
+        isValidLicenseKey(incoming(), keyId) &&
+        incoming().status == 'active' &&
+        incoming().redeemedByUid == '' &&
+        incoming().redeemedByEmail == '' &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidKeyId(keyId) &&
+        isValidLicenseKey(incoming(), keyId) &&
+        incoming().keyCode == existing().keyCode &&
+        incoming().planId == existing().planId &&
+        incoming().durationDays == existing().durationDays &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().status == 'active' &&
+            (existing().assignedEmail == '' || existing().assignedEmail == request.auth.token.email) &&
+            incoming().status == 'redeemed' &&
+            incoming().redeemedByUid == request.auth.uid &&
+            incoming().redeemedByEmail == request.auth.token.email &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'redeemedByUid',
+              'redeemedByEmail',
+              'updatedAt'
+            ]) &&
+            existsAfter(/databases/$(database)/documents/subscriptions/$(request.auth.uid))
+          )
+        );
+      allow delete: if isAdmin() && isValidKeyId(keyId);
+    }
+  }
+}

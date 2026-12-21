@@ -1,6 +1,13 @@
 export type Language = 'en' | 'bn';
 export type ThemeMode = 'dark' | 'light';
-export type ActiveTab = 'run' | 'profiles' | 'vault' | 'android' | 'extension' | 'settings';
+export type ActiveTab =
+  | 'subscription'
+  | 'run'
+  | 'profiles'
+  | 'vault'
+  | 'android'
+  | 'extension'
+  | 'settings';
 
 export type AutomationStatus = 'idle' | 'running' | 'paused' | 'stopped' | 'completed';
 

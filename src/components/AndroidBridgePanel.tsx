@@ -10,15 +10,25 @@ import {
   ExternalLink,
   Radio,
   RefreshCw,
+  Crown,
+  MessageCircle,
+  Settings,
+  ShieldCheck,
 } from 'lucide-react';
 import {useState} from 'react';
 import {COPY} from '../data/i18n';
 import type {AndroidOtpEvent, Language, ProfileSettings} from '../types';
 import {getPublicOrigin} from '../utils/extRuntime';
 import {usePWAInstall} from '../hooks/usePWAInstall';
+import {normalizeDirectApkUrl} from '../utils/subscriptionService';
 
 interface AndroidBridgePanelProps {
   lang: Language;
+  isAdmin?: boolean;
+  androidApkUrl?: string;
+  androidApkVersion?: string;
+  whatsappNumber?: string;
+  onOpenAdminApkSettings?: () => void;
   profiles: ProfileSettings[];
   activeProfile: ProfileSettings;
   onSelectProfile: (id: string) => void;
@@ -71,6 +81,11 @@ function parseSmsOtp(sender: string, rawSms: string): {otpCode: string; kind: 'l
 
 export function AndroidBridgePanel({
   lang,
+  isAdmin = false,
+  androidApkUrl = '',
+  androidApkVersion = '3.26.0',
+  whatsappNumber = '01740610375',
+  onOpenAdminApkSettings,
   profiles,
   activeProfile,
   onSelectProfile,
@@ -90,6 +105,16 @@ export function AndroidBridgePanel({
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [pushFeedback, setPushFeedback] = useState<{ok: boolean; text: string} | null>(null);
+
+  const safeApkUrl = normalizeDirectApkUrl(androidApkUrl);
+  const displayApkVersion = (androidApkVersion || '3.26.0').trim();
+  const waDigits = (whatsappNumber || '01740610375').replace(/[^\d]/g, '');
+  const waIntl = waDigits.startsWith('88') ? waDigits : `88${waDigits}`;
+  const waApkText = encodeURIComponent(
+    lang === 'en'
+      ? 'Hello Admin, please share the latest Slot Master OTP Bridge Android APK download link.'
+      : 'আসসালামু আলাইকুম অ্যাডমিন, Slot Master OTP Bridge এন্ড্রোয়েড অ্যাপের (APK) ডাউনলোড লিংক দিন।'
+  );
 
   const mobileSenderUrl =
     typeof window !== 'undefined'
@@ -217,24 +242,46 @@ export function AndroidBridgePanel({
             className="inline-flex items-center gap-2 rounded-lg border border-cyan-500/40 bg-cyan-500/12 hover:bg-cyan-500/20 px-4 py-2 text-sm font-semibold text-cyan-800 dark:text-cyan-200 transition-colors cursor-pointer"
           >
             <Smartphone className="h-4 w-4" />
-            <span>{lang === 'en' ? 'Open Phone Sender' : 'ফোন সেন্ডার খুলুন'}</span>
+            <span>{lang === 'en' ? 'Open Phone App' : 'ফোন অ্যাপ খুলুন'}</span>
           </button>
-          <button
-            type="button"
-            onClick={async () => {
-              const {exportAndroidKotlinZip} = await import('../utils/bundleExporter');
-              await exportAndroidKotlinZip(activeProfile.androidPairingCode);
-            }}
-            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-4 py-2 text-sm font-semibold text-white dark:text-slate-950 transition-colors cursor-pointer"
-          >
-            <Download className="h-4 w-4" />
-            <span>{t.downloadAndroidZip}</span>
-          </button>
+
+          {safeApkUrl ? (
+            <a
+              href={safeApkUrl}
+              download
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() =>
+                onLog(
+                  'success',
+                  `Started direct Android APK download (v${displayApkVersion}).`,
+                  `এন্ড্রোয়েড অ্যাপ (APK v${displayApkVersion}) ডাউনলোড শুরু হয়েছে।`
+                )
+              }
+              className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-4 py-2 text-sm font-semibold text-white dark:text-slate-950 transition-colors cursor-pointer"
+            >
+              <Download className="h-4 w-4" />
+              <span>
+                {lang === 'en'
+                  ? `Download Android App (.apk) v${displayApkVersion}`
+                  : `এন্ড্রোয়েড অ্যাপ ডাউনলোড (.apk) v${displayApkVersion}`}
+              </span>
+            </a>
+          ) : !isInstalled && isInstallable ? (
+            <button
+              type="button"
+              onClick={install}
+              className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-4 py-2 text-sm font-semibold text-white dark:text-slate-950 transition-colors cursor-pointer"
+            >
+              <Download className="h-4 w-4" />
+              <span>{lang === 'en' ? 'Install Android App' : 'এন্ড্রোয়েড অ্যাপ ইনস্টল করুন'}</span>
+            </button>
+          ) : null}
         </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left: Pairing, Live Relay Status & Phone Setup */}
+        {/* Left: Pairing, Live Relay Status & Direct App Download */}
         <section className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-6 space-y-5">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3">
@@ -250,8 +297,8 @@ export function AndroidBridgePanel({
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {lang === 'en'
-                    ? 'Android APK (Kotlin) + Instant Web Sender'
-                    : 'এন্ড্রোয়েড APK (Kotlin) ও ইনস্ট্যান্ট ওয়েব সেন্ডার'}
+                    ? `Direct Android App (v${displayApkVersion}) & Instant Mobile Sync`
+                    : `সরাসরি এন্ড্রোয়েড অ্যাপ (v${displayApkVersion}) ও ইনস্ট্যান্ট মোবাইল সিঙ্ক`}
                 </p>
               </div>
             </div>
@@ -397,16 +444,128 @@ export function AndroidBridgePanel({
             </button>
           )}
 
-          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 space-y-1.5 leading-relaxed">
-            <p className="font-semibold text-slate-700 dark:text-slate-200">
-              {lang === 'en' ? 'Android Studio APK Build (Auto SMS + Notification)' : 'APK বিল্ড করার নিয়ম (অটো SMS ও নোটিফিকেশন)'}
-            </p>
-            <p>
-              {lang === 'en'
-                ? '1. Download the Android App ZIP above (pre-configured with this server URL & pairing code). 2. Open in Android Studio -> Build APK. 3. Grant SMS or Notification Access on your phone.'
-                : '১. উপরের বাটন থেকে Android App ZIP ডাউনলোড করুন (সার্ভার লিংক ও পেয়ারিং কোড আগে থেকেই সেট করা আছে)। ২. Android Studio-তে খুলে Build APK দিন। ৩. ফোনে SMS ও Notification Access পারমিশন দিন।'}
-            </p>
+          {/* Customer Direct Android App Download & Install Guide */}
+          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                <ShieldCheck className="h-4 w-4 text-emerald-500 shrink-0" />
+                <span>
+                  {lang === 'en'
+                    ? 'Direct Android App Download (.APK)'
+                    : 'সরাসরি এন্ড্রোয়েড অ্যাপ ডাউনলোড (.APK)'}
+                </span>
+              </p>
+              {safeApkUrl && (
+                <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                  v{displayApkVersion}
+                </span>
+              )}
+            </div>
+
+            {safeApkUrl ? (
+              <div className="space-y-2.5">
+                <a
+                  href={safeApkUrl}
+                  download
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-4 py-2.5 text-xs font-bold text-white dark:text-slate-950 transition-colors"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>
+                    {lang === 'en'
+                      ? `Download Ready-to-Install APK (v${displayApkVersion})`
+                      : `সরাসরি ইনস্টলযোগ্য APK ডাউনলোড করুন (v${displayApkVersion})`}
+                  </span>
+                </a>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  {lang === 'en'
+                    ? '1. Download and install the APK on your Android phone. 2. Open the app and enter the Pairing Code above. 3. Allow SMS / Notification access for instant auto-OTP fill.'
+                    : '১. আপনার এন্ড্রোয়েড ফোনে APK ফাইলটি ডাউনলোড করে ইনস্টল করুন। ২. অ্যাপটি খুলে উপরের পেয়ারিং কোডটি বসান। ৩. অটো-OTP ফিলাপের জন্য SMS ও Notification পারমিশন দিন।'}
+                </p>
+              </div>
+            ) : (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#070E17] p-3.5 space-y-2.5 text-xs text-slate-600 dark:text-slate-300">
+                <p className="leading-relaxed">
+                  {lang === 'en'
+                    ? 'Open the Phone App link above in your Android Chrome browser and tap "Add to Home Screen / Install App" to use the companion app immediately without waiting for the APK file.'
+                    : 'আপনার এন্ড্রোয়েড ফোনের Chrome ব্রাউজারে উপরের লিংকটি খুলে "Install App / Add to Home Screen" চাপলেই সরাসরি অ্যাপ হিসেবে ব্যবহার করতে পারবেন।'}
+                </p>
+                {!isAdmin && (
+                  <a
+                    href={`https://wa.me/${waIntl}?text=${waApkText}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3 py-1.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" />
+                    <span>
+                      {lang === 'en'
+                        ? 'Request Direct APK Link from Admin'
+                        : 'অ্যাডমিনের কাছে সরাসরি APK লিংক চান'}
+                    </span>
+                  </a>
+                )}
+              </div>
+            )}
           </div>
+
+          {/* Admin-Only Source Export & APK Publishing Box (Never Visible to Customers) */}
+          {isAdmin && (
+            <div className="rounded-xl border border-amber-500/35 bg-amber-500/[0.07] p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-800 dark:text-amber-200">
+                  <Crown className="h-3.5 w-3.5" />
+                  <span>
+                    {lang === 'en'
+                      ? 'Admin Only · APK Build & Distribution'
+                      : 'শুধু অ্যাডমিনের জন্য · APK বিল্ড ও পাবলিশ'}
+                  </span>
+                </span>
+                <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 dark:text-amber-200">
+                  {lang === 'en' ? 'Hidden from Users' : 'কাস্টমার দেখবে না'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                {lang === 'en'
+                  ? 'Customers only see the direct APK download button — never your source code. Export the source privately, compile the APK once, upload to Google Drive / GitHub, and paste the link in Admin Dashboard.'
+                  : 'কাস্টমাররা কখনোই সোর্স কোড দেখবে না—শুধু সরাসরি APK ডাউনলোড বাটন দেখবে। এখান থেকে সোর্স নিয়ে APK বিল্ড করে Google Drive বা GitHub-এ আপলোড করে অ্যাডমিন ড্যাশবোর্ডে লিংক সেভ করুন।'}
+              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const {exportAndroidKotlinZip} = await import('../utils/bundleExporter');
+                    await exportAndroidKotlinZip(activeProfile.androidPairingCode);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 px-3 py-1.5 text-[11px] font-bold text-amber-900 dark:text-amber-200 cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>
+                    {lang === 'en' ? 'Export Source ZIP (Admin)' : 'সোর্স কোড ZIP (অ্যাডমিন)'}
+                  </span>
+                </button>
+                {onOpenAdminApkSettings && (
+                  <button
+                    type="button"
+                    onClick={onOpenAdminApkSettings}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 px-3 py-1.5 text-[11px] font-bold text-slate-950 cursor-pointer"
+                  >
+                    <Settings className="h-3.5 w-3.5" />
+                    <span>
+                      {safeApkUrl
+                        ? lang === 'en'
+                          ? 'Update Direct APK Link'
+                          : 'APK লিংক আপডেট করুন'
+                        : lang === 'en'
+                        ? 'Set Direct APK Link'
+                        : 'ডিরেক্ট APK লিংক সেট করুন'}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Right: Live Relay Tester & Bridged OTP Events */}

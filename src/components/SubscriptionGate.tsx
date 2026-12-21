@@ -1,0 +1,1295 @@
+import {useEffect, useMemo, useState} from 'react';
+import type {User} from 'firebase/auth';
+import {
+  CheckCircle2,
+  Clock,
+  Copy,
+  ExternalLink,
+  FlaskConical,
+  KeyRound,
+  Laptop,
+  Layers,
+  Lock,
+  LogIn,
+  LogOut,
+  MessageCircle,
+  Moon,
+  PlayCircle,
+  RefreshCw,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Sun,
+  Timer,
+  XCircle,
+} from 'lucide-react';
+import type {Language, ThemeMode} from '../types';
+import {
+  claimSelfServiceTrial,
+  DEFAULT_SUBSCRIPTION_PACKAGES,
+  fetchMySubscriptionRequests,
+  formatDurationLabel,
+  formatShortDate,
+  getWebPortalUrl,
+  normalizeLicenseKeyInput,
+  redeemLicenseKey,
+  signInWithGoogle,
+  signOutUser,
+  submitSubscriptionRequest,
+  submitTrialAccessRequest,
+  verifyExtensionAccessPass,
+  type RequestPaymentMethod,
+  type SubscriptionAppConfig,
+  type SubscriptionPackage,
+  type SubscriptionRequestRecord,
+  type UserSubscriptionRecord,
+  type VerifiedExtPassInfo,
+} from '../utils/subscriptionService';
+import {PreApprovalDemoSandbox} from './PreApprovalDemoSandbox';
+import extensionIconUrl from '../assets/images/ivac_extension_icon_1797159605518.jpg';
+
+interface SubscriptionGateProps {
+  lang: Language;
+  onLangChange: (lang: Language) => void;
+  theme: ThemeMode;
+  onThemeToggle: () => void;
+  isExtensionMode: boolean;
+  user: User | null;
+  subscription: UserSubscriptionRecord | null;
+  config: SubscriptionAppConfig;
+  onRefreshStatus: () => void;
+  onExtPassVerified: (info: VerifiedExtPassInfo) => void;
+}
+
+export function SubscriptionGate({
+  lang,
+  onLangChange,
+  theme,
+  onThemeToggle,
+  isExtensionMode,
+  user,
+  subscription,
+  config,
+  onRefreshStatus,
+  onExtPassVerified,
+}: SubscriptionGateProps) {
+  const visiblePackages = useMemo<SubscriptionPackage[]>(() => {
+    const enabled = (config.packages || []).filter((p) => p.enabled !== false);
+    return enabled.length > 0 ? enabled : DEFAULT_SUBSCRIPTION_PACKAGES;
+  }, [config.packages]);
+
+  const [gateTab, setGateTab] = useState<'subscription' | 'demo'>('subscription');
+  const [selectedPlanId, setSelectedPlanId] = useState<string>(visiblePackages[0]?.id || 'monthly');
+  const [activeMode, setActiveMode] = useState<'subscribe' | 'license'>('subscribe');
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!visiblePackages.some((p) => p.id === selectedPlanId) && visiblePackages[0]) {
+      setSelectedPlanId(visiblePackages[0].id);
+    }
+  }, [visiblePackages, selectedPlanId]);
+
+  const selectedPkg = useMemo(
+    () => visiblePackages.find((p) => p.id === selectedPlanId) || visiblePackages[0],
+    [visiblePackages, selectedPlanId]
+  );
+
+  // Payment request form
+  const [phone, setPhone] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState<RequestPaymentMethod>('bkash');
+  const [transactionId, setTransactionId] = useState('');
+  const [note, setNote] = useState('');
+  const [submittingReq, setSubmittingReq] = useState(false);
+  const [reqFeedback, setReqFeedback] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
+  const [myRequests, setMyRequests] = useState<SubscriptionRequestRecord[]>([]);
+  const [loadingRequests, setLoadingRequests] = useState(false);
+
+  // License key redemption form
+  const [licenseInput, setLicenseInput] = useState('');
+  const [redeeming, setRedeeming] = useState(false);
+  const [keyFeedback, setKeyFeedback] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
+
+  // Chrome extension signed pass form
+  const [extPassInput, setExtPassInput] = useState('');
+  const [verifyingExtPass, setVerifyingExtPass] = useState(false);
+  const [extPassError, setExtPassError] = useState<string | null>(null);
+
+  // Copy toast
+  const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
+
+  // Experimental trial claim / request state
+  const [trialBusy, setTrialBusy] = useState(false);
+  const [trialPhone, setTrialPhone] = useState('');
+  const [trialNote, setTrialNote] = useState('');
+  const [trialFeedback, setTrialFeedback] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
+
+  const isSuspended = subscription?.status === 'suspended';
+  const isExpired =
+    Boolean(subscription) &&
+    subscription?.status !== 'suspended' &&
+    (subscription?.status === 'expired' || (subscription?.expiresAtMs || 0) <= Date.now());
+  const isTrialExpired = Boolean(isExpired && subscription?.isTrial);
+  const canSelfClaimTrial = Boolean(
+    !isExtensionMode && user && !isSuspended && !subscription && config.trialEnabled
+  );
+  const hasPendingTrialOrLogin = myRequests.some(
+    (r) => r.status === 'pending' && (r.requestType === 'trial_request' || r.requestType === 'login_approval')
+  );
+
+  const loadRequests = async (uid: string) => {
+    setLoadingRequests(true);
+    try {
+      const list = await fetchMySubscriptionRequests(uid);
+      setMyRequests(list);
+    } catch {
+      // ignore non-fatal list load failure
+    } finally {
+      setLoadingRequests(false);
+    }
+  };
+
+  useEffect(() => {
+    if (user?.uid && !isExtensionMode) {
+      void loadRequests(user.uid);
+    }
+  }, [user?.uid, isExtensionMode]);
+
+  const handleCopyText = async (value: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedLabel(label);
+      window.setTimeout(() => setCopiedLabel(null), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleGoogleLogin = async () => {
+    setAuthError(null);
+    setSigningIn(true);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes('popup-closed-by-user')) {
+        setAuthError(
+          lang === 'en'
+            ? 'Google sign-in could not complete. Please allow popups and try again.'
+            : 'Google লগইন সম্পন্ন হয়নি। ব্রাউজার পপআপ অ্যালাউ করে আবার চেষ্টা করুন।'
+        );
+      }
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleSubmitRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !selectedPkg) return;
+    setReqFeedback(null);
+    setSubmittingReq(true);
+    try {
+      await submitSubscriptionRequest(user, {
+        phone,
+        pkg: selectedPkg,
+        paymentMethod,
+        transactionId,
+        note,
+      });
+      setTransactionId('');
+      setNote('');
+      setReqFeedback({
+        type: 'ok',
+        text:
+          lang === 'en'
+            ? 'Subscription request submitted! Admin will verify your payment and activate your access shortly.'
+            : 'সাবস্ক্রিপশন রিকোয়েস্ট জমা হয়েছে! অ্যাডমিন পেমেন্ট যাচাই করে শীঘ্রই আপনার অ্যাক্সেস চালু করে দেবেন।',
+      });
+      await loadRequests(user.uid);
+    } catch (err) {
+      setReqFeedback({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : lang === 'en'
+            ? 'Could not submit request. Check your details.'
+            : 'রিকোয়েস্ট পাঠানো যায়নি। তথ্যগুলো ঠিক করে আবার চেষ্টা করুন।',
+      });
+    } finally {
+      setSubmittingReq(false);
+    }
+  };
+
+  const handleRedeemKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    setKeyFeedback(null);
+    setRedeeming(true);
+    try {
+      const res = await redeemLicenseKey(user, licenseInput, subscription);
+      setLicenseInput('');
+      setKeyFeedback({
+        type: 'ok',
+        text:
+          lang === 'en'
+            ? `Activated! ${res.durationDays} days granted (${res.maxBrowsers} browser, ${res.maxTabs} tab). Unlocking workspace...`
+            : `অ্যাক্টিভেট হয়েছে! ${res.durationDays} দিনের সাবস্ক্রিপশন (${res.maxBrowsers} ব্রাউজার, ${res.maxTabs} ট্যাব) চালু হলো...`,
+      });
+      onRefreshStatus();
+    } catch (err) {
+      const code = err instanceof Error ? err.message : '';
+      let msgEn = 'Invalid or unavailable license key.';
+      let msgBn = 'লাইসেন্স কী-টি সঠিক নয় বা ইতিমধ্যে ব্যবহৃত হয়েছে।';
+      if (code === 'INVALID_KEY_FORMAT') {
+        msgEn = 'Enter a valid license key format (e.g. SMP-XXXX-XXXX-XXXX).';
+        msgBn = 'সঠিক ফরম্যাটে লাইসেন্স কী লিখুন (যেমন: SMP-XXXX-XXXX-XXXX)।';
+      } else if (code === 'ACCOUNT_SUSPENDED') {
+        msgEn = 'Your subscription is suspended by Admin. Please contact support.';
+        msgBn = 'আপনার সাবস্ক্রিপশন অ্যাডমিন কর্তৃক স্থগিত করা হয়েছে। সাপোর্টে যোগাযোগ করুন।';
+      } else if (code === 'KEY_ALREADY_USED') {
+        msgEn = 'This license key has already been redeemed or revoked.';
+        msgBn = 'এই লাইসেন্স কী-টি ইতিমধ্যে ব্যবহৃত বা বাতিল করা হয়েছে।';
+      } else if (code === 'KEY_EMAIL_MISMATCH') {
+        msgEn = 'This license key is assigned to a different email address.';
+        msgBn = 'এই লাইসেন্স কী-টি অন্য একটি ইমেইলের জন্য নির্ধারিত।';
+      }
+      setKeyFeedback({type: 'err', text: lang === 'en' ? msgEn : msgBn});
+    } finally {
+      setRedeeming(false);
+    }
+  };
+
+  const handleVerifyExtPass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setExtPassError(null);
+    if (!extPassInput.trim()) return;
+    setVerifyingExtPass(true);
+    try {
+      const verified = await verifyExtensionAccessPass(extPassInput);
+      onExtPassVerified(verified);
+    } catch (err) {
+      setExtPassError(
+        err instanceof Error
+          ? err.message
+          : lang === 'en'
+          ? 'Invalid or expired Extension Access Pass.'
+          : 'এক্সটেনশন অ্যাক্সেস পাসটি সঠিক নয় বা মেয়াদ শেষ হয়েছে।'
+      );
+    } finally {
+      setVerifyingExtPass(false);
+    }
+  };
+
+  const handleClaimSelfTrial = async () => {
+    if (!user) return;
+    setTrialBusy(true);
+    setTrialFeedback(null);
+    try {
+      const res = await claimSelfServiceTrial(user, config);
+      setTrialFeedback({
+        type: 'ok',
+        text:
+          lang === 'en'
+            ? `Experimental trial activated (${res.durationLabel})! Unlocking all features...`
+            : `পরীক্ষামূলক ট্রায়াল চালু হয়েছে (${formatDurationLabel(config.trialDurationValue, config.trialDurationUnit, 'bn')})! সব ফিচার আনলক হচ্ছে...`,
+      });
+      onRefreshStatus();
+    } catch (err) {
+      const code = err instanceof Error ? err.message : '';
+      setTrialFeedback({
+        type: 'err',
+        text:
+          code === 'TRIAL_ALREADY_USED'
+            ? lang === 'en'
+              ? 'You have already used your experimental trial. Request a new trial or subscribe below.'
+              : 'আপনি ইতিমধ্যে পরীক্ষামূলক ট্রায়াল ব্যবহার করেছেন। নতুন ট্রায়াল রিকোয়েস্ট পাঠান বা সাবস্ক্রাইব করুন।'
+            : lang === 'en'
+            ? 'Self-service trial is currently turned off by Admin. Send a trial request below.'
+            : 'স্বয়ংক্রিয় ট্রায়াল বর্তমানে বন্ধ রয়েছে। নিচে থেকে অ্যাডমিনের কাছে ট্রায়াল রিকোয়েস্ট পাঠান।',
+      });
+    } finally {
+      setTrialBusy(false);
+    }
+  };
+
+  const handleRequestTrialFromAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    setTrialBusy(true);
+    setTrialFeedback(null);
+    try {
+      await submitTrialAccessRequest(user, {
+        phone: trialPhone || phone,
+        note: trialNote,
+      });
+      setTrialNote('');
+      setTrialFeedback({
+        type: 'ok',
+        text:
+          lang === 'en'
+            ? 'Experimental trial request sent to Admin! Once Admin sets your test duration (minutes/hours/days), your access will unlock automatically.'
+            : 'পরীক্ষামূলক অ্যাক্সেসের রিকোয়েস্ট অ্যাডমিনের কাছে পাঠানো হয়েছে! অ্যাডমিন সময় (মিনিট/ঘণ্টা/দিন) নির্ধারণ করে অনুমোদন করলেই সব ফিচার চালু হয়ে যাবে।',
+      });
+      await loadRequests(user.uid);
+    } catch (err) {
+      setTrialFeedback({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : lang === 'en'
+            ? 'Could not send trial request. Please try again.'
+            : 'ট্রায়াল রিকোয়েস্ট পাঠানো যায়নি। আবার চেষ্টা করুন।',
+      });
+    } finally {
+      setTrialBusy(false);
+    }
+  };
+
+  const whatsappDigits = (config.whatsappNumber || '01740610375').replace(/[^\d]/g, '');
+  const waIntl = whatsappDigits.startsWith('88') ? whatsappDigits : `88${whatsappDigits}`;
+  const selectedLabel = selectedPkg
+    ? lang === 'en'
+      ? `${selectedPkg.nameEn} (${selectedPkg.durationDays}d, ৳${selectedPkg.priceBdt})`
+      : `${selectedPkg.nameBn} (${selectedPkg.durationDays} দিন, ৳${selectedPkg.priceBdt})`
+    : 'Monthly';
+  const waMessage = encodeURIComponent(
+    lang === 'en'
+      ? `Hello, I want to subscribe to Slot Master Pro 3.26.0 — ${selectedLabel}. My email: ${user?.email || 'Not signed in yet'}`
+      : `আসসালামু আলাইকুম, আমি Slot Master Pro 3.26.0 এর সাবস্ক্রিপশন নিতে চাই — ${selectedLabel}। আমার ইমেইল: ${user?.email || 'এখনো লগইন করা হয়নি'}`
+  );
+  const portalUrl = getWebPortalUrl();
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-[#060C16] text-slate-900 dark:text-slate-100 flex flex-col">
+      {/* Compact Header */}
+      <header className="sticky top-0 z-20 border-b border-slate-200 dark:border-slate-800/80 bg-white/95 dark:bg-[#070E17]/95 backdrop-blur-md">
+        <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 h-14">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img
+              src={extensionIconUrl}
+              alt="Slot Master Pro 3.26.0"
+              referrerPolicy="no-referrer"
+              className="h-8 w-8 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+            />
+            <div className="min-w-0">
+              <div className="text-sm font-bold tracking-tight truncate">Slot Master Pro 3.26.0</div>
+              <div className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                {lang === 'en' ? 'Subscription Access Control' : 'সাবস্ক্রিপশন অ্যাক্সেস কন্ট্রোল'}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <div className="inline-flex h-8 items-center rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0F1B2B] p-0.5">
+              <button
+                type="button"
+                onClick={() => onLangChange('en')}
+                className={`h-full px-2 text-[11px] font-semibold rounded-md cursor-pointer ${
+                  lang === 'en'
+                    ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                onClick={() => onLangChange('bn')}
+                className={`h-full px-2 text-[11px] font-semibold rounded-md cursor-pointer ${
+                  lang === 'bn'
+                    ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                বাং
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={onThemeToggle}
+              aria-label="Toggle theme"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0F1B2B] cursor-pointer"
+            >
+              {theme === 'dark' ? (
+                <Sun className="h-3.5 w-3.5 text-amber-400" />
+              ) : (
+                <Moon className="h-3.5 w-3.5 text-slate-600" />
+              )}
+            </button>
+            {user && !isExtensionMode && (
+              <button
+                type="button"
+                onClick={() => void signOutUser()}
+                title={
+                  lang === 'en'
+                    ? `Sign Out (${user.email || 'Account'})`
+                    : `লগআউট (${user.email || 'অ্যাকাউন্ট'})`
+                }
+                aria-label={lang === 'en' ? 'Sign Out' : 'লগআউট'}
+                className="inline-flex h-9 sm:h-8 items-center justify-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 text-[11px] font-bold text-rose-700 dark:text-rose-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+              >
+                <LogOut className="h-3.5 w-3.5 shrink-0" />
+                <span className="leading-none">{lang === 'en' ? 'Logout' : 'লগআউট'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-1 mx-auto w-full max-w-5xl px-4 py-6 sm:py-10 space-y-6">
+        {/* Hero Status Banner */}
+        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 sm:p-6 shadow-sm">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3.5">
+              <div
+                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl ${
+                  isSuspended
+                    ? 'bg-rose-500/15 text-rose-500'
+                    : isExpired
+                    ? 'bg-amber-500/15 text-amber-500'
+                    : 'bg-emerald-500/15 text-emerald-500'
+                }`}
+              >
+                {isSuspended ? <ShieldAlert className="h-6 w-6" /> : <Lock className="h-6 w-6" />}
+              </div>
+              <div className="space-y-1">
+                <h1 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
+                  {isExtensionMode
+                    ? lang === 'en'
+                      ? 'Chrome Extension Subscription Required'
+                      : 'এক্সটেনশন ব্যবহারের জন্য সাবস্ক্রিপশন প্রয়োজন'
+                    : !user
+                    ? lang === 'en'
+                      ? 'Sign In to Access Slot Master Pro'
+                      : 'Slot Master Pro ব্যবহার করতে লগইন করুন'
+                    : isSuspended
+                    ? lang === 'en'
+                      ? 'Subscription Suspended'
+                      : 'সাবস্ক্রিপশন স্থগিত করা হয়েছে'
+                    : isTrialExpired
+                    ? lang === 'en'
+                      ? 'Experimental Trial Expired'
+                      : 'পরীক্ষামূলক ট্রায়ালের মেয়াদ শেষ হয়েছে'
+                    : isExpired
+                    ? lang === 'en'
+                      ? 'Your Subscription Has Expired'
+                      : 'আপনার সাবস্ক্রিপশনের মেয়াদ শেষ হয়েছে'
+                    : lang === 'en'
+                    ? 'Waiting for Admin Approval'
+                    : 'অ্যাডমিন অনুমোদনের অপেক্ষায়'}
+                </h1>
+                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed max-w-2xl">
+                  {isExtensionMode
+                    ? lang === 'en'
+                      ? 'Each extension license works on 1 PC, 1 Browser, and 1 Tab by default (Multi-Browser & Multi-Tab require Admin permission). Sign in on the Web Portal and paste your Extension Access Pass below.'
+                      : 'সাধারণ সাবস্ক্রিপশনে ১ পিসিতে ১ ব্রাউজারে ১ ট্যাবে কাজ করবে (একাধিক ব্রাউজার ও ট্যাবের জন্য অ্যাডমিনের পারমিশন লাগবে)। ওয়েব পোর্টালে লগইন করে পাওয়া Extension Access Pass নিচে দিয়ে আনলক করুন।'
+                    : !user
+                    ? lang === 'en'
+                      ? 'Access to Slot Master Pro 3.26.0 strictly requires Admin approval or an active subscription/trial (1 PC · 1 Browser · 1 Tab default). Sign in with Google to send an approval request.'
+                      : 'Slot Master Pro 3.26.0 ব্যবহার করতে অবশ্যই অ্যাডমিনের অনুমোদন, পরীক্ষামূলক ট্রায়াল বা সাবস্ক্রিপশন লাগবে। অ্যাডমিনের কাছে রিকোয়েস্ট পাঠাতে Google দিয়ে লগইন করুন।'
+                    : isSuspended
+                    ? lang === 'en'
+                      ? `Account (${user.email}) has been suspended by the administrator. Contact মোঃ মনিরুজ্জামান রাসেল on WhatsApp for assistance.`
+                      : `আপনার অ্যাকাউন্ট (${user.email}) অ্যাডমিন কর্তৃক স্থগিত রয়েছে। বিস্তারিত জানতে হোয়াটসঅ্যাপে মোঃ মনিরুজ্জামান রাসেল-এর সাথে যোগাযোগ করুন।`
+                    : isTrialExpired && subscription
+                    ? lang === 'en'
+                      ? `Signed in as ${user.email}. Your experimental trial ended on ${formatShortDate(subscription.expiresAtMs, 'en')}. Subscribe below or contact Admin to continue using all features.`
+                      : `${user.email} হিসেবে লগইন করা আছে। আপনার পরীক্ষামূলক ট্রায়ালের মেয়াদ ${formatShortDate(subscription.expiresAtMs, 'bn')} তারিখে শেষ হয়েছে। পুনরায় ব্যবহার করতে সাবস্ক্রিপশন নিন বা অ্যাডমিনের সাথে যোগাযোগ করুন।`
+                    : isExpired && subscription
+                    ? lang === 'en'
+                      ? `Signed in as ${user.email}. Your previous plan expired on ${formatShortDate(subscription.expiresAtMs, 'en')}. Renew below to continue.`
+                      : `${user.email} হিসেবে লগইন করা আছে। আপনার পূর্বের মেয়াদ ${formatShortDate(subscription.expiresAtMs, 'bn')} তারিখে শেষ হয়েছে। পুনরায় চালু করতে নিচে রিনিউ করুন।`
+                    : lang === 'en'
+                    ? `Signed in as ${user.email}. Your login approval request has been sent to Admin automatically. Features remain locked until Admin approves your account, grants a timed trial, or you redeem a License Key.`
+                    : `${user.email} হিসেবে লগইন করা আছে। আপনার অনুমোদনের রিকোয়েস্ট স্বয়ংক্রিয়ভাবে অ্যাডমিনের কাছে পাঠানো হয়েছে। অ্যাডমিন অনুমোদন বা পরীক্ষামূলক সময় (ট্রায়াল) না দেওয়া পর্যন্ত কোনো ফিচার চালু হবে না।`}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {!isSuspended && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setGateTab((prev) => (prev === 'demo' ? 'subscription' : 'demo'))
+                  }
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-bold shrink-0 cursor-pointer transition-colors ${
+                    gateTab === 'demo'
+                      ? 'border-emerald-500/45 bg-emerald-600 hover:bg-emerald-500 text-white'
+                      : 'border-violet-500/45 bg-violet-600 hover:bg-violet-500 text-white shadow-sm shadow-violet-600/20'
+                  }`}
+                >
+                  <PlayCircle className="h-3.5 w-3.5" />
+                  <span>
+                    {gateTab === 'demo'
+                      ? lang === 'en'
+                        ? 'Back to Subscription'
+                        : 'সাবস্ক্রিপশনে ফিরুন'
+                      : lang === 'en'
+                      ? 'Try Demo Test'
+                      : 'ডেমো টেস্ট দেখুন'}
+                  </span>
+                </button>
+              )}
+              {user && !isExtensionMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRefreshStatus();
+                    void loadRequests(user.uid);
+                  }}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>{lang === 'en' ? 'Check Status' : 'স্ট্যাটাস চেক'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Pending Status Strip for signed-in unapproved users */}
+          {!isExtensionMode && user && !isSuspended && (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-3.5 py-2.5 text-xs">
+              <div className="flex items-center gap-2 text-amber-800 dark:text-amber-200 font-semibold">
+                <Clock className="h-4 w-4 shrink-0 text-amber-500" />
+                <span>
+                  {lang === 'en'
+                    ? `Account Status: Pending Admin Approval (${user.email})`
+                    : `অ্যাকাউন্ট স্ট্যাটাস: অ্যাডমিন অনুমোদনের অপেক্ষায় (${user.email})`}
+                </span>
+              </div>
+              {hasPendingTrialOrLogin && (
+                <span className="rounded-md bg-amber-500/20 px-2 py-0.5 text-[11px] font-bold text-amber-800 dark:text-amber-200">
+                  {lang === 'en' ? 'Request Sent to Admin' : 'অ্যাডমিনে রিকোয়েস্ট গেছে'}
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Chrome Extension Access Pass Unlock Form */}
+          {isExtensionMode && (
+            <div className="mt-5 pt-5 border-t border-slate-200 dark:border-slate-800 space-y-4">
+              <form onSubmit={handleVerifyExtPass} className="space-y-3">
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-200">
+                  {lang === 'en'
+                    ? 'Paste Extension Access Pass (from Web Portal → Settings → Subscription)'
+                    : 'Extension Access Pass বসান (ওয়েব পোর্টাল → Settings → Subscription থেকে কপি করুন)'}
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={extPassInput}
+                    onChange={(e) => setExtPassInput(e.target.value)}
+                    placeholder="SMPPASS.eyJ..."
+                    className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] px-3 py-2.5 text-xs font-mono text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={verifyingExtPass || !extPassInput.trim()}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2.5 text-xs font-bold text-white cursor-pointer whitespace-nowrap"
+                  >
+                    <ShieldCheck className="h-4 w-4" />
+                    <span>
+                      {verifyingExtPass
+                        ? lang === 'en'
+                          ? 'Verifying...'
+                          : 'যাচাই হচ্ছে...'
+                        : lang === 'en'
+                        ? 'Unlock Extension'
+                        : 'এক্সটেনশন আনলক করুন'}
+                    </span>
+                  </button>
+                </div>
+                {extPassError && (
+                  <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                    {extPassError}
+                  </p>
+                )}
+              </form>
+
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                <a
+                  href={portalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 px-3.5 py-2 text-xs font-bold text-white"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>
+                    {lang === 'en'
+                      ? 'Open Web Portal to Sign In / Subscribe'
+                      : 'লগইন / সাবস্ক্রাইব করতে ওয়েব পোর্টাল খুলুন'}
+                  </span>
+                </a>
+                <a
+                  href={`https://wa.me/${waIntl}?text=${waMessage}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3.5 py-2 text-xs font-bold text-emerald-700 dark:text-emerald-300"
+                >
+                  <MessageCircle className="h-3.5 w-3.5" />
+                  <span>
+                    {lang === 'en'
+                      ? `WhatsApp: ${config.whatsappNumber}`
+                      : `হোয়াটসঅ্যাপ: ${config.whatsappNumber}`}
+                  </span>
+                </a>
+              </div>
+            </div>
+          )}
+
+          {/* Web App Google Sign-In CTA when not logged in */}
+          {!isExtensionMode && !user && (
+            <div className="mt-5 pt-5 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <button
+                  type="button"
+                  onClick={handleGoogleLogin}
+                  disabled={signingIn}
+                  className="inline-flex items-center justify-center gap-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 disabled:opacity-60 px-5 py-3 text-sm font-bold text-white dark:text-slate-950 shadow-md shadow-emerald-600/20 cursor-pointer"
+                >
+                  <LogIn className="h-4 w-4" />
+                  <span>
+                    {signingIn
+                      ? lang === 'en'
+                        ? 'Signing in with Google...'
+                        : 'Google লগইন হচ্ছে...'
+                      : lang === 'en'
+                      ? 'Continue with Google'
+                      : 'Google দিয়ে লগইন করুন'}
+                  </span>
+                </button>
+                {authError && (
+                  <p className="text-xs font-semibold text-rose-600 dark:text-rose-400 mt-1.5">
+                    {authError}
+                  </p>
+                )}
+              </div>
+
+              <a
+                href={`https://wa.me/${waIntl}?text=${waMessage}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-4 py-2.5 text-xs font-bold text-emerald-700 dark:text-emerald-300"
+              >
+                <MessageCircle className="h-4 w-4" />
+                <span>
+                  {lang === 'en'
+                    ? `Contact Admin (${config.whatsappNumber})`
+                    : `অ্যাডমিন হোয়াটসঅ্যাপ (${config.whatsappNumber})`}
+                </span>
+              </a>
+            </div>
+          )}
+        </section>
+
+        {/* Pre-Approval User Panel Switcher: Subscription/Approval vs Live Demo Test */}
+        {!isSuspended && (
+          <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-2">
+            <button
+              type="button"
+              onClick={() => setGateTab('subscription')}
+              className={`flex-1 sm:flex-none inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition-colors cursor-pointer ${
+                gateTab === 'subscription'
+                  ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950 shadow-sm'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <ShieldCheck className="h-4 w-4" />
+              <span>
+                {lang === 'en' ? 'Subscription & Approval' : 'সাবস্ক্রিপশন ও অনুমোদন'}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setGateTab('demo')}
+              className={`flex-1 sm:flex-none inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition-colors cursor-pointer ${
+                gateTab === 'demo'
+                  ? 'bg-violet-600 text-white shadow-sm'
+                  : 'text-violet-700 dark:text-violet-300 bg-violet-500/10 hover:bg-violet-500/15'
+              }`}
+            >
+              <PlayCircle className="h-4 w-4" />
+              <span>{lang === 'en' ? 'Demo Test Preview' : 'ডেমো টেস্ট দেখুন'}</span>
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase ${
+                  gateTab === 'demo'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-violet-600 text-white'
+                }`}
+              >
+                {lang === 'en' ? 'Free' : 'ফ্রি'}
+              </span>
+            </button>
+          </div>
+        )}
+
+        {gateTab === 'demo' && !isSuspended ? (
+          <PreApprovalDemoSandbox
+            lang={lang}
+            onBackToApproval={() => setGateTab('subscription')}
+          />
+        ) : (
+          <>
+        {/* Experimental Trial Access Card (Self-Claim when enabled by Admin, OR Request Trial from Admin) */}
+        {!isExtensionMode && user && !isSuspended && (
+          <section className="rounded-2xl border border-indigo-500/30 bg-indigo-500/[0.06] dark:bg-indigo-500/[0.08] p-5 space-y-3.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-600 dark:text-indigo-400">
+                  <FlaskConical className="h-5 w-5" />
+                </div>
+                <div className="space-y-0.5">
+                  <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-50 flex items-center gap-2">
+                    <span>
+                      {lang === 'en'
+                        ? 'Experimental Trial Access (Test All Features)'
+                        : 'পরীক্ষামূলক ট্রায়াল অ্যাক্সেস (সকল ফিচার টেস্ট করুন)'}
+                    </span>
+                  </h2>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {canSelfClaimTrial
+                      ? lang === 'en'
+                        ? `Admin has enabled a 1-time free experimental trial for ${formatDurationLabel(config.trialDurationValue, config.trialDurationUnit, 'en')}. Start now to test all features — access locks automatically when time ends.`
+                        : `অ্যাডমিন নতুন ইউজারদের জন্য ${formatDurationLabel(config.trialDurationValue, config.trialDurationUnit, 'bn')}-এর ফ্রি পরীক্ষামূলক ট্রায়াল চালু রেখেছেন। মেয়াদ শেষ হলে স্বয়ংক্রিয়ভাবে লক হয়ে যাবে।`
+                      : lang === 'en'
+                      ? 'Want to try all features experimentally? Send a trial request to Admin below — once Admin approves, you will be able to access them.'
+                      : 'সকল ফিচার পরীক্ষামূলকভাবে দেখতে চান? নিচে থেকে অ্যাডমিনের কাছে ট্রায়াল রিকোয়েস্ট পাঠান — অ্যাডমিন অনুমোদন দিলে আপনি এক্সিস করতে পারবেন।'}
+                  </p>
+                </div>
+              </div>
+
+              {canSelfClaimTrial && (
+                <button
+                  type="button"
+                  disabled={trialBusy}
+                  onClick={() => void handleClaimSelfTrial()}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2.5 text-xs font-bold text-white shadow-sm cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Timer className="h-4 w-4" />
+                  <span>
+                    {trialBusy
+                      ? lang === 'en'
+                        ? 'Activating Trial...'
+                        : 'ট্রায়াল চালু হচ্ছে...'
+                      : lang === 'en'
+                      ? `Start Free ${formatDurationLabel(config.trialDurationValue, config.trialDurationUnit, 'en')} Trial`
+                      : `ফ্রি ট্রায়াল চালু করুন (${formatDurationLabel(config.trialDurationValue, config.trialDurationUnit, 'bn')})`}
+                  </span>
+                </button>
+              )}
+            </div>
+
+            {!canSelfClaimTrial && (
+              <form
+                onSubmit={handleRequestTrialFromAdmin}
+                className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 pt-1"
+              >
+                <input
+                  type="tel"
+                  maxLength={30}
+                  value={trialPhone}
+                  onChange={(e) => setTrialPhone(e.target.value)}
+                  placeholder={lang === 'en' ? 'Phone / WhatsApp (optional)' : 'ফোন / হোয়াটসঅ্যাপ (ঐচ্ছিক)'}
+                  className="sm:col-span-3 rounded-lg border border-indigo-300/60 dark:border-indigo-700/60 bg-white dark:bg-[#08101C] px-3 py-2 text-xs font-mono"
+                />
+                <input
+                  type="text"
+                  maxLength={200}
+                  value={trialNote}
+                  onChange={(e) => setTrialNote(e.target.value)}
+                  placeholder={
+                    lang === 'en'
+                      ? 'Desired trial time (e.g. 2 hours or 2 days for testing)'
+                      : 'কত সময়ের ট্রায়াল চান (যেমন: ২ ঘণ্টা বা ২ দিন টেস্ট করতে চাই)'
+                  }
+                  className="sm:col-span-6 rounded-lg border border-indigo-300/60 dark:border-indigo-700/60 bg-white dark:bg-[#08101C] px-3 py-2 text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={trialBusy}
+                  className="sm:col-span-3 inline-flex items-center justify-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-3.5 py-2 text-xs font-bold text-white cursor-pointer whitespace-nowrap"
+                >
+                  <Timer className="h-3.5 w-3.5" />
+                  <span>
+                    {trialBusy
+                      ? lang === 'en'
+                        ? 'Sending...'
+                        : 'পাঠানো হচ্ছে...'
+                      : lang === 'en'
+                      ? 'Request Trial Access'
+                      : 'ট্রায়াল রিকোয়েস্ট পাঠান'}
+                  </span>
+                </button>
+              </form>
+            )}
+
+            {trialFeedback && (
+              <div
+                className={`rounded-lg px-3 py-2 text-xs font-semibold ${
+                  trialFeedback.type === 'ok'
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                    : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30'
+                }`}
+              >
+                {trialFeedback.text}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Dynamic Subscription Packages Grid (Fully Managed by Admin) */}
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+              {lang === 'en' ? 'Available Packages' : 'সাবস্ক্রিপশন প্যাকেজসমূহ'}
+            </h2>
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              {lang === 'en'
+                ? '1 PC · 1 Browser · 1 Tab default (Multi-Browser / Multi-Tab by Admin permission)'
+                : 'সাধারণত ১ পিসি · ১ ব্রাউজার · ১ ট্যাব (মাল্টি-ব্রাউজার/ট্যাব অ্যাডমিন পারমিশনে)'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {visiblePackages.map((pkg) => {
+              const active = selectedPkg?.id === pkg.id;
+              const badge = lang === 'en' ? pkg.badgeEn : pkg.badgeBn || pkg.badgeEn;
+              const features = lang === 'en' ? pkg.featuresEn : pkg.featuresBn || pkg.featuresEn;
+              return (
+                <button
+                  key={pkg.id}
+                  type="button"
+                  onClick={() => setSelectedPlanId(pkg.id)}
+                  className={`relative text-left rounded-2xl border p-4 sm:p-5 transition-all cursor-pointer flex flex-col justify-between gap-3 ${
+                    active
+                      ? 'border-emerald-500 bg-emerald-500/[0.07] dark:bg-emerald-500/[0.09] ring-2 ring-emerald-500/30'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] hover:border-slate-300 dark:hover:border-slate-700'
+                  }`}
+                >
+                  <div>
+                    {badge && (
+                      <span className="absolute top-3 right-3 inline-flex items-center gap-1 rounded-md bg-emerald-600 dark:bg-emerald-500 px-2 py-0.5 text-[10px] font-bold text-white dark:text-slate-950">
+                        <Sparkles className="h-3 w-3" />
+                        {badge}
+                      </span>
+                    )}
+                    <div className="text-sm font-bold text-slate-900 dark:text-slate-50 pr-16">
+                      {lang === 'en' ? pkg.nameEn : pkg.nameBn || pkg.nameEn}
+                    </div>
+                    <div className="mt-2 flex items-baseline gap-1">
+                      <span className="text-2xl font-extrabold tabular-nums text-slate-900 dark:text-white">
+                        ৳{pkg.priceBdt.toLocaleString()}
+                      </span>
+                      <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                        BDT · {pkg.durationDays} {lang === 'en' ? 'days' : 'দিন'}
+                      </span>
+                    </div>
+                    {features && (
+                      <p className="mt-2 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                        {features}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-200/70 dark:border-slate-800/80 text-[11px] font-semibold">
+                    <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 dark:bg-slate-800/80 px-2 py-0.5 text-slate-700 dark:text-slate-300">
+                      <Laptop className="h-3 w-3 text-sky-500" />
+                      {pkg.maxBrowsers} {lang === 'en' ? (pkg.maxBrowsers === 1 ? 'Browser' : 'Browsers') : 'ব্রাউজার'}
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 dark:bg-slate-800/80 px-2 py-0.5 text-slate-700 dark:text-slate-300">
+                      <Layers className="h-3 w-3 text-emerald-500" />
+                      {pkg.maxTabs} {lang === 'en' ? (pkg.maxTabs === 1 ? 'Tab' : 'Tabs') : 'ট্যাব'}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Signed-in Web User Activation Panel (Payment Request OR Redeem License Key) */}
+        {!isExtensionMode && user && !isSuspended && selectedPkg && (
+          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 sm:p-6 space-y-5">
+            {/* Switch between Payment Request & License Key */}
+            <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-4">
+              <button
+                type="button"
+                onClick={() => setActiveMode('subscribe')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold cursor-pointer transition-colors ${
+                  activeMode === 'subscribe'
+                    ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
+                    : 'bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <Send className="h-3.5 w-3.5" />
+                <span>
+                  {lang === 'en'
+                    ? 'Request Subscription (bKash / Nagad)'
+                    : 'সাবস্ক্রিপশন রিকোয়েস্ট (বিকাশ / নগদ)'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveMode('license')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold cursor-pointer transition-colors ${
+                  activeMode === 'license'
+                    ? 'bg-sky-600 text-white dark:bg-sky-500 dark:text-slate-950'
+                    : 'bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>{lang === 'en' ? 'Redeem License Key' : 'লাইসেন্স কী ব্যবহার করুন'}</span>
+              </button>
+            </div>
+
+            {activeMode === 'subscribe' ? (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                {/* Payment Instructions */}
+                <div className="lg:col-span-5 space-y-3 rounded-xl border border-slate-200/90 dark:border-slate-800 bg-slate-50/80 dark:bg-[#08101C] p-4">
+                  <div className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                    {lang === 'en' ? 'Step 1 · Send Payment' : 'ধাপ ১ · পেমেন্ট পাঠান'}
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {lang === 'en' ? config.supportNoticeEn : config.supportNoticeBn}
+                  </p>
+
+                  <div className="space-y-2 pt-1">
+                    {config.bkashNumber && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] px-3 py-2">
+                        <div>
+                          <div className="text-[10px] font-bold uppercase text-pink-600 dark:text-pink-400">
+                            bKash
+                          </div>
+                          <div className="text-sm font-mono font-bold tabular-nums">
+                            {config.bkashNumber}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText(config.bkashNumber, 'bkash')}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          <Copy className="h-3 w-3" />
+                          <span>
+                            {copiedLabel === 'bkash'
+                              ? lang === 'en'
+                                ? 'Copied'
+                                : 'কপি হয়েছে'
+                              : lang === 'en'
+                              ? 'Copy'
+                              : 'কপি'}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+
+                    {config.nagadNumber && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] px-3 py-2">
+                        <div>
+                          <div className="text-[10px] font-bold uppercase text-orange-600 dark:text-orange-400">
+                            Nagad
+                          </div>
+                          <div className="text-sm font-mono font-bold tabular-nums">
+                            {config.nagadNumber}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText(config.nagadNumber, 'nagad')}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          <Copy className="h-3 w-3" />
+                          <span>
+                            {copiedLabel === 'nagad'
+                              ? lang === 'en'
+                                ? 'Copied'
+                                : 'কপি হয়েছে'
+                              : lang === 'en'
+                              ? 'Copy'
+                              : 'কপি'}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="pt-2">
+                    <a
+                      href={`https://wa.me/${waIntl}?text=${waMessage}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600/15 hover:bg-emerald-600/25 border border-emerald-500/40 px-3 py-2 text-xs font-bold text-emerald-700 dark:text-emerald-300"
+                    >
+                      <MessageCircle className="h-4 w-4" />
+                      <span>
+                        {lang === 'en'
+                          ? `Message Admin on WhatsApp (${config.whatsappNumber})`
+                          : `হোয়াটসঅ্যাপে মেসেজ দিন (${config.whatsappNumber})`}
+                      </span>
+                    </a>
+                  </div>
+                </div>
+
+                {/* Submission Form */}
+                <form onSubmit={handleSubmitRequest} className="lg:col-span-7 space-y-3.5">
+                  <div className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+                    {lang === 'en'
+                      ? `Step 2 · Submit TrxID (${selectedPkg.nameEn} · ${selectedPkg.durationDays}d · ৳${selectedPkg.priceBdt.toLocaleString()})`
+                      : `ধাপ ২ · পেমেন্ট তথ্য জমা দিন (${selectedPkg.nameBn} · ${selectedPkg.durationDays} দিন · ৳${selectedPkg.priceBdt.toLocaleString()})`}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        {lang === 'en' ? 'Payment Method' : 'পেমেন্ট মাধ্যম'}
+                      </label>
+                      <select
+                        value={paymentMethod}
+                        onChange={(e) => setPaymentMethod(e.target.value as RequestPaymentMethod)}
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] px-3 py-2 text-xs font-semibold"
+                      >
+                        <option value="bkash">bKash</option>
+                        <option value="nagad">Nagad</option>
+                        <option value="rocket">Rocket</option>
+                        <option value="bank">Bank Transfer</option>
+                        <option value="other">Other</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        {lang === 'en' ? 'Sender Phone / WhatsApp' : 'প্রেরকের ফোন / হোয়াটসঅ্যাপ'}
+                      </label>
+                      <input
+                        type="tel"
+                        required
+                        minLength={6}
+                        maxLength={30}
+                        value={phone}
+                        onChange={(e) => setPhone(e.target.value)}
+                        placeholder="01XXXXXXXXX"
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] px-3 py-2 text-xs font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      {lang === 'en' ? 'Transaction ID (TrxID)' : 'ট্রানজ্যাকশন আইডি (TrxID)'}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      maxLength={80}
+                      value={transactionId}
+                      onChange={(e) => setTransactionId(e.target.value)}
+                      placeholder={lang === 'en' ? 'e.g. BKA9X72Q1M' : 'যেমন: BKA9X72Q1M'}
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] px-3 py-2 text-xs font-mono uppercase"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      {lang === 'en' ? 'Note (Optional)' : 'নোট (ঐচ্ছিক)'}
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={300}
+                      value={note}
+                      onChange={(e) => setNote(e.target.value)}
+                      placeholder={
+                        lang === 'en'
+                          ? 'Mention if you also need Multi-Browser or Multi-Tab permission'
+                          : 'একাধিক ব্রাউজার বা ট্যাবের প্রয়োজন থাকলে এখানে লিখুন'
+                      }
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] px-3 py-2 text-xs"
+                    />
+                  </div>
+
+                  {reqFeedback && (
+                    <div
+                      className={`rounded-lg px-3 py-2 text-xs font-semibold ${
+                        reqFeedback.type === 'ok'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                          : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30'
+                      }`}
+                    >
+                      {reqFeedback.text}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={submittingReq}
+                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 disabled:opacity-50 px-5 py-2.5 text-xs font-bold text-white dark:text-slate-950 cursor-pointer"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    <span>
+                      {submittingReq
+                        ? lang === 'en'
+                          ? 'Submitting...'
+                          : 'জমা হচ্ছে...'
+                        : lang === 'en'
+                        ? 'Submit Subscription Request'
+                        : 'সাবস্ক্রিপশন রিকোয়েস্ট জমা দিন'}
+                    </span>
+                  </button>
+                </form>
+              </div>
+            ) : (
+              /* Redeem License Key Form */
+              <form onSubmit={handleRedeemKey} className="max-w-lg space-y-3.5">
+                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  {lang === 'en'
+                    ? 'Already received a Subscription License Key from Admin? Enter it below to unlock instant access.'
+                    : 'অ্যাডমিনের কাছ থেকে লাইসেন্স কী পেয়ে থাকলে নিচে বসিয়ে সাথে সাথে অ্যাক্সেস চালু করুন।'}
+                </p>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    required
+                    value={licenseInput}
+                    onChange={(e) => setLicenseInput(normalizeLicenseKeyInput(e.target.value))}
+                    placeholder="SMP-XXXX-XXXX-XXXX"
+                    className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] px-3.5 py-2.5 text-sm font-mono font-bold tracking-wider uppercase focus:border-sky-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={redeeming || licenseInput.length < 8}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 px-5 py-2.5 text-xs font-bold text-white cursor-pointer whitespace-nowrap"
+                  >
+                    <KeyRound className="h-4 w-4" />
+                    <span>
+                      {redeeming
+                        ? lang === 'en'
+                          ? 'Activating...'
+                          : 'চালু হচ্ছে...'
+                        : lang === 'en'
+                        ? 'Activate Key'
+                        : 'কী অ্যাক্টিভেট করুন'}
+                    </span>
+                  </button>
+                </div>
+                {keyFeedback && (
+                  <div
+                    className={`rounded-lg px-3 py-2 text-xs font-semibold ${
+                      keyFeedback.type === 'ok'
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30'
+                    }`}
+                  >
+                    {keyFeedback.text}
+                  </div>
+                )}
+              </form>
+            )}
+
+            {/* User's Submitted Requests History */}
+            {(myRequests.length > 0 || loadingRequests) && (
+              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                <div className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                  {lang === 'en' ? 'Your Recent Requests' : 'আপনার সাম্প্রতিক রিকোয়েস্টসমূহ'}
+                </div>
+                <div className="space-y-2">
+                  {myRequests.map((reqItem) => (
+                    <div
+                      key={reqItem.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#08101C] px-3 py-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                            reqItem.requestType === 'login_approval'
+                              ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                              : reqItem.requestType === 'trial_request'
+                              ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                              : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          }`}
+                        >
+                          {reqItem.requestType === 'login_approval'
+                            ? lang === 'en'
+                              ? 'Login Approval'
+                              : 'লগইন অনুমোদন'
+                            : reqItem.requestType === 'trial_request'
+                            ? lang === 'en'
+                              ? 'Trial Request'
+                              : 'ট্রায়াল রিকোয়েস্ট'
+                            : lang === 'en'
+                            ? 'Payment'
+                            : 'পেমেন্ট'}
+                        </span>
+                        <span className="font-bold">{reqItem.planName || reqItem.planId}</span>
+                        {reqItem.requestType !== 'login_approval' &&
+                          reqItem.requestType !== 'trial_request' && (
+                            <>
+                              <span className="font-mono text-slate-500">
+                                {reqItem.paymentMethod.toUpperCase()} · {reqItem.transactionId}
+                              </span>
+                              <span className="font-mono font-semibold tabular-nums">
+                                ৳{reqItem.amountBdt.toLocaleString()}
+                              </span>
+                            </>
+                          )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {reqItem.adminNote && (
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {reqItem.adminNote}
+                          </span>
+                        )}
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-bold ${
+                            reqItem.status === 'approved'
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : reqItem.status === 'rejected'
+                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                              : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                          }`}
+                        >
+                          {reqItem.status === 'approved' ? (
+                            <CheckCircle2 className="h-3 w-3" />
+                          ) : reqItem.status === 'rejected' ? (
+                            <XCircle className="h-3 w-3" />
+                          ) : (
+                            <Clock className="h-3 w-3" />
+                          )}
+                          <span>
+                            {reqItem.status === 'approved'
+                              ? lang === 'en'
+                                ? 'Approved'
+                                : 'অনুমোদিত'
+                              : reqItem.status === 'rejected'
+                              ? lang === 'en'
+                                ? 'Rejected'
+                                : 'বাতিল'
+                              : lang === 'en'
+                              ? 'Pending Review'
+                              : 'যাচাই চলছে'}
+                          </span>
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+          </>
+        )}
+      </main>
+
+      {/* Footer */}
+      <footer className="border-t border-slate-200 dark:border-slate-800/80 py-4 px-4 text-center text-xs text-slate-500 dark:text-slate-400">
+        {lang === 'en' ? 'Developer:' : 'ডেভেলপার:'} মোঃ মনিরুজ্জামান রাসেল · 017rasel@gmail.com ·
+        WhatsApp: 01740610375
+      </footer>
+    </div>
+  );
+}

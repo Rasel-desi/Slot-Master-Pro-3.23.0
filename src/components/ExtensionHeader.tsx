@@ -1,5 +1,7 @@
 import {
   ArrowUpCircle,
+  Crown,
+  LogOut,
   Moon,
   Power,
   Sun,
@@ -10,10 +12,11 @@ import {
   Settings,
   type LucideIcon,
 } from 'lucide-react';
+import {motion, useReducedMotion} from 'motion/react';
 import {COPY} from '../data/i18n';
 import type {ActiveTab, Language, ProfileSettings, ThemeMode} from '../types';
 import {usePWAInstall} from '../hooks/usePWAInstall';
-import {useState, type WheelEvent} from 'react';
+import {useState} from 'react';
 import extensionIconUrl from '../assets/images/ivac_extension_icon_1797159605518.jpg';
 
 interface ExtensionHeaderProps {
@@ -30,6 +33,21 @@ interface ExtensionHeaderProps {
   onToggleAppEnabled: () => void;
   updateAvailable?: boolean;
   onOpenExtensionUpdater?: () => void;
+  isAdmin?: boolean;
+  isExtensionMode?: boolean;
+  pendingRequestCount?: number;
+  userEmail?: string;
+  onSignOut?: () => void;
+}
+
+interface NavItemSpec {
+  id: ActiveTab;
+  label: string;
+  compactLabel?: string;
+  icon: LucideIcon;
+  idleIconColor: string;
+  activeBg: string;
+  activeGlow: string;
 }
 
 export function ExtensionHeader({
@@ -46,42 +64,98 @@ export function ExtensionHeader({
   onToggleAppEnabled,
   updateAvailable = false,
   onOpenExtensionUpdater,
+  isAdmin = false,
+  isExtensionMode = false,
+  pendingRequestCount = 0,
+  userEmail = '',
+  onSignOut,
 }: ExtensionHeaderProps) {
   const t = COPY[lang];
+  const prefersReducedMotion = useReducedMotion();
   const {isInstallable, isInstalled, isIOS, install} = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const showInstallBtn = !isInstalled && (isInstallable || isIOS);
   const showUtilityBar = activeTab === 'run' || showInstallBtn;
 
-  const navItems: {
-    id: ActiveTab;
-    label: string;
-    icon: LucideIcon;
-    iconColor: string;
-  }[] = [
-    {id: 'run', label: t.navRun, icon: PlayCircle, iconColor: 'text-emerald-500 dark:text-emerald-400'},
-    {id: 'profiles', label: t.navProfiles, icon: Users, iconColor: 'text-cyan-600 dark:text-cyan-400'},
-    {id: 'vault', label: t.navVault, icon: ShieldCheck, iconColor: 'text-sky-600 dark:text-sky-400'},
-    {id: 'settings', label: t.navSettings, icon: Settings, iconColor: 'text-teal-600 dark:text-teal-400'},
+  const navIndicatorTransition = prefersReducedMotion
+    ? {duration: 0.12}
+    : {type: 'spring' as const, stiffness: 460, damping: 34};
+
+  const navItems: NavItemSpec[] = [
+    {
+      id: 'subscription',
+      label: isAdmin
+        ? lang === 'en'
+          ? 'Admin Dashboard'
+          : 'অ্যাডমিন ড্যাশবোর্ড'
+        : lang === 'en'
+        ? 'My Subscription'
+        : 'আমার সাবস্ক্রিপশন',
+      compactLabel: isAdmin
+        ? lang === 'en'
+          ? 'Admin'
+          : 'অ্যাডমিন'
+        : lang === 'en'
+        ? 'Plan'
+        : 'সাবস্ক্রাইব',
+      icon: Crown,
+      idleIconColor: 'text-amber-600 dark:text-amber-400',
+      activeBg:
+        'bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 dark:from-amber-400 dark:via-yellow-400 dark:to-orange-400',
+      activeGlow: 'shadow-md shadow-amber-500/25 dark:shadow-amber-400/20',
+    },
+    {
+      id: 'run',
+      label: t.navRun,
+      icon: PlayCircle,
+      idleIconColor: 'text-emerald-600 dark:text-emerald-400',
+      activeBg:
+        'bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-500 dark:from-emerald-500 dark:via-teal-400 dark:to-emerald-400',
+      activeGlow: 'shadow-md shadow-emerald-600/25 dark:shadow-emerald-500/20',
+    },
+    {
+      id: 'profiles',
+      label: t.navProfiles,
+      icon: Users,
+      idleIconColor: 'text-cyan-600 dark:text-cyan-400',
+      activeBg:
+        'bg-gradient-to-r from-cyan-600 via-sky-500 to-blue-500 dark:from-cyan-400 dark:via-sky-400 dark:to-blue-400',
+      activeGlow: 'shadow-md shadow-cyan-600/25 dark:shadow-cyan-500/20',
+    },
+    {
+      id: 'vault',
+      label: t.navVault,
+      icon: ShieldCheck,
+      idleIconColor: 'text-indigo-600 dark:text-indigo-400',
+      activeBg:
+        'bg-gradient-to-r from-indigo-600 via-blue-600 to-sky-500 dark:from-indigo-400 dark:via-sky-400 dark:to-cyan-400',
+      activeGlow: 'shadow-md shadow-indigo-600/25 dark:shadow-indigo-500/20',
+    },
+    {
+      id: 'settings',
+      label: t.navSettings,
+      icon: Settings,
+      idleIconColor: 'text-teal-600 dark:text-teal-400',
+      activeBg:
+        'bg-gradient-to-r from-slate-800 via-slate-700 to-teal-700 dark:from-teal-400 dark:via-emerald-400 dark:to-cyan-400',
+      activeGlow: 'shadow-md shadow-slate-700/20 dark:shadow-teal-500/20',
+    },
   ];
 
-  const handleNavWheel = (e: WheelEvent<HTMLElement>) => {
-    const el = e.currentTarget;
-    if (el.scrollWidth > el.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-      el.scrollLeft += e.deltaY;
-    }
-  };
+  const isNavItemActive = (id: ActiveTab) =>
+    activeTab === id ||
+    (id === 'settings' && (activeTab === 'extension' || activeTab === 'android'));
 
   return (
     <>
       {/* 3-Zone Top Bar */}
       <header className="sticky top-0 z-30 bg-white/95 dark:bg-[#070E17]/95 backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-2.5 md:gap-3 lg:gap-5 px-4 md:px-6 h-16">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 sm:gap-3 md:gap-4 lg:gap-6 px-3 sm:px-4 md:px-6 h-14 lg:h-16">
           {/* Zone 1: Brand Title */}
           <button
             type="button"
             onClick={() => onTabChange('run')}
-            className="flex items-center gap-2 text-left min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-lg cursor-pointer"
+            className="flex items-center gap-2 sm:gap-2.5 text-left min-w-0 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-lg cursor-pointer touch-manipulation"
           >
             <img
               src={extensionIconUrl}
@@ -94,16 +168,13 @@ export function ExtensionHeader({
             </span>
           </button>
 
-          {/* Zone 2: Rounded Animated Multi-Color Border Navigation Rail */}
+          {/* Zone 2: Desktop 5-Menu Dock with Nested Radius Geometry & Spring Active Indicator */}
           <nav
             aria-label={lang === 'en' ? 'Primary navigation' : 'প্রধান মেনু'}
-            onWheel={handleNavWheel}
-            className="hidden lg:flex items-center gap-1.5 min-w-0 max-w-full overflow-x-auto nav-menu-scrollbar rounded-full bg-slate-100/85 dark:bg-[#0B1524]/90 p-1.5 nav-rail-animated shadow-xs"
+            className="hidden lg:flex items-center gap-1 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-slate-100/90 dark:bg-[#0B1524] p-1.5 shadow-inner shadow-slate-900/[0.03] dark:shadow-black/30"
           >
             {navItems.map((item) => {
-              const active =
-                activeTab === item.id ||
-                (item.id === 'settings' && (activeTab === 'extension' || activeTab === 'android'));
+              const active = isNavItemActive(item.id);
               const Icon = item.icon;
               return (
                 <button
@@ -111,24 +182,50 @@ export function ExtensionHeader({
                   type="button"
                   onClick={() => onTabChange(item.id)}
                   aria-current={active ? 'page' : undefined}
-                  className={`nav-item-animated group inline-flex items-center gap-1.5 rounded-full px-3 xl:px-3.5 py-1.5 text-xs xl:text-[13px] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
+                  className={`relative group inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-[10px] px-3 xl:px-3.5 py-2 text-[12.5px] xl:text-[13px] whitespace-nowrap shrink-0 cursor-pointer select-none touch-manipulation transition-[color,background-color,transform] duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-1 focus-visible:ring-offset-slate-100 dark:focus-visible:ring-offset-[#0B1524] ${
                     active
-                      ? 'nav-item-active bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 dark:from-emerald-400 dark:via-teal-400 dark:to-cyan-400 text-white dark:text-slate-950 font-bold'
-                      : 'bg-white/75 dark:bg-[#0B1626]/85 text-slate-700 dark:text-slate-200 font-medium hover:bg-emerald-50 dark:hover:bg-emerald-500/20 hover:text-emerald-950 dark:hover:text-white'
+                      ? 'text-white dark:text-slate-950 font-bold'
+                      : 'text-slate-600 dark:text-slate-300 font-semibold hover:text-slate-950 dark:hover:text-white hover:bg-white/80 dark:hover:bg-white/[0.06]'
                   }`}
                 >
+                  {active && (
+                    <motion.span
+                      layoutId="header-active-nav-desktop"
+                      transition={navIndicatorTransition}
+                      className={`absolute inset-0 rounded-[10px] ring-1 ring-inset ring-white/25 dark:ring-white/15 ${item.activeBg} ${item.activeGlow}`}
+                    />
+                  )}
                   <Icon
-                    className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 group-hover:scale-115 ${
-                      active ? 'text-white dark:text-slate-950' : item.iconColor
+                    className={`relative z-10 h-4 w-4 shrink-0 transition-transform duration-150 group-hover:scale-105 ${
+                      active ? 'text-white dark:text-slate-950' : item.idleIconColor
                     }`}
                   />
-                  <span className="leading-none">{item.label}</span>
+                  <span className="relative z-10 leading-none">{item.label}</span>
+                  {item.id === 'subscription' && isAdmin && pendingRequestCount > 0 && (
+                    <span
+                      className={`relative z-10 inline-flex min-w-[18px] h-[18px] items-center justify-center rounded-full px-1 text-[10px] font-extrabold tabular-nums ${
+                        active
+                          ? 'bg-rose-600 text-white'
+                          : 'bg-rose-500 text-white shadow-xs'
+                      }`}
+                    >
+                      {pendingRequestCount > 99 ? '99+' : pendingRequestCount}
+                    </span>
+                  )}
+                  {item.id === 'settings' && updateAvailable && (
+                    <span
+                      className={`relative z-10 h-1.5 w-1.5 rounded-full ${
+                        active ? 'bg-amber-200 dark:bg-slate-950' : 'bg-amber-500'
+                      }`}
+                      aria-hidden="true"
+                    />
+                  )}
                 </button>
               );
             })}
           </nav>
 
-          {/* Zone 3: Update Badge (when available) + App ON/OFF Switch + Language (EN/বাং) + Theme Toggle */}
+          {/* Zone 3: Update Action (when available) + App ON/OFF Switch + Language (EN/বাং) + Theme Toggle */}
           <div className="flex items-center gap-1.5 shrink-0">
             {updateAvailable && onOpenExtensionUpdater && (
               <button
@@ -139,10 +236,12 @@ export function ExtensionHeader({
                     ? 'New extension update available — click to update'
                     : 'নতুন এক্সটেনশন আপডেট পাওয়া গেছে — আপডেট করতে ক্লিক করুন'
                 }
-                className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 px-2 text-[11px] font-bold text-amber-700 dark:text-amber-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex h-9 sm:h-8 items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 px-2 text-[11px] font-bold text-amber-700 dark:text-amber-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
               >
                 <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
-                <span>{lang === 'en' ? 'Update' : 'আপডেট'}</span>
+                <span className="hidden sm:inline">
+                  {lang === 'en' ? 'Update' : 'আপডেট'}
+                </span>
               </button>
             )}
             <button
@@ -164,7 +263,7 @@ export function ExtensionHeader({
                   ? 'Application is OFF — click to turn ON'
                   : 'এ্যাপ্লিকেশন বন্ধ আছে — চালু করতে ক্লিক করুন'
               }
-              className={`group inline-flex h-8 items-center gap-1.5 rounded-lg border px-2 text-[11px] font-semibold whitespace-nowrap transition-all duration-150 active:scale-[0.97] cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
+              className={`group inline-flex h-9 sm:h-8 items-center gap-1.5 rounded-lg border px-2 text-[11px] font-semibold whitespace-nowrap transition-all duration-150 active:scale-[0.97] cursor-pointer shrink-0 touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
                 appEnabled
                   ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15 shadow-xs shadow-emerald-500/10'
                   : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/15 shadow-xs shadow-rose-500/10'
@@ -197,12 +296,12 @@ export function ExtensionHeader({
             <div
               role="group"
               aria-label={lang === 'en' ? 'Language selector' : 'ভাষা নির্বাচন'}
-              className="inline-flex h-8 items-center rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0F1B2B] p-0.5 shrink-0"
+              className="inline-flex h-9 sm:h-8 items-center rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0F1B2B] p-0.5 shrink-0"
             >
               <button
                 type="button"
                 onClick={() => onLangChange('en')}
-                className={`h-full px-2 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                className={`h-full px-2 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer touch-manipulation ${
                   lang === 'en'
                     ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
@@ -213,7 +312,7 @@ export function ExtensionHeader({
               <button
                 type="button"
                 onClick={() => onLangChange('bn')}
-                className={`h-full px-2 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                className={`h-full px-2 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer touch-manipulation ${
                   lang === 'bn'
                     ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
@@ -229,7 +328,7 @@ export function ExtensionHeader({
               onClick={onThemeToggle}
               title={theme === 'dark' ? t.lightMode : t.darkMode}
               aria-label={theme === 'dark' ? t.lightMode : t.darkMode}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0F1B2B] px-2 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+              className="inline-flex h-9 w-9 sm:h-8 sm:w-auto items-center justify-center gap-1.5 rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0F1B2B] sm:px-2 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
             >
               {theme === 'dark' ? (
                 <Sun className="h-3.5 w-3.5 text-amber-400 shrink-0" />
@@ -240,45 +339,131 @@ export function ExtensionHeader({
                 {theme === 'dark' ? t.lightMode : t.darkMode}
               </span>
             </button>
+
+            {/* Fixed Top-Right Logout Button (Always in the same exact spot on every panel) */}
+            {onSignOut && (
+              <button
+                type="button"
+                onClick={onSignOut}
+                title={
+                  isExtensionMode
+                    ? lang === 'en'
+                      ? `Lock Extension (${userEmail || 'Active'})`
+                      : `এক্সটেনশন লক করুন (${userEmail || 'চালু'})`
+                    : lang === 'en'
+                    ? `Sign Out (${userEmail || 'Account'})`
+                    : `লগআউট (${userEmail || 'অ্যাকাউন্ট'})`
+                }
+                aria-label={
+                  isExtensionMode
+                    ? lang === 'en'
+                      ? 'Lock Extension'
+                      : 'এক্সটেনশন লক করুন'
+                    : lang === 'en'
+                    ? 'Sign Out'
+                    : 'লগআউট'
+                }
+                className="inline-flex h-9 sm:h-8 items-center justify-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 text-[11px] font-bold text-rose-700 dark:text-rose-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+              >
+                <LogOut className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline leading-none">
+                  {isExtensionMode
+                    ? lang === 'en'
+                      ? 'Lock'
+                      : 'লক'
+                    : lang === 'en'
+                    ? 'Logout'
+                    : 'লগআউট'}
+                </span>
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Compact & Extension Navigation Row with Visible Horizontal Scrollbar */}
-        <nav
-          aria-label={lang === 'en' ? 'Navigation menu' : 'নেভিগেশন মেনু'}
-          onWheel={handleNavWheel}
-          className="flex lg:hidden items-center justify-start gap-2 overflow-x-scroll nav-menu-scrollbar px-3 pt-2 pb-2 border-t border-slate-100 dark:border-slate-800/70"
-        >
-          {navItems.map((item) => {
-            const active =
-              activeTab === item.id ||
-              (item.id === 'settings' && (activeTab === 'extension' || activeTab === 'android'));
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => onTabChange(item.id)}
-                aria-current={active ? 'page' : undefined}
-                className={`nav-item-animated inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
-                  active
-                    ? 'nav-item-active bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 dark:from-emerald-400 dark:via-teal-400 dark:to-cyan-400 text-white dark:text-slate-950 font-bold'
-                    : 'bg-white/80 dark:bg-[#0B1626]/85 text-slate-700 dark:text-slate-200 font-medium hover:bg-emerald-50 dark:hover:bg-emerald-500/20 hover:text-emerald-950 dark:hover:text-white'
-                }`}
-              >
-                <Icon
-                  className={`h-3.5 w-3.5 shrink-0 ${
-                    active ? 'text-white dark:text-slate-950' : item.iconColor
-                  }`}
-                />
-                <span className="leading-none">{item.label}</span>
-              </button>
-            );
-          })}
-        </nav>
+        {/* Mobile, Tablet & Extension Popup 5-Column Responsive Navigation Dock */}
+        <div className="lg:hidden border-t border-slate-100/90 dark:border-slate-800/70">
+          <div className="mx-auto max-w-7xl px-2.5 sm:px-4 md:px-6 py-2">
+            <nav
+              aria-label={lang === 'en' ? 'Navigation menu' : 'নেভিগেশন মেনু'}
+              className="grid grid-cols-5 gap-1 sm:gap-1.5 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-slate-100/90 dark:bg-[#0B1524] p-1 sm:p-1.5 shadow-inner shadow-slate-900/[0.03] dark:shadow-black/30"
+            >
+              {navItems.map((item) => {
+                const active = isNavItemActive(item.id);
+                const Icon = item.icon;
+                const hasUpdateDot = item.id === 'settings' && updateAvailable;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => onTabChange(item.id)}
+                    aria-current={active ? 'page' : undefined}
+                    className={`relative group flex min-h-[48px] sm:min-h-[44px] flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 rounded-[10px] px-1 sm:px-2.5 py-1.5 sm:py-2 text-[10.5px] sm:text-[12.5px] whitespace-nowrap cursor-pointer select-none touch-manipulation transition-[color,background-color,transform] duration-150 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-1 focus-visible:ring-offset-slate-100 dark:focus-visible:ring-offset-[#0B1524] ${
+                      active
+                        ? 'text-white dark:text-slate-950 font-bold'
+                        : 'text-slate-600 dark:text-slate-300 font-semibold hover:text-slate-950 dark:hover:text-white hover:bg-white/80 dark:hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="header-active-nav-mobile"
+                        transition={navIndicatorTransition}
+                        className={`absolute inset-0 rounded-[10px] ring-1 ring-inset ring-white/25 dark:ring-white/15 ${item.activeBg} ${item.activeGlow}`}
+                      />
+                    )}
+                    <span className="relative z-10 inline-flex items-center justify-center shrink-0">
+                      <Icon
+                        className={`h-[18px] w-[18px] sm:h-4 sm:w-4 shrink-0 transition-transform duration-150 group-hover:scale-105 ${
+                          active ? 'text-white dark:text-slate-950' : item.idleIconColor
+                        }`}
+                      />
+                      {item.id === 'subscription' && isAdmin && pendingRequestCount > 0 && (
+                        <span
+                          className="absolute -top-1.5 -right-2.5 inline-flex min-w-[16px] h-[16px] items-center justify-center rounded-full bg-rose-600 px-1 text-[9px] font-extrabold text-white ring-2 ring-slate-100 dark:ring-[#0B1524] tabular-nums"
+                        >
+                          {pendingRequestCount > 9 ? '9+' : pendingRequestCount}
+                        </span>
+                      )}
+                      {hasUpdateDot && (
+                        <span
+                          className={`sm:hidden absolute -top-0.5 -right-1 h-1.5 w-1.5 rounded-full ring-2 ${
+                            active
+                              ? 'bg-amber-200 ring-slate-800/40 dark:bg-slate-950 dark:ring-teal-300/60'
+                              : 'bg-amber-500 ring-slate-100 dark:ring-[#0B1524]'
+                          }`}
+                          aria-hidden="true"
+                        />
+                      )}
+                    </span>
+                    <span className="relative z-10 leading-tight tracking-[0.01em] truncate max-w-full">
+                      {item.compactLabel ? (
+                        <>
+                          <span className="sm:hidden">{item.compactLabel}</span>
+                          <span className="hidden sm:inline">{item.label}</span>
+                        </>
+                      ) : (
+                        item.label
+                      )}
+                    </span>
+                    {hasUpdateDot && (
+                      <span
+                        className={`hidden sm:inline-block relative z-10 h-1.5 w-1.5 rounded-full shrink-0 ${
+                          active ? 'bg-amber-200 dark:bg-slate-950' : 'bg-amber-500'
+                        }`}
+                        aria-hidden="true"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+        </div>
 
-        {/* Animated multi-color bottom accent line for header */}
-        <div className="h-[1.5px] w-full header-border-flow" aria-hidden="true" />
+        {/* Crisp Subtle Hairline Divider */}
+        <div
+          className="h-px w-full bg-gradient-to-r from-transparent via-slate-300/80 dark:via-slate-700/80 to-transparent"
+          aria-hidden="true"
+        />
       </header>
 
       {/* Workspace Utility Toolbar — only shown when Run profile selector or PWA install is visible */}

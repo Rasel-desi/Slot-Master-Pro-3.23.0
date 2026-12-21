@@ -335,6 +335,52 @@ export async function queryBoundProfileTabs(): Promise<
   });
 }
 
+export interface CapturedCookieResult {
+  ok: boolean;
+  count: number;
+  json: string;
+  error?: string;
+}
+
+export async function captureLiveIvacCookies(): Promise<CapturedCookieResult> {
+  if (!isChromeExtension() || !isExtContextValid()) {
+    return {
+      ok: false,
+      count: 0,
+      json: '',
+      error: 'extension_required',
+    };
+  }
+  const ch = getChrome();
+  if (!ch?.runtime?.sendMessage) {
+    return {ok: false, count: 0, json: '', error: 'extension_required'};
+  }
+  return new Promise((resolve) => {
+    try {
+      ch.runtime?.sendMessage?.({type: 'CAPTURE_IVAC_COOKIES'}, (resp?: unknown) => {
+        try {
+          void ch.runtime?.lastError;
+        } catch {
+          // Ignore
+        }
+        const data = resp as Partial<CapturedCookieResult> | undefined;
+        if (data?.ok && typeof data.json === 'string') {
+          resolve({ok: true, count: Number(data.count) || 0, json: data.json});
+        } else {
+          resolve({
+            ok: false,
+            count: 0,
+            json: '',
+            error: data?.error || 'no_cookies_found',
+          });
+        }
+      });
+    } catch {
+      resolve({ok: false, count: 0, json: '', error: 'capture_failed'});
+    }
+  });
+}
+
 export function pushOtpToLiveTab(
   otpCode: string,
   options?: {

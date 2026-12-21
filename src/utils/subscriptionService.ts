@@ -1,0 +1,1653 @@
+import {signInWithPopup, signOut, type User} from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+  type Timestamp,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import {
+  auth,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+  OWNER_ADMIN_EMAIL,
+} from '../firebase';
+import {isChromeExtension} from './extRuntime';
+
+export type SubscriptionPlanId = string;
+export type SubscriptionStatus = 'active' | 'expired' | 'suspended';
+export type RequestPaymentMethod = 'bkash' | 'nagad' | 'rocket' | 'bank' | 'other';
+export type SubscriptionRequestStatus = 'pending' | 'approved' | 'rejected';
+export type SubscriptionRequestType = 'payment' | 'login_approval' | 'trial_request';
+export type LicenseKeyStatus = 'active' | 'redeemed' | 'revoked';
+export type TrialDurationUnit = 'minutes' | 'hours' | 'days';
+
+export interface SubscriptionPackage {
+  id: string;
+  nameEn: string;
+  nameBn: string;
+  durationDays: number;
+  priceBdt: number;
+  maxBrowsers: number;
+  maxTabs: number;
+  badgeEn: string;
+  badgeBn: string;
+  featuresEn: string;
+  featuresBn: string;
+  enabled: boolean;
+}
+
+export interface SubscriptionAppConfig {
+  subscriptionRequired: boolean;
+  monthlyPriceBdt: number;
+  quarterlyPriceBdt: number;
+  yearlyPriceBdt: number;
+  packages: SubscriptionPackage[];
+  bkashNumber: string;
+  nagadNumber: string;
+  whatsappNumber: string;
+  supportNoticeEn: string;
+  supportNoticeBn: string;
+  androidApkUrl: string;
+  androidApkVersion: string;
+  trialEnabled: boolean;
+  trialDurationValue: number;
+  trialDurationUnit: TrialDurationUnit;
+  defaultAdminTrialValue: number;
+  defaultAdminTrialUnit: TrialDurationUnit;
+  updatedAt?: Timestamp;
+  updatedBy?: string;
+}
+
+export interface UserSubscriptionRecord {
+  uid: string;
+  email: string;
+  displayName: string;
+  planId: SubscriptionPlanId;
+  planName?: string;
+  status: SubscriptionStatus;
+  startsAtMs: number;
+  expiresAtMs: number;
+  allowMultiBrowser?: boolean;
+  maxBrowsers?: number;
+  allowMultiTab?: boolean;
+  maxTabs?: number;
+  boundDeviceId?: string;
+  boundDeviceLabel?: string;
+  activatedBy: string;
+  licenseKey: string;
+  note: string;
+  isTrial?: boolean;
+  trialUsed?: boolean;
+  durationLabel?: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface SubscriptionRequestRecord {
+  id: string;
+  uid: string;
+  email: string;
+  displayName: string;
+  phone: string;
+  planId: SubscriptionPlanId;
+  planName?: string;
+  requestType?: SubscriptionRequestType;
+  durationDays?: number;
+  maxBrowsers?: number;
+  maxTabs?: number;
+  amountBdt: number;
+  paymentMethod: RequestPaymentMethod;
+  transactionId: string;
+  note: string;
+  status: SubscriptionRequestStatus;
+  adminNote: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface LicenseKeyRecord {
+  keyCode: string;
+  planId: SubscriptionPlanId;
+  planName?: string;
+  durationDays: number;
+  durationMinutes?: number;
+  isTrial?: boolean;
+  maxBrowsers?: number;
+  maxTabs?: number;
+  status: LicenseKeyStatus;
+  assignedEmail: string;
+  label: string;
+  redeemedByUid: string;
+  redeemedByEmail: string;
+  createdBy: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface VerifiedExtPassInfo {
+  token: string;
+  uid: string;
+  email: string;
+  displayName: string;
+  role: 'admin' | 'subscriber';
+  planId: SubscriptionPlanId;
+  expiresAtMs: number;
+  allowMultiBrowser?: boolean;
+  maxBrowsers?: number;
+  allowMultiTab?: boolean;
+  maxTabs?: number;
+  verifiedAtMs: number;
+}
+
+export interface EffectiveAccessQuotas {
+  allowMultiBrowser: boolean;
+  maxBrowsers: number;
+  allowMultiTab: boolean;
+  maxTabs: number;
+}
+
+export const DEFAULT_SUBSCRIPTION_PACKAGES: SubscriptionPackage[] = [
+  {
+    id: 'monthly',
+    nameEn: 'Monthly Standard',
+    nameBn: 'মাসিক স্ট্যান্ডার্ড',
+    durationDays: 30,
+    priceBdt: 1500,
+    maxBrowsers: 1,
+    maxTabs: 1,
+    badgeEn: '',
+    badgeBn: '',
+    featuresEn: '1 PC · 1 Browser · 1 Tab · Full Live IVAC Tools & Emergency Siren',
+    featuresBn: '১ পিসি · ১ ব্রাউজার · ১ ট্যাব · সব লাইভ টুলস ও ইমারজেন্সি সাইরেন',
+    enabled: true,
+  },
+  {
+    id: 'quarterly',
+    nameEn: '3-Month Pro',
+    nameBn: '৩ মাসের প্রো',
+    durationDays: 90,
+    priceBdt: 4000,
+    maxBrowsers: 1,
+    maxTabs: 1,
+    badgeEn: 'Popular',
+    badgeBn: 'জনপ্রিয়',
+    featuresEn: '1 PC · 1 Browser · 1 Tab · Best Value 90-Day Access',
+    featuresBn: '১ পিসি · ১ ব্রাউজার · ১ ট্যাব · সাশ্রয়ী ৯০ দিনের অ্যাক্সেস',
+    enabled: true,
+  },
+  {
+    id: 'yearly',
+    nameEn: 'Yearly VIP',
+    nameBn: 'বার্ষিক ভিআইপি',
+    durationDays: 365,
+    priceBdt: 12000,
+    maxBrowsers: 1,
+    maxTabs: 1,
+    badgeEn: 'VIP',
+    badgeBn: 'ভিআইপি',
+    featuresEn: '1 PC · 1 Browser · 1 Tab · Priority Support (Multi-Browser via Admin)',
+    featuresBn: '১ পিসি · ১ ব্রাউজার · ১ ট্যাব · প্রায়োরিটি সাপোর্ট (মাল্টি-ট্যাব অ্যাডমিন পারমিশনে)',
+    enabled: true,
+  },
+];
+
+export const DEFAULT_SUBSCRIPTION_CONFIG: SubscriptionAppConfig = {
+  subscriptionRequired: true,
+  monthlyPriceBdt: 1500,
+  quarterlyPriceBdt: 4000,
+  yearlyPriceBdt: 12000,
+  packages: DEFAULT_SUBSCRIPTION_PACKAGES,
+  bkashNumber: '01740610375',
+  nagadNumber: '01740610375',
+  whatsappNumber: '01740610375',
+  supportNoticeEn:
+    'Default access works on 1 PC, 1 Browser, and 1 Tab. Send your package fee via bKash or Nagad and submit the TrxID below, or message মোঃ মনিরুজ্জামান রাসেল on WhatsApp (01740610375) for Multi-Browser / Multi-Tab permission.',
+  supportNoticeBn:
+    'সাধারণ সাবস্ক্রিপশনে ১ পিসিতে ১ ব্রাউজারে ১ ট্যাবে কাজ করবে। বিকাশ বা নগদে ফি পাঠিয়ে নিচে TrxID সাবমিট করুন; একাধিক ব্রাউজার বা ট্যাবের পারমিশনের জন্য হোয়াটসঅ্যাপে (০১৭৪০৬১০৩৭৫) যোগাযোগ করুন।',
+  androidApkUrl: '',
+  androidApkVersion: '3.26.0',
+  trialEnabled: false,
+  trialDurationValue: 24,
+  trialDurationUnit: 'hours',
+  defaultAdminTrialValue: 24,
+  defaultAdminTrialUnit: 'hours',
+};
+
+export const PLAN_DURATION_DAYS: Record<string, number> = {
+  trial: 3,
+  monthly: 30,
+  quarterly: 90,
+  yearly: 365,
+  lifetime: 3650,
+};
+
+const EXT_PASS_STORAGE_KEY = 'smp_ext_subscription_pass_v1';
+const MINUTE_MS = 60_000;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+
+export function sanitizeTrialUnit(raw: unknown): TrialDurationUnit {
+  if (raw === 'minutes' || raw === 'hours' || raw === 'days') return raw;
+  return 'hours';
+}
+
+export function durationToMs(value: number, unit: TrialDurationUnit): number {
+  const safeVal = clampNumber(value, 1, 3650, 1);
+  if (unit === 'minutes') return safeVal * MINUTE_MS;
+  if (unit === 'days') return safeVal * DAY_MS;
+  return safeVal * HOUR_MS;
+}
+
+export function formatDurationLabel(
+  value: number,
+  unit: TrialDurationUnit,
+  lang: 'en' | 'bn'
+): string {
+  const safeVal = clampNumber(value, 1, 3650, 1);
+  if (unit === 'minutes') {
+    return lang === 'bn' ? `${safeVal} মিনিট` : `${safeVal} min`;
+  }
+  if (unit === 'hours') {
+    return lang === 'bn' ? `${safeVal} ঘণ্টা` : `${safeVal} ${safeVal === 1 ? 'hour' : 'hours'}`;
+  }
+  return lang === 'bn' ? `${safeVal} দিন` : `${safeVal} ${safeVal === 1 ? 'day' : 'days'}`;
+}
+
+export function formatRemainingTime(
+  expiresAtMs: number,
+  lang: 'en' | 'bn',
+  nowMs = Date.now()
+): string {
+  const diff = expiresAtMs - nowMs;
+  if (!expiresAtMs || diff <= 0) {
+    return lang === 'bn' ? 'মেয়াদ শেষ' : 'Expired';
+  }
+  const totalMinutes = Math.ceil(diff / MINUTE_MS);
+  if (totalMinutes < 60) {
+    return lang === 'bn' ? `${totalMinutes} মিনিট বাকি` : `${totalMinutes}m left`;
+  }
+  const totalHours = Math.floor(diff / HOUR_MS);
+  const remMinutes = Math.floor((diff % HOUR_MS) / MINUTE_MS);
+  if (totalHours < 24) {
+    return lang === 'bn'
+      ? `${totalHours} ঘণ্টা ${remMinutes} মিনিট বাকি`
+      : `${totalHours}h ${remMinutes}m left`;
+  }
+  const days = Math.floor(diff / DAY_MS);
+  const remHours = Math.floor((diff % DAY_MS) / HOUR_MS);
+  if (remHours > 0 && days < 7) {
+    return lang === 'bn'
+      ? `${days} দিন ${remHours} ঘণ্টা বাকি`
+      : `${days}d ${remHours}h left`;
+  }
+  return lang === 'bn'
+    ? `${Math.ceil(diff / DAY_MS)} দিন বাকি`
+    : `${Math.ceil(diff / DAY_MS)}d left`;
+}
+
+function trimMax(value: unknown, maxLen: number): string {
+  return String(value ?? '').trim().slice(0, maxLen);
+}
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+export function sanitizePlanId(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .slice(0, 64);
+  return cleaned || `pkg_${Date.now().toString(36)}`;
+}
+
+/**
+ * Validates and normalizes an Admin-provided Android APK download URL.
+ * Only allows https:// URLs (rejecting javascript:/data:/http:), and converts
+ * Google Drive file share links into direct-download links automatically.
+ */
+export function normalizeDirectApkUrl(raw: unknown): string {
+  const trimmed = trimMax(raw, 600);
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return '';
+    // Convert Google Drive /file/d/<ID>/view -> direct download link
+    const driveMatch = parsed.href.match(
+      /^https:\/\/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]{10,})/i
+    );
+    if (driveMatch) {
+      return `https://drive.google.com/uc?export=download&id=${driveMatch[1]}`;
+    }
+    return parsed.href.slice(0, 600);
+  } catch {
+    return '';
+  }
+}
+
+export function sanitizePackages(rawList: unknown): SubscriptionPackage[] {
+  if (!Array.isArray(rawList) || rawList.length === 0) {
+    return DEFAULT_SUBSCRIPTION_PACKAGES.map((p) => ({...p}));
+  }
+  const seen = new Set<string>();
+  const result: SubscriptionPackage[] = [];
+  for (const item of rawList.slice(0, 12)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<SubscriptionPackage>;
+    let id = sanitizePlanId(String(obj.id || obj.nameEn || `pkg_${result.length + 1}`));
+    while (seen.has(id)) {
+      id = `${id.slice(0, 56)}_${result.length + 1}`;
+    }
+    seen.add(id);
+    result.push({
+      id,
+      nameEn: trimMax(obj.nameEn || id, 80) || 'Custom Package',
+      nameBn: trimMax(obj.nameBn || obj.nameEn || id, 80) || 'কাস্টম প্যাকেজ',
+      durationDays: clampNumber(obj.durationDays, 1, 3650, 30),
+      priceBdt: clampNumber(obj.priceBdt, 0, 1_000_000, 1500),
+      maxBrowsers: clampNumber(obj.maxBrowsers, 1, 20, 1),
+      maxTabs: clampNumber(obj.maxTabs, 1, 20, 1),
+      badgeEn: trimMax(obj.badgeEn || '', 30),
+      badgeBn: trimMax(obj.badgeBn || '', 30),
+      featuresEn: trimMax(obj.featuresEn || '', 240),
+      featuresBn: trimMax(obj.featuresBn || '', 240),
+      enabled: obj.enabled !== false,
+    });
+  }
+  return result.length > 0 ? result : DEFAULT_SUBSCRIPTION_PACKAGES.map((p) => ({...p}));
+}
+
+export function getEffectiveQuotas(
+  sub: UserSubscriptionRecord | null,
+  isAdmin: boolean,
+  extPass: VerifiedExtPassInfo | null
+): EffectiveAccessQuotas {
+  if (isAdmin || extPass?.role === 'admin') {
+    return {
+      allowMultiBrowser: true,
+      maxBrowsers: 20,
+      allowMultiTab: true,
+      maxTabs: 20,
+    };
+  }
+  const src = sub || extPass;
+  const rawBrowsers = clampNumber(src?.maxBrowsers, 1, 20, 1);
+  const rawTabs = clampNumber(src?.maxTabs, 1, 20, 1);
+  const allowMultiBrowser = Boolean(src?.allowMultiBrowser) && rawBrowsers > 1;
+  const allowMultiTab = Boolean(src?.allowMultiTab) && rawTabs > 1;
+  return {
+    allowMultiBrowser,
+    maxBrowsers: allowMultiBrowser ? rawBrowsers : 1,
+    allowMultiTab,
+    maxTabs: allowMultiTab ? rawTabs : 1,
+  };
+}
+
+export function normalizeLicenseKeyInput(raw: string): string {
+  return raw
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, '')
+    .slice(0, 64);
+}
+
+export function isValidLicenseKeyFormat(keyCode: string): boolean {
+  return /^[A-Z0-9-]{8,64}$/.test(keyCode);
+}
+
+export function generateRandomLicenseKey(prefix = 'SMP'): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(12);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const chars = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+  return `${prefix}-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
+}
+
+export function isSubscriptionCurrentlyActive(
+  sub: UserSubscriptionRecord | null,
+  nowMs = Date.now()
+): boolean {
+  if (!sub) return false;
+  return sub.status === 'active' && sub.expiresAtMs > nowMs;
+}
+
+export function getRemainingDays(expiresAtMs: number, nowMs = Date.now()): number {
+  if (!expiresAtMs || expiresAtMs <= nowMs) return 0;
+  return Math.ceil((expiresAtMs - nowMs) / DAY_MS);
+}
+
+export function formatShortDate(ms: number, lang: 'en' | 'bn'): string {
+  try {
+    return new Date(ms).toLocaleDateString(lang === 'bn' ? 'bn-BD' : 'en-GB', {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+  } catch {
+    return new Date(ms).toISOString().slice(0, 10);
+  }
+}
+
+export async function signInWithGoogle(): Promise<User> {
+  const cred = await signInWithPopup(auth, googleProvider);
+  return cred.user;
+}
+
+export async function signOutUser(): Promise<void> {
+  await signOut(auth);
+}
+
+export async function checkIsAdminUser(user: User | null): Promise<boolean> {
+  if (!user || !user.emailVerified) return false;
+  if (user.email?.toLowerCase() === OWNER_ADMIN_EMAIL.toLowerCase()) {
+    return true;
+  }
+  try {
+    const snap = await getDoc(doc(db, 'admins', user.uid));
+    return snap.exists() && snap.data()?.role === 'admin';
+  } catch {
+    return false;
+  }
+}
+
+function parseSubscriptionConfigData(data: Partial<SubscriptionAppConfig>): SubscriptionAppConfig {
+  const legacyFallbackPackages = DEFAULT_SUBSCRIPTION_PACKAGES.map((pkg) => {
+    if (pkg.id === 'monthly' && typeof data.monthlyPriceBdt === 'number') {
+      return {...pkg, priceBdt: data.monthlyPriceBdt};
+    }
+    if (pkg.id === 'quarterly' && typeof data.quarterlyPriceBdt === 'number') {
+      return {...pkg, priceBdt: data.quarterlyPriceBdt};
+    }
+    if (pkg.id === 'yearly' && typeof data.yearlyPriceBdt === 'number') {
+      return {...pkg, priceBdt: data.yearlyPriceBdt};
+    }
+    return {...pkg};
+  });
+  const packages =
+    Array.isArray(data.packages) && data.packages.length > 0
+      ? sanitizePackages(data.packages)
+      : legacyFallbackPackages;
+  return {
+    ...DEFAULT_SUBSCRIPTION_CONFIG,
+    ...data,
+    packages,
+    // Always enforce Admin approval / active subscription for non-admin accounts
+    subscriptionRequired: true,
+    trialEnabled: Boolean(data.trialEnabled),
+    trialDurationValue: clampNumber(data.trialDurationValue, 1, 3650, 24),
+    trialDurationUnit: sanitizeTrialUnit(data.trialDurationUnit),
+    defaultAdminTrialValue: clampNumber(data.defaultAdminTrialValue, 1, 3650, 24),
+    defaultAdminTrialUnit: sanitizeTrialUnit(data.defaultAdminTrialUnit),
+  };
+}
+
+export async function fetchSubscriptionConfig(): Promise<SubscriptionAppConfig> {
+  if (!auth.currentUser) return DEFAULT_SUBSCRIPTION_CONFIG;
+  try {
+    const snap = await getDoc(doc(db, 'appConfig', 'subscriptionSettings'));
+    if (!snap.exists()) return DEFAULT_SUBSCRIPTION_CONFIG;
+    return parseSubscriptionConfigData(snap.data() as Partial<SubscriptionAppConfig>);
+  } catch (err) {
+    console.warn('Could not fetch subscriptionSettings, using defaults:', err);
+    return DEFAULT_SUBSCRIPTION_CONFIG;
+  }
+}
+
+export function subscribeSubscriptionConfig(
+  onData: (cfg: SubscriptionAppConfig) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'appConfig', 'subscriptionSettings'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(DEFAULT_SUBSCRIPTION_CONFIG);
+        return;
+      }
+      onData(parseSubscriptionConfigData(snap.data() as Partial<SubscriptionAppConfig>));
+    },
+    () => {
+      onData(DEFAULT_SUBSCRIPTION_CONFIG);
+    }
+  );
+}
+
+export async function saveSubscriptionConfig(
+  cfg: SubscriptionAppConfig,
+  adminUid: string
+): Promise<SubscriptionAppConfig> {
+  const path = 'appConfig/subscriptionSettings';
+  const cleanPackages = sanitizePackages(cfg.packages);
+  const monthlyPkg = cleanPackages.find((p) => p.id === 'monthly') || cleanPackages[0];
+  const quarterlyPkg = cleanPackages.find((p) => p.id === 'quarterly') || cleanPackages[1] || monthlyPkg;
+  const yearlyPkg = cleanPackages.find((p) => p.id === 'yearly') || cleanPackages[2] || quarterlyPkg;
+
+  const payload = {
+    subscriptionRequired: true,
+    monthlyPriceBdt: clampNumber(monthlyPkg?.priceBdt ?? cfg.monthlyPriceBdt, 0, 1_000_000, 1500),
+    quarterlyPriceBdt: clampNumber(
+      quarterlyPkg?.priceBdt ?? cfg.quarterlyPriceBdt,
+      0,
+      1_000_000,
+      4000
+    ),
+    yearlyPriceBdt: clampNumber(yearlyPkg?.priceBdt ?? cfg.yearlyPriceBdt, 0, 1_000_000, 12000),
+    packages: cleanPackages,
+    bkashNumber: trimMax(cfg.bkashNumber, 40),
+    nagadNumber: trimMax(cfg.nagadNumber, 40),
+    whatsappNumber: trimMax(cfg.whatsappNumber, 40),
+    supportNoticeEn: trimMax(cfg.supportNoticeEn, 400),
+    supportNoticeBn: trimMax(cfg.supportNoticeBn, 400),
+    androidApkUrl: normalizeDirectApkUrl(cfg.androidApkUrl),
+    androidApkVersion: trimMax(cfg.androidApkVersion || '3.26.0', 40),
+    trialEnabled: Boolean(cfg.trialEnabled),
+    trialDurationValue: clampNumber(cfg.trialDurationValue, 1, 3650, 24),
+    trialDurationUnit: sanitizeTrialUnit(cfg.trialDurationUnit),
+    defaultAdminTrialValue: clampNumber(cfg.defaultAdminTrialValue, 1, 3650, 24),
+    defaultAdminTrialUnit: sanitizeTrialUnit(cfg.defaultAdminTrialUnit),
+    updatedAt: serverTimestamp(),
+    updatedBy: trimMax(adminUid, 128),
+  };
+
+  try {
+    await setDoc(doc(db, 'appConfig', 'subscriptionSettings'), payload);
+    return {
+      ...cfg,
+      subscriptionRequired: true,
+      monthlyPriceBdt: payload.monthlyPriceBdt,
+      quarterlyPriceBdt: payload.quarterlyPriceBdt,
+      yearlyPriceBdt: payload.yearlyPriceBdt,
+      packages: cleanPackages,
+      bkashNumber: payload.bkashNumber,
+      nagadNumber: payload.nagadNumber,
+      whatsappNumber: payload.whatsappNumber,
+      supportNoticeEn: payload.supportNoticeEn,
+      supportNoticeBn: payload.supportNoticeBn,
+      androidApkUrl: payload.androidApkUrl,
+      androidApkVersion: payload.androidApkVersion,
+      trialEnabled: payload.trialEnabled,
+      trialDurationValue: payload.trialDurationValue,
+      trialDurationUnit: payload.trialDurationUnit,
+      defaultAdminTrialValue: payload.defaultAdminTrialValue,
+      defaultAdminTrialUnit: payload.defaultAdminTrialUnit,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export function subscribeUserSubscription(
+  uid: string,
+  onData: (sub: UserSubscriptionRecord | null) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const path = `subscriptions/${uid}`;
+  return onSnapshot(
+    doc(db, 'subscriptions', uid),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      onData(snap.data() as UserSubscriptionRecord);
+    },
+    (error) => {
+      if (onError) {
+        onError(error);
+      } else {
+        handleFirestoreError(error, OperationType.GET, path);
+      }
+    }
+  );
+}
+
+export async function bindFirstDeviceToSubscription(
+  uid: string,
+  deviceId: string,
+  deviceLabel: string
+): Promise<void> {
+  const path = `subscriptions/${uid}`;
+  try {
+    await updateDoc(doc(db, 'subscriptions', uid), {
+      boundDeviceId: trimMax(deviceId, 128),
+      boundDeviceLabel: trimMax(deviceLabel, 120),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Already bound or non-owner — server session guard handles authoritative check
+  }
+}
+
+export async function submitSubscriptionRequest(
+  user: User,
+  input: {
+    phone: string;
+    pkg: SubscriptionPackage;
+    paymentMethod: RequestPaymentMethod;
+    transactionId: string;
+    note: string;
+  }
+): Promise<SubscriptionRequestRecord> {
+  const requestId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const path = `subscriptionRequests/${requestId}`;
+  const phone = trimMax(input.phone, 30);
+  const transactionId = trimMax(input.transactionId, 80);
+  if (phone.length < 6) {
+    throw new Error('Please enter a valid phone number (at least 6 characters).');
+  }
+  if (transactionId.length < 3) {
+    throw new Error('Please enter a valid Transaction ID (at least 3 characters).');
+  }
+
+  const payload = {
+    id: requestId,
+    uid: trimMax(user.uid, 128),
+    email: trimMax(user.email || '', 200),
+    displayName: trimMax(user.displayName || user.email?.split('@')[0] || 'User', 120),
+    phone,
+    planId: sanitizePlanId(input.pkg.id),
+    planName: trimMax(input.pkg.nameEn, 120),
+    requestType: 'payment' as const,
+    durationDays: clampNumber(input.pkg.durationDays, 1, 3650, 30),
+    maxBrowsers: clampNumber(input.pkg.maxBrowsers, 1, 20, 1),
+    maxTabs: clampNumber(input.pkg.maxTabs, 1, 20, 1),
+    amountBdt: clampNumber(input.pkg.priceBdt, 0, 1_000_000, 0),
+    paymentMethod: input.paymentMethod,
+    transactionId,
+    note: trimMax(input.note, 300),
+    status: 'pending' as const,
+    adminNote: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'subscriptionRequests', requestId), payload);
+    return {
+      ...payload,
+      createdAt: undefined,
+      updatedAt: undefined,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+/**
+ * Automatically creates a pending Admin approval request whenever a new/unapproved
+ * Google user signs in, so Admin immediately sees the login request in real time.
+ * Uses a deterministic ID per user to prevent duplicates.
+ */
+export async function ensureLoginApprovalRequest(user: User): Promise<void> {
+  if (!user || !user.emailVerified || !user.email) return;
+  const safeUid = user.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 100);
+  if (!safeUid) return;
+  const requestId = `login_${safeUid}`;
+  const reqRef = doc(db, 'subscriptionRequests', requestId);
+  try {
+    const existingSnap = await getDoc(reqRef);
+    if (existingSnap.exists()) {
+      return;
+    }
+    // Check if user already has any pending request
+    const myReqs = await fetchMySubscriptionRequests(user.uid);
+    if (myReqs.some((r) => r.status === 'pending')) {
+      return;
+    }
+    await setDoc(reqRef, {
+      id: requestId,
+      uid: trimMax(user.uid, 128),
+      email: trimMax(user.email, 200),
+      displayName: trimMax(user.displayName || user.email.split('@')[0] || 'User', 120),
+      phone: '',
+      planId: 'approval_request',
+      planName: 'New Login · Awaiting Admin Approval',
+      requestType: 'login_approval',
+      durationDays: 0,
+      maxBrowsers: 1,
+      maxTabs: 1,
+      amountBdt: 0,
+      paymentMethod: 'other',
+      transactionId: 'LOGIN_APPROVAL',
+      note: 'Signed in with Google and waiting for Admin approval or Trial access.',
+      status: 'pending',
+      adminNote: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal; user can still submit a manual request or trial request
+  }
+}
+
+export async function submitTrialAccessRequest(
+  user: User,
+  input: {phone?: string; note?: string}
+): Promise<SubscriptionRequestRecord> {
+  const requestId = `trial_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const path = `subscriptionRequests/${requestId}`;
+  const payload = {
+    id: requestId,
+    uid: trimMax(user.uid, 128),
+    email: trimMax(user.email || '', 200),
+    displayName: trimMax(user.displayName || user.email?.split('@')[0] || 'User', 120),
+    phone: trimMax(input.phone || '', 30),
+    planId: 'trial',
+    planName: 'Experimental Trial Access Request',
+    requestType: 'trial_request' as const,
+    durationDays: 1,
+    maxBrowsers: 1,
+    maxTabs: 1,
+    amountBdt: 0,
+    paymentMethod: 'other' as const,
+    transactionId: 'TRIAL_REQUEST',
+    note: trimMax(
+      input.note || 'Requesting temporary experimental trial access to test all features.',
+      300
+    ),
+    status: 'pending' as const,
+    adminNote: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'subscriptionRequests', requestId), payload);
+    return {
+      ...payload,
+      createdAt: undefined,
+      updatedAt: undefined,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function claimSelfServiceTrial(
+  user: User,
+  cfg: SubscriptionAppConfig
+): Promise<{expiresAtMs: number; durationLabel: string}> {
+  if (!cfg.trialEnabled) {
+    throw new Error('TRIAL_DISABLED');
+  }
+  const nowMs = Date.now();
+  const ms = durationToMs(cfg.trialDurationValue, cfg.trialDurationUnit);
+  const expiresAtMs = nowMs + ms;
+  const durationLabel = `${formatDurationLabel(cfg.trialDurationValue, cfg.trialDurationUnit, 'en')} Trial`;
+  const subRef = doc(db, 'subscriptions', user.uid);
+  const path = `subscriptions/${user.uid}`;
+
+  try {
+    const existingSnap = await getDoc(subRef);
+    if (existingSnap.exists()) {
+      throw new Error('TRIAL_ALREADY_USED');
+    }
+    await setDoc(subRef, {
+      uid: trimMax(user.uid, 128),
+      email: trimMax(user.email || '', 200),
+      displayName: trimMax(user.displayName || user.email?.split('@')[0] || 'Trial User', 120),
+      planId: 'trial',
+      planName: `Experimental Trial (${formatDurationLabel(cfg.trialDurationValue, cfg.trialDurationUnit, 'en')})`,
+      status: 'active',
+      startsAtMs: nowMs,
+      expiresAtMs,
+      allowMultiBrowser: false,
+      maxBrowsers: 1,
+      allowMultiTab: false,
+      maxTabs: 1,
+      boundDeviceId: '',
+      boundDeviceLabel: '',
+      activatedBy: 'self_trial',
+      licenseKey: '',
+      note: trimMax(`Self-claimed ${durationLabel}`, 300),
+      isTrial: true,
+      trialUsed: true,
+      durationLabel: trimMax(durationLabel, 60),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return {expiresAtMs, durationLabel};
+  } catch (error) {
+    if (error instanceof Error && (error.message === 'TRIAL_DISABLED' || error.message === 'TRIAL_ALREADY_USED')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function fetchMySubscriptionRequests(
+  uid: string
+): Promise<SubscriptionRequestRecord[]> {
+  const path = 'subscriptionRequests';
+  try {
+    const q = query(collection(db, path), where('uid', '==', uid), limit(20));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as SubscriptionRequestRecord)
+      .sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function redeemLicenseKey(
+  user: User,
+  rawKey: string,
+  existingSub: UserSubscriptionRecord | null
+): Promise<{
+  planId: SubscriptionPlanId;
+  durationDays: number;
+  expiresAtMs: number;
+  maxBrowsers: number;
+  maxTabs: number;
+}> {
+  const keyCode = normalizeLicenseKeyInput(rawKey);
+  if (!isValidLicenseKeyFormat(keyCode)) {
+    throw new Error('INVALID_KEY_FORMAT');
+  }
+
+  if (existingSub?.status === 'suspended') {
+    throw new Error('ACCOUNT_SUSPENDED');
+  }
+
+  const keyRef = doc(db, 'licenseKeys', keyCode);
+  let keySnap;
+  try {
+    keySnap = await getDoc(keyRef);
+  } catch {
+    throw new Error('KEY_UNAVAILABLE');
+  }
+
+  if (!keySnap.exists()) {
+    throw new Error('KEY_NOT_FOUND');
+  }
+
+  const keyData = keySnap.data() as LicenseKeyRecord;
+  if (keyData.status !== 'active') {
+    throw new Error('KEY_ALREADY_USED');
+  }
+  if (
+    keyData.assignedEmail &&
+    keyData.assignedEmail.toLowerCase() !== (user.email || '').toLowerCase()
+  ) {
+    throw new Error('KEY_EMAIL_MISMATCH');
+  }
+
+  const nowMs = Date.now();
+  const durationMinutes =
+    typeof keyData.durationMinutes === 'number' && keyData.durationMinutes > 0
+      ? clampNumber(keyData.durationMinutes, 1, 5_256_000, 60)
+      : 0;
+  const durationDays = durationMinutes
+    ? Math.max(0, Math.round(durationMinutes / 1440))
+    : clampNumber(keyData.durationDays, 1, 3650, 30);
+  const grantMs = durationMinutes ? durationMinutes * MINUTE_MS : durationDays * DAY_MS;
+  const isTrialKey = Boolean(keyData.isTrial || keyData.planId === 'trial');
+  const durationLabel = durationMinutes
+    ? durationMinutes >= 1440
+      ? `${Math.round(durationMinutes / 1440)}d${isTrialKey ? ' Trial' : ''}`
+      : durationMinutes >= 60
+      ? `${Math.round(durationMinutes / 60)}h${isTrialKey ? ' Trial' : ''}`
+      : `${durationMinutes}m${isTrialKey ? ' Trial' : ''}`
+    : `${durationDays}d${isTrialKey ? ' Trial' : ''}`;
+  const maxBrowsers = clampNumber(keyData.maxBrowsers, 1, 20, 1);
+  const maxTabs = clampNumber(keyData.maxTabs, 1, 20, 1);
+  const allowMultiBrowser = maxBrowsers > 1;
+  const allowMultiTab = maxTabs > 1;
+  const expiresAtMs = nowMs + grantMs;
+
+  const subRef = doc(db, 'subscriptions', user.uid);
+  const batch = writeBatch(db);
+
+  batch.update(keyRef, {
+    status: 'redeemed',
+    redeemedByUid: trimMax(user.uid, 128),
+    redeemedByEmail: trimMax(user.email || '', 200),
+    updatedAt: serverTimestamp(),
+  });
+
+  if (existingSub) {
+    batch.update(subRef, {
+      email: trimMax(user.email || existingSub.email, 200),
+      displayName: trimMax(user.displayName || existingSub.displayName || '', 120),
+      planId: sanitizePlanId(keyData.planId),
+      planName: trimMax(keyData.planName || keyData.planId, 120),
+      status: 'active',
+      startsAtMs: nowMs,
+      expiresAtMs,
+      allowMultiBrowser,
+      maxBrowsers,
+      allowMultiTab,
+      maxTabs,
+      activatedBy: 'license_key',
+      licenseKey: keyCode,
+      note: trimMax(keyData.label ? `Key: ${keyData.label}` : 'Activated via license key', 300),
+      isTrial: isTrialKey,
+      trialUsed: Boolean(existingSub.trialUsed || isTrialKey),
+      durationLabel: trimMax(durationLabel, 60),
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    batch.set(subRef, {
+      uid: trimMax(user.uid, 128),
+      email: trimMax(user.email || '', 200),
+      displayName: trimMax(user.displayName || user.email?.split('@')[0] || 'Subscriber', 120),
+      planId: sanitizePlanId(keyData.planId),
+      planName: trimMax(keyData.planName || keyData.planId, 120),
+      status: 'active',
+      startsAtMs: nowMs,
+      expiresAtMs,
+      allowMultiBrowser,
+      maxBrowsers,
+      allowMultiTab,
+      maxTabs,
+      boundDeviceId: '',
+      boundDeviceLabel: '',
+      activatedBy: 'license_key',
+      licenseKey: keyCode,
+      note: trimMax(keyData.label ? `Key: ${keyData.label}` : 'Activated via license key', 300),
+      isTrial: isTrialKey,
+      trialUsed: isTrialKey,
+      durationLabel: trimMax(durationLabel, 60),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  try {
+    await batch.commit();
+    return {planId: keyData.planId, durationDays, expiresAtMs, maxBrowsers, maxTabs};
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `subscriptions/${user.uid}`);
+  }
+}
+
+// ---- Admin Management Operations & Real-Time Listeners ----
+
+export function subscribeAllSubscriptions(
+  onData: (list: UserSubscriptionRecord[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const path = 'subscriptions';
+  return onSnapshot(
+    query(collection(db, path), limit(200)),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as UserSubscriptionRecord)
+        .sort((a, b) => b.expiresAtMs - a.expiresAtMs);
+      onData(list);
+    },
+    (error) => {
+      if (onError) onError(error);
+    }
+  );
+}
+
+export function subscribeAllSubscriptionRequests(
+  onData: (list: SubscriptionRequestRecord[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const path = 'subscriptionRequests';
+  return onSnapshot(
+    query(collection(db, path), limit(200)),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as SubscriptionRequestRecord)
+        .sort((a, b) => {
+          if (a.status === 'pending' && b.status !== 'pending') return -1;
+          if (a.status !== 'pending' && b.status === 'pending') return 1;
+          return (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0);
+        });
+      onData(list);
+    },
+    (error) => {
+      if (onError) onError(error);
+    }
+  );
+}
+
+export function subscribeAllLicenseKeys(
+  onData: (list: LicenseKeyRecord[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const path = 'licenseKeys';
+  return onSnapshot(
+    query(collection(db, path), limit(200)),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as LicenseKeyRecord)
+        .sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+      onData(list);
+    },
+    (error) => {
+      if (onError) onError(error);
+    }
+  );
+}
+
+export async function fetchAllSubscriptions(): Promise<UserSubscriptionRecord[]> {
+  const path = 'subscriptions';
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(200)));
+    return snap.docs
+      .map((d) => d.data() as UserSubscriptionRecord)
+      .sort((a, b) => b.expiresAtMs - a.expiresAtMs);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fetchAllSubscriptionRequests(): Promise<SubscriptionRequestRecord[]> {
+  const path = 'subscriptionRequests';
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(200)));
+    return snap.docs
+      .map((d) => d.data() as SubscriptionRequestRecord)
+      .sort((a, b) => {
+        if (a.status === 'pending' && b.status !== 'pending') return -1;
+        if (a.status !== 'pending' && b.status === 'pending') return 1;
+        return (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0);
+      });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fetchAllLicenseKeys(): Promise<LicenseKeyRecord[]> {
+  const path = 'licenseKeys';
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(200)));
+    return snap.docs
+      .map((d) => d.data() as LicenseKeyRecord)
+      .sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+/**
+ * Approves a pending request with exact minute/hour/day duration (supports both
+ * timed Experimental Trial access and full Package activation).
+ */
+export async function adminApproveWithDuration(
+  reqItem: SubscriptionRequestRecord,
+  adminUid: string,
+  durationValue: number,
+  durationUnit: TrialDurationUnit,
+  opts: {
+    isTrial?: boolean;
+    adminNote?: string;
+    maxBrowsers?: number;
+    maxTabs?: number;
+    planId?: string;
+    planName?: string;
+  } = {}
+): Promise<void> {
+  const grantMs = durationToMs(durationValue, durationUnit);
+  const labelEn = formatDurationLabel(durationValue, durationUnit, 'en');
+  const isTrial = Boolean(opts.isTrial);
+  const durationLabel = isTrial ? `${labelEn} Trial` : labelEn;
+  const maxBrowsers = clampNumber(opts.maxBrowsers ?? reqItem.maxBrowsers, 1, 20, 1);
+  const maxTabs = clampNumber(opts.maxTabs ?? reqItem.maxTabs, 1, 20, 1);
+  const allowMultiBrowser = maxBrowsers > 1;
+  const allowMultiTab = maxTabs > 1;
+  const planId = sanitizePlanId(
+    isTrial ? 'trial' : opts.planId || (reqItem.planId === 'approval_request' ? 'monthly' : reqItem.planId)
+  );
+  const planName = trimMax(
+    isTrial
+      ? `Experimental Trial (${labelEn})`
+      : opts.planName || reqItem.planName || planId,
+    120
+  );
+
+  const subRef = doc(db, 'subscriptions', reqItem.uid);
+  const reqRef = doc(db, 'subscriptionRequests', reqItem.id);
+
+  try {
+    const existingSnap = await getDoc(subRef);
+    const nowMs = Date.now();
+    const existing = existingSnap.exists() ? (existingSnap.data() as UserSubscriptionRecord) : null;
+    const baseStart =
+      !isTrial && existing && existing.status === 'active' && existing.expiresAtMs > nowMs
+        ? existing.expiresAtMs
+        : nowMs;
+    const expiresAtMs = baseStart + grantMs;
+
+    const batch = writeBatch(db);
+    batch.update(reqRef, {
+      status: 'approved',
+      adminNote: trimMax(
+        opts.adminNote ||
+          `${isTrial ? 'Trial Granted' : 'Approved'} (${durationLabel} · ${maxBrowsers}B/${maxTabs}T)`,
+        300
+      ),
+      updatedAt: serverTimestamp(),
+    });
+
+    const subData = {
+      email: trimMax(reqItem.email || existing?.email || '', 200),
+      displayName: trimMax(reqItem.displayName || existing?.displayName || '', 120),
+      planId,
+      planName,
+      status: 'active' as const,
+      startsAtMs:
+        !isTrial && existing && existing.status === 'active' && existing.expiresAtMs > nowMs
+          ? existing.startsAtMs
+          : nowMs,
+      expiresAtMs,
+      allowMultiBrowser,
+      maxBrowsers,
+      allowMultiTab,
+      maxTabs,
+      activatedBy: trimMax(adminUid, 128),
+      note: trimMax(
+        opts.adminNote ||
+          (isTrial
+            ? `Admin granted ${durationLabel}`
+            : `Approved ${reqItem.paymentMethod.toUpperCase()} TrxID: ${reqItem.transactionId || 'ADMIN'}`),
+        300
+      ),
+      isTrial,
+      trialUsed: Boolean(existing?.trialUsed || isTrial),
+      durationLabel: trimMax(durationLabel, 60),
+      updatedAt: serverTimestamp(),
+    };
+
+    if (existing) {
+      batch.update(subRef, subData);
+    } else {
+      batch.set(subRef, {
+        uid: trimMax(reqItem.uid, 128),
+        boundDeviceId: '',
+        boundDeviceLabel: '',
+        licenseKey: '',
+        ...subData,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+    void notifyServerRevocationState(reqItem.uid, false);
+    void notifyServerQuotaOverride(reqItem.uid, {
+      allowMultiBrowser,
+      maxBrowsers,
+      allowMultiTab,
+      maxTabs,
+      resetDeviceBinding: false,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `subscriptionRequests/${reqItem.id}`);
+  }
+}
+
+export async function adminApproveRequest(
+  reqItem: SubscriptionRequestRecord,
+  adminUid: string,
+  durationDays: number,
+  adminNote: string,
+  quotaOverride?: {maxBrowsers?: number; maxTabs?: number}
+): Promise<void> {
+  return adminApproveWithDuration(reqItem, adminUid, durationDays, 'days', {
+    isTrial: reqItem.planId === 'trial' || reqItem.requestType === 'trial_request',
+    adminNote,
+    maxBrowsers: quotaOverride?.maxBrowsers,
+    maxTabs: quotaOverride?.maxTabs,
+  });
+}
+export async function adminRejectRequest(
+  reqItem: SubscriptionRequestRecord,
+  adminNote: string
+): Promise<void> {
+  const path = `subscriptionRequests/${reqItem.id}`;
+  try {
+    await updateDoc(doc(db, 'subscriptionRequests', reqItem.id), {
+      status: 'rejected',
+      adminNote: trimMax(adminNote || 'Payment verification failed', 300),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function adminExtendSubscriptionByDuration(
+  sub: UserSubscriptionRecord,
+  value: number,
+  unit: TrialDurationUnit,
+  adminUid: string,
+  opts: {replaceFromNow?: boolean; isTrial?: boolean} = {}
+): Promise<void> {
+  const path = `subscriptions/${sub.uid}`;
+  const nowMs = Date.now();
+  const addMs = durationToMs(value, unit);
+  const baseMs = opts.replaceFromNow ? nowMs : sub.expiresAtMs > nowMs ? sub.expiresAtMs : nowMs;
+  const nextExpiresAtMs = baseMs + addMs;
+  const labelEn = formatDurationLabel(value, unit, 'en');
+  const isTrial = typeof opts.isTrial === 'boolean' ? opts.isTrial : Boolean(sub.isTrial);
+
+  try {
+    await updateDoc(doc(db, 'subscriptions', sub.uid), {
+      status: 'active',
+      startsAtMs: opts.replaceFromNow ? nowMs : sub.startsAtMs,
+      expiresAtMs: nextExpiresAtMs,
+      isTrial,
+      trialUsed: Boolean(sub.trialUsed || isTrial),
+      durationLabel: trimMax(isTrial ? `${labelEn} Trial` : labelEn, 60),
+      activatedBy: trimMax(adminUid, 128),
+      updatedAt: serverTimestamp(),
+    });
+    void notifyServerRevocationState(sub.uid, false);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function adminExtendSubscription(
+  sub: UserSubscriptionRecord,
+  extraDays: number,
+  adminUid: string
+): Promise<void> {
+  return adminExtendSubscriptionByDuration(sub, extraDays, 'days', adminUid, {
+    replaceFromNow: false,
+    isTrial: false,
+  });
+}
+
+export async function adminUpdateSubscriberPermissions(
+  sub: UserSubscriptionRecord,
+  opts: {
+    allowMultiBrowser: boolean;
+    maxBrowsers: number;
+    allowMultiTab: boolean;
+    maxTabs: number;
+    resetDeviceBinding?: boolean;
+  },
+  adminUid: string
+): Promise<void> {
+  const path = `subscriptions/${sub.uid}`;
+  const allowMultiBrowser = Boolean(opts.allowMultiBrowser);
+  const maxBrowsers = allowMultiBrowser ? clampNumber(opts.maxBrowsers, 2, 20, 2) : 1;
+  const allowMultiTab = Boolean(opts.allowMultiTab);
+  const maxTabs = allowMultiTab ? clampNumber(opts.maxTabs, 2, 20, 2) : 1;
+
+  const updatePayload: Record<string, unknown> = {
+    allowMultiBrowser,
+    maxBrowsers,
+    allowMultiTab,
+    maxTabs,
+    activatedBy: trimMax(adminUid, 128),
+    updatedAt: serverTimestamp(),
+  };
+  if (opts.resetDeviceBinding) {
+    updatePayload.boundDeviceId = '';
+    updatePayload.boundDeviceLabel = '';
+  }
+
+  try {
+    await updateDoc(doc(db, 'subscriptions', sub.uid), updatePayload);
+    void notifyServerQuotaOverride(sub.uid, {
+      allowMultiBrowser,
+      maxBrowsers,
+      allowMultiTab,
+      maxTabs,
+      resetDeviceBinding: Boolean(opts.resetDeviceBinding),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function adminSetSubscriptionStatus(
+  uid: string,
+  status: SubscriptionStatus,
+  adminUid: string,
+  note?: string
+): Promise<void> {
+  const path = `subscriptions/${uid}`;
+  try {
+    const updateData: Record<string, unknown> = {
+      status,
+      activatedBy: trimMax(adminUid, 128),
+      updatedAt: serverTimestamp(),
+    };
+    if (typeof note === 'string') {
+      updateData.note = trimMax(note, 300);
+    }
+    await updateDoc(doc(db, 'subscriptions', uid), updateData);
+    void notifyServerRevocationState(uid, status !== 'active');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function adminDeleteSubscription(uid: string): Promise<void> {
+  const path = `subscriptions/${uid}`;
+  try {
+    await deleteDoc(doc(db, 'subscriptions', uid));
+    void notifyServerRevocationState(uid, true);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function adminCreateLicenseKey(
+  adminUid: string,
+  opts: {
+    planId: SubscriptionPlanId;
+    planName?: string;
+    durationDays: number;
+    durationMinutes?: number;
+    isTrial?: boolean;
+    maxBrowsers?: number;
+    maxTabs?: number;
+    assignedEmail?: string;
+    label?: string;
+  }
+): Promise<LicenseKeyRecord> {
+  const keyCode = generateRandomLicenseKey('SMP');
+  const path = `licenseKeys/${keyCode}`;
+  const hasMinutes = typeof opts.durationMinutes === 'number' && opts.durationMinutes > 0;
+  const durationMinutes = hasMinutes ? clampNumber(opts.durationMinutes, 1, 5_256_000, 60) : undefined;
+  const durationDays = hasMinutes
+    ? Math.max(0, Math.round((durationMinutes || 60) / 1440))
+    : clampNumber(opts.durationDays, 1, 3650, PLAN_DURATION_DAYS[opts.planId] || 30);
+  const payload: Record<string, unknown> = {
+    keyCode,
+    planId: sanitizePlanId(opts.planId),
+    planName: trimMax(opts.planName || opts.planId, 120),
+    durationDays,
+    isTrial: Boolean(opts.isTrial || opts.planId === 'trial'),
+    maxBrowsers: clampNumber(opts.maxBrowsers, 1, 20, 1),
+    maxTabs: clampNumber(opts.maxTabs, 1, 20, 1),
+    status: 'active' as const,
+    assignedEmail: trimMax(opts.assignedEmail || '', 200).toLowerCase(),
+    label: trimMax(opts.label || '', 120),
+    redeemedByUid: '',
+    redeemedByEmail: '',
+    createdBy: trimMax(adminUid, 128),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (durationMinutes !== undefined) {
+    payload.durationMinutes = durationMinutes;
+  }
+
+  try {
+    await setDoc(doc(db, 'licenseKeys', keyCode), payload);
+    return {
+      ...(payload as unknown as LicenseKeyRecord),
+      createdAt: undefined,
+      updatedAt: undefined,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function adminRevokeLicenseKey(keyCode: string): Promise<void> {
+  const path = `licenseKeys/${keyCode}`;
+  try {
+    await updateDoc(doc(db, 'licenseKeys', keyCode), {
+      status: 'revoked',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+// ---- Chrome Extension Signed Access Pass & Live Session Guard API ----
+
+export function resolveSubscriptionApiBase(): string {
+  if (typeof window === 'undefined') return '';
+  if (!isChromeExtension()) {
+    return '';
+  }
+  try {
+    const w = window as unknown as {
+      __SLOT_MASTER_API_BASE__?: string;
+      __SMP_RELAY_ORIGIN__?: string;
+    };
+    const extRelay = w.__SLOT_MASTER_API_BASE__ || w.__SMP_RELAY_ORIGIN__;
+    if (extRelay) return extRelay.replace(/\/+$/, '');
+  } catch {
+    // ignore
+  }
+  return 'https://ais-pre-2dbncrn7wj7ufgxnr5pyhz-984495279464.asia-southeast1.run.app';
+}
+
+export function getWebPortalUrl(): string {
+  const base = resolveSubscriptionApiBase();
+  if (base) return base;
+  if (typeof window !== 'undefined' && window.location.origin.startsWith('http')) {
+    return window.location.origin;
+  }
+  return 'https://ais-pre-2dbncrn7wj7ufgxnr5pyhz-984495279464.asia-southeast1.run.app';
+}
+
+export async function issueExtensionAccessPass(
+  user: User,
+  opts: {
+    role: 'admin' | 'subscriber';
+    planId: SubscriptionPlanId;
+    expiresAtMs: number;
+  }
+): Promise<string> {
+  const idToken = await user.getIdToken(true);
+  const res = await fetch(`${resolveSubscriptionApiBase()}/api/subscription/issue-ext-pass`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({
+      role: opts.role,
+      planId: opts.planId,
+      expiresAtMs: opts.expiresAtMs,
+    }),
+  });
+  const data = (await res.json()) as {ok?: boolean; passToken?: string; error?: string};
+  if (!res.ok || !data.ok || !data.passToken) {
+    throw new Error(data.error || 'Could not generate extension pass.');
+  }
+  return data.passToken;
+}
+
+export async function verifyExtensionAccessPass(
+  passToken: string
+): Promise<VerifiedExtPassInfo> {
+  const clean = passToken.trim();
+  const res = await fetch(`${resolveSubscriptionApiBase()}/api/subscription/verify-ext-pass`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({passToken: clean}),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    error?: string;
+    payload?: {
+      uid: string;
+      email: string;
+      displayName: string;
+      role: 'admin' | 'subscriber';
+      planId: SubscriptionPlanId;
+      expiresAtMs: number;
+      allowMultiBrowser?: boolean;
+      maxBrowsers?: number;
+      allowMultiTab?: boolean;
+      maxTabs?: number;
+    };
+  };
+  if (!res.ok || !data.ok || !data.payload) {
+    throw new Error(data.error || 'Invalid or expired Extension Access Pass.');
+  }
+  const info: VerifiedExtPassInfo = {
+    token: clean,
+    ...data.payload,
+    verifiedAtMs: Date.now(),
+  };
+  saveStoredExtPass(info);
+  return info;
+}
+
+export interface SessionClaimResult {
+  ok: boolean;
+  code?:
+    | 'BROWSER_LOCKED_OTHER_DEVICE'
+    | 'BROWSER_LIMIT_EXCEEDED'
+    | 'TAB_LIMIT_EXCEEDED'
+    | 'SUBSCRIPTION_INACTIVE'
+    | 'PASS_INVALID';
+  error?: string;
+  boundDeviceLabel?: string;
+  maxBrowsers?: number;
+  maxTabs?: number;
+  activeBrowsers?: number;
+  activeTabs?: number;
+  allowMultiBrowser?: boolean;
+  allowMultiTab?: boolean;
+}
+
+export async function claimActiveSessionLease(params: {
+  user: User | null;
+  passToken?: string | null;
+  deviceId: string;
+  deviceLabel: string;
+  tabSessionId: string;
+  forceTakeover?: boolean;
+}): Promise<SessionClaimResult> {
+  const headers: Record<string, string> = {'Content-Type': 'application/json'};
+  if (params.user) {
+    const idToken = await params.user.getIdToken();
+    headers.Authorization = `Bearer ${idToken}`;
+  }
+  const res = await fetch(`${resolveSubscriptionApiBase()}/api/subscription/session-claim`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      deviceId: params.deviceId,
+      deviceLabel: params.deviceLabel,
+      tabSessionId: params.tabSessionId,
+      forceTakeover: Boolean(params.forceTakeover),
+      passToken: params.passToken || undefined,
+    }),
+  });
+  return (await res.json()) as SessionClaimResult;
+}
+
+export function releaseActiveSessionLease(uid: string, tabSessionId: string): void {
+  if (!uid || !tabSessionId) return;
+  const url = `${resolveSubscriptionApiBase()}/api/subscription/session-release`;
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      const blob = new Blob([JSON.stringify({uid, tabSessionId})], {type: 'application/json'});
+      navigator.sendBeacon(url, blob);
+      return;
+    }
+    void fetch(url, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({uid, tabSessionId}),
+      keepalive: true,
+    });
+  } catch {
+    // ignore unload failure
+  }
+}
+
+async function notifyServerQuotaOverride(
+  uid: string,
+  opts: {
+    allowMultiBrowser: boolean;
+    maxBrowsers: number;
+    allowMultiTab: boolean;
+    maxTabs: number;
+    resetDeviceBinding: boolean;
+  }
+): Promise<void> {
+  try {
+    const user = auth.currentUser;
+    if (!user) return;
+    const idToken = await user.getIdToken();
+    await fetch(`${resolveSubscriptionApiBase()}/api/subscription/admin-sync-quota`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({uid, ...opts}),
+    });
+  } catch {
+    // Non-blocking sync
+  }
+}
+
+async function notifyServerRevocationState(uid: string, revoked: boolean): Promise<void> {
+  try {
+    const user = auth.currentUser;
+    if (!user) return;
+    const idToken = await user.getIdToken();
+    await fetch(`${resolveSubscriptionApiBase()}/api/subscription/revoke-uid`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({uid, revoked}),
+    });
+  } catch {
+    // Non-blocking sync to extension relay
+  }
+}
+
+export function loadStoredExtPass(): VerifiedExtPassInfo | null {
+  try {
+    const raw = localStorage.getItem(EXT_PASS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as VerifiedExtPassInfo;
+    if (!parsed || !parsed.token || !parsed.expiresAtMs) return null;
+    if (parsed.expiresAtMs <= Date.now()) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function saveStoredExtPass(info: VerifiedExtPassInfo): void {
+  try {
+    localStorage.setItem(EXT_PASS_STORAGE_KEY, JSON.stringify(info));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearStoredExtPass(): void {
+  try {
+    localStorage.removeItem(EXT_PASS_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}

@@ -4183,6 +4183,32 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }, sendResponse);
   }
 
+  if (msg.type === 'CAPTURE_IVAC_COOKIES') {
+    return runMessageAsync(async () => {
+      if (!chrome.cookies || typeof chrome.cookies.getAll !== 'function') {
+        return { ok: false, count: 0, json: '', error: 'cookies_permission_missing' };
+      }
+      const list = await chrome.cookies.getAll({ domain: 'ivacbd.com' });
+      if (!Array.isArray(list) || list.length === 0) {
+        return { ok: false, count: 0, json: '', error: 'no_ivac_cookies' };
+      }
+      const serialized = list.map((c) => ({
+        name: c.name,
+        value: c.value,
+        domain: c.domain,
+        path: c.path,
+        secure: Boolean(c.secure),
+        httpOnly: Boolean(c.httpOnly),
+        ...(typeof c.expirationDate === 'number' ? { expirationDate: c.expirationDate } : {}),
+      }));
+      return {
+        ok: true,
+        count: serialized.length,
+        json: JSON.stringify(serialized, null, 2),
+      };
+    }, sendResponse);
+  }
+
   if (msg.type === 'HIT_LIVE_SIGNIN') {
     return runMessageAsync(async () => {
       const prof = msg.profile || null;

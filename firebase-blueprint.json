@@ -1,0 +1,555 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized administrator record for Slot Master Pro subscription management.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the administrator."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Verified email address of the administrator."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "description": "Admin role identifier."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was granted."
+        }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
+    "SubscriptionAppConfig": {
+      "title": "SubscriptionAppConfig",
+      "description": "Global dynamic subscription packages, payment instructions, and gating settings managed by Admin.",
+      "type": "object",
+      "properties": {
+        "subscriptionRequired": {
+          "type": "boolean",
+          "description": "Whether non-admin users must hold an active subscription to use the app and extension."
+        },
+        "monthlyPriceBdt": {
+          "type": "number",
+          "description": "Legacy/default 30-day price in BDT."
+        },
+        "quarterlyPriceBdt": {
+          "type": "number",
+          "description": "Legacy/default 90-day price in BDT."
+        },
+        "yearlyPriceBdt": {
+          "type": "number",
+          "description": "Legacy/default 365-day price in BDT."
+        },
+        "packages": {
+          "type": "array",
+          "description": "Dynamic list of up to 12 customizable subscription packages managed by Admin."
+        },
+        "bkashNumber": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "description": "bKash payment number."
+        },
+        "nagadNumber": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "description": "Nagad payment number."
+        },
+        "whatsappNumber": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "description": "WhatsApp support number for subscription activation."
+        },
+        "supportNoticeEn": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400,
+          "description": "English payment and support notice shown on the subscription gate."
+        },
+        "supportNoticeBn": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400,
+          "description": "Bengali payment and support notice shown on the subscription gate."
+        },
+        "androidApkUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 600,
+          "description": "Direct HTTPS download URL for compiled Android OTP Bridge APK managed by Admin."
+        },
+        "androidApkVersion": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "description": "Display version label for the published Android APK."
+        },
+        "trialEnabled": {
+          "type": "boolean",
+          "description": "Whether new users may self-claim a one-time experimental trial directly (default false; admin approval required)."
+        },
+        "trialDurationValue": {
+          "type": "number",
+          "description": "Numeric duration for self-claim trial access (1 to 3650)."
+        },
+        "trialDurationUnit": {
+          "type": "string",
+          "enum": ["minutes", "hours", "days"],
+          "description": "Time unit for self-claim trial access."
+        },
+        "defaultAdminTrialValue": {
+          "type": "number",
+          "description": "Default numeric duration prefilled when Admin grants a trial to a user (1 to 3650)."
+        },
+        "defaultAdminTrialUnit": {
+          "type": "string",
+          "enum": ["minutes", "hours", "days"],
+          "description": "Default time unit prefilled when Admin grants a trial to a user."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last config update."
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of admin who last updated settings."
+        }
+      },
+      "required": [
+        "subscriptionRequired",
+        "monthlyPriceBdt",
+        "quarterlyPriceBdt",
+        "yearlyPriceBdt",
+        "bkashNumber",
+        "nagadNumber",
+        "whatsappNumber",
+        "supportNoticeEn",
+        "supportNoticeBn",
+        "updatedAt",
+        "updatedBy"
+      ]
+    },
+    "UserSubscription": {
+      "title": "UserSubscription",
+      "description": "Active, expired, or suspended subscription record with browser and tab permission quotas.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Subscriber email address."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Subscriber display name."
+        },
+        "planId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Subscription package identifier."
+        },
+        "planName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Human-readable package name."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "expired", "suspended"],
+          "description": "Current subscription status."
+        },
+        "startsAtMs": {
+          "type": "number",
+          "description": "Subscription start time in epoch milliseconds."
+        },
+        "expiresAtMs": {
+          "type": "number",
+          "description": "Subscription expiration time in epoch milliseconds."
+        },
+        "allowMultiBrowser": {
+          "type": "boolean",
+          "description": "Admin permission allowing use across multiple PCs or browsers (default false = 1 PC / 1 browser)."
+        },
+        "maxBrowsers": {
+          "type": "number",
+          "description": "Maximum concurrent browsers permitted (1 to 20, default 1)."
+        },
+        "allowMultiTab": {
+          "type": "boolean",
+          "description": "Admin permission allowing use across multiple tabs simultaneously (default false = 1 tab)."
+        },
+        "maxTabs": {
+          "type": "number",
+          "description": "Maximum concurrent tabs permitted (1 to 20, default 1)."
+        },
+        "boundDeviceId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "description": "Primary bound PC/browser fingerprint ID when single-browser mode is active."
+        },
+        "boundDeviceLabel": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Readable OS and browser label for the bound device."
+        },
+        "activatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Admin UID or 'license_key' indicating activation source."
+        },
+        "licenseKey": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "Redeemed license key code if activated via key, otherwise empty string."
+        },
+        "note": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300,
+          "description": "Optional administrative note."
+        },
+        "isTrial": {
+          "type": "boolean",
+          "description": "True when the active entitlement is an experimental/trial access window."
+        },
+        "trialUsed": {
+          "type": "boolean",
+          "description": "True once the user has consumed a trial window, preventing repeat self-claims."
+        },
+        "durationLabel": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60,
+          "description": "Human-readable granted duration label (e.g. '2 Hours Trial' or '30 Days')."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last modification."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "planId",
+        "status",
+        "startsAtMs",
+        "expiresAtMs",
+        "activatedBy",
+        "licenseKey",
+        "note",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SubscriptionRequest": {
+      "title": "SubscriptionRequest",
+      "description": "User-submitted payment and subscription activation request awaiting admin review.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Request document ID."
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Applicant Firebase Auth UID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Applicant email address."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Applicant display name."
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 30,
+          "description": "Applicant phone or payment sender number (optional for auto login approval requests)."
+        },
+        "planId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Requested subscription package ID."
+        },
+        "planName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Requested package display name."
+        },
+        "requestType": {
+          "type": "string",
+          "enum": ["payment", "login_approval", "trial_request"],
+          "description": "Whether the request is a payment submission, automatic new-login approval request, or trial request."
+        },
+        "durationDays": {
+          "type": "number",
+          "description": "Requested package duration in days."
+        },
+        "maxBrowsers": {
+          "type": "number",
+          "description": "Requested browser allowance."
+        },
+        "maxTabs": {
+          "type": "number",
+          "description": "Requested tab allowance."
+        },
+        "amountBdt": {
+          "type": "number",
+          "description": "Amount paid in BDT."
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["bkash", "nagad", "rocket", "bank", "other"],
+          "description": "Payment channel used."
+        },
+        "transactionId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80,
+          "description": "Payment transaction reference ID (or marker for login/trial requests)."
+        },
+        "note": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300,
+          "description": "Optional note from applicant."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"],
+          "description": "Approval workflow status."
+        },
+        "adminNote": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300,
+          "description": "Optional note added by admin on approval or rejection."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "uid",
+        "email",
+        "displayName",
+        "phone",
+        "planId",
+        "amountBdt",
+        "paymentMethod",
+        "transactionId",
+        "note",
+        "status",
+        "adminNote",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LicenseKey": {
+      "title": "LicenseKey",
+      "description": "Admin-generated single-use subscription license key with browser and tab quota configuration.",
+      "type": "object",
+      "properties": {
+        "keyCode": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[A-Z0-9\\-]+$",
+          "description": "Unique uppercase license key matching document ID."
+        },
+        "planId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Subscription package ID granted by this key."
+        },
+        "planName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Display name of the package."
+        },
+        "durationDays": {
+          "type": "number",
+          "description": "Duration in days granted upon redemption (0 to 3650)."
+        },
+        "durationMinutes": {
+          "type": "number",
+          "description": "Optional exact duration in minutes for short timed trial keys (1 to 5256000)."
+        },
+        "isTrial": {
+          "type": "boolean",
+          "description": "Whether redeeming this key grants experimental/trial access."
+        },
+        "maxBrowsers": {
+          "type": "number",
+          "description": "Maximum concurrent browsers granted by this key (1 to 20)."
+        },
+        "maxTabs": {
+          "type": "number",
+          "description": "Maximum concurrent tabs granted by this key (1 to 20)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "redeemed", "revoked"],
+          "description": "Key lifecycle status."
+        },
+        "assignedEmail": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200,
+          "description": "Optional subscriber email restriction (empty string allows any verified user)."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Admin reference label or client note."
+        },
+        "redeemedByUid": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "description": "UID of the user who redeemed the key (empty string while active)."
+        },
+        "redeemedByEmail": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200,
+          "description": "Email of the user who redeemed the key (empty string while active)."
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Admin UID that generated this key."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "keyCode",
+        "planId",
+        "durationDays",
+        "status",
+        "assignedEmail",
+        "label",
+        "redeemedByUid",
+        "redeemedByEmail",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{userId}": {
+      "schema": {
+        "$ref": "#/entities/AdminUser"
+      },
+      "description": "Admin role lookup records."
+    },
+    "/appConfig/{configId}": {
+      "schema": {
+        "$ref": "#/entities/SubscriptionAppConfig"
+      },
+      "description": "Global dynamic subscription packages, pricing, payment details, and gating config (singleton: subscriptionSettings)."
+    },
+    "/subscriptions/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserSubscription"
+      },
+      "description": "Per-user subscription entitlements and device/browser/tab quotas keyed by Firebase Auth UID."
+    },
+    "/subscriptionRequests/{requestId}": {
+      "schema": {
+        "$ref": "#/entities/SubscriptionRequest"
+      },
+      "description": "User payment submission requests for admin subscription approval."
+    },
+    "/licenseKeys/{keyId}": {
+      "schema": {
+        "$ref": "#/entities/LicenseKey"
+      },
+      "description": "Single-use subscription activation license keys generated by Admin."
+    }
+  }
+}

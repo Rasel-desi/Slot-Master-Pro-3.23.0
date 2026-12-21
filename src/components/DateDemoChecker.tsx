@@ -238,7 +238,7 @@ export function DateDemoChecker({
   ];
 
   return (
-    <section className="rounded-xl border border-violet-500/35 dark:border-violet-500/30 bg-white dark:bg-[#0D1624] p-5 space-y-4">
+    <section className="rounded-xl border-2 border-violet-500/45 dark:border-violet-400/40 bg-white dark:bg-[#0D1624] p-5 space-y-4 shadow-xs">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
           <CalendarCheck2 className="h-4 w-4 text-violet-500 shrink-0" />

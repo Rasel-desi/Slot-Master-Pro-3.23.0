@@ -737,18 +737,62 @@ export function ProfilesManager({
           }
         : slot
     );
-    const shouldClearMain =
-      slotIndex === 0 || latest.extractedApplicant?.sourceSlotIndex === slotIndex;
+    const hasRemainingPdf = updatedSlots.some((w) => Boolean(w.fileName || w.fileId));
+    const shouldClearForm =
+      slotIndex === 0 ||
+      latest.extractedApplicant?.sourceSlotIndex === slotIndex ||
+      !hasRemainingPdf;
     const key = slotStateKey(latest.id, slotIndex);
     setExtractErrorBySlot((prev) => ({...prev, [key]: null}));
     setExtractingBySlot((prev) => ({...prev, [key]: false}));
-    const nextProfile: ProfileSettings = syncProfileLabel({
-      ...latest,
-      webfiles: updatedSlots,
-      extractedApplicant: shouldClearMain ? null : latest.extractedApplicant,
-    });
+
+    const realIndex = Math.max(
+      1,
+      profiles
+        .filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID)
+        .findIndex((p) => p.id === latest.id) + 1
+    );
+
+    const clearedBase: ProfileSettings = shouldClearForm
+      ? {
+          ...latest,
+          label: latest.isDemo || latest.id === DEMO_PROFILE_ID ? latest.label : `Person ${realIndex}`,
+          applicantName: '',
+          dateOfBirth: '',
+          email: '',
+          phone: '',
+          portalPassword: '',
+          portalUserNote: '',
+          missionId: IVAC_MISSIONS[0].id,
+          centerId: IVAC_MISSIONS[0].centers[0]?.id || '',
+          visaCategory: 'medical',
+          extractedApplicant: null,
+          lastConfirmed: null,
+          webfiles: updatedSlots,
+        }
+      : {
+          ...latest,
+          webfiles: updatedSlots,
+          extractedApplicant: latest.extractedApplicant,
+        };
+
+    const nextProfile: ProfileSettings = syncProfileLabel(clearedBase);
     activeProfileRef.current = nextProfile;
     onUpdateProfile(nextProfile);
+    if (shouldClearForm) {
+      onUpdateProfileOtp?.(latest.id, '', false);
+      onLog(
+        'info',
+        `Removed PDF #${slotIndex + 1} and cleared all form fields for ${nextProfile.label}.`,
+        `PDF #${slotIndex + 1} রিমুভ করা হয়েছে এবং ফর্মের সকল তথ্য মুছে ফেলা হয়েছে।`
+      );
+    } else {
+      onLog(
+        'info',
+        `Removed PDF #${slotIndex + 1} from ${nextProfile.label}.`,
+        `${nextProfile.label} থেকে PDF #${slotIndex + 1} রিমুভ করা হয়েছে।`
+      );
+    }
   };
 
   const toggleDate = (date: string) => {
@@ -1039,6 +1083,15 @@ export function ProfilesManager({
           </div>
 
           <div className="divide-y divide-slate-200 dark:divide-slate-800">
+            {realProfiles.length === 0 && !searchQuery && (
+              <div className="p-4 text-center space-y-2">
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {lang === 'en'
+                    ? 'No real profile uploaded yet. Click "+ New Profile" or "Bulk PDF Upload" above.'
+                    : 'এখনো কোনো প্রোফাইল আপলোড করা নেই। উপরের "নতুন প্রোফাইল" বা "বাল্ক PDF আপলোড" ব্যবহার করুন।'}
+                </p>
+              </div>
+            )}
             {filteredProfiles.length === 0 ? (
               <p className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                 {lang === 'en'
@@ -1048,23 +1101,31 @@ export function ProfilesManager({
             ) : (
               filteredProfiles.map((p) => {
                 const active = p.id === activeProfile.id;
+                const isDemoRow = Boolean(p.isDemo || p.id === DEMO_PROFILE_ID);
                 const confirmingDelete = pendingDeleteId === p.id;
                 const mission = IVAC_MISSIONS.find((m) => m.id === p.missionId);
                 const pdfReady = p.webfiles.filter((w) => w.status === 'uploaded').length;
                 const pdfTotal = p.webfiles.filter((w) => Boolean(w.fileName)).length;
-                return (
+                const rowContent = (
                   <div
-                    key={p.id}
                     onClick={() => {
                       onSelectProfile(p.id);
                       if (pendingDeleteId && pendingDeleteId !== p.id) {
                         setPendingDeleteId(null);
                       }
                     }}
-                    className={`p-4 cursor-pointer transition-all duration-300 ease-out ${
-                      active
-                        ? 'bg-emerald-500/8 dark:bg-emerald-500/12 inset-shadow-xs'
-                        : 'hover:bg-slate-50/90 dark:hover:bg-slate-800/50 hover:pl-4.5'
+                    className={`cursor-pointer transition-all duration-300 ease-out ${
+                      isDemoRow
+                        ? `rounded-xl border-2 p-3.5 ${
+                            active
+                              ? 'border-violet-500 dark:border-violet-400 bg-violet-500/12 dark:bg-violet-500/15 shadow-xs'
+                              : 'border-violet-500/50 dark:border-violet-400/45 bg-violet-50/55 dark:bg-violet-950/25 hover:border-violet-500/80'
+                          }`
+                        : `p-4 ${
+                            active
+                              ? 'bg-emerald-500/8 dark:bg-emerald-500/12 inset-shadow-xs'
+                              : 'hover:bg-slate-50/90 dark:hover:bg-slate-800/50 hover:pl-4.5'
+                          }`
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
@@ -1118,7 +1179,7 @@ export function ProfilesManager({
                             <Copy className="h-3.5 w-3.5" />
                           </button>
                         )}
-                        {!(p.isDemo || p.id === DEMO_PROFILE_ID) && realProfiles.length > 1 && (
+                        {!(p.isDemo || p.id === DEMO_PROFILE_ID) && (
                           <button
                             type="button"
                             onClick={() =>
@@ -1206,7 +1267,7 @@ export function ProfilesManager({
                       </div>
                     )}
 
-                    {confirmingDelete && !(p.isDemo || p.id === DEMO_PROFILE_ID) && realProfiles.length > 1 && (
+                    {confirmingDelete && !(p.isDemo || p.id === DEMO_PROFILE_ID) && (
                       <div
                         className="mt-2.5 rounded-lg border border-rose-500/40 bg-rose-500/8 p-2.5 space-y-2"
                         onClick={(e) => e.stopPropagation()}
@@ -1274,8 +1335,16 @@ export function ProfilesManager({
                   </div>
                 )}
               </div>
-            );
-          })
+                );
+
+                return isDemoRow ? (
+                  <div key={p.id} className="p-3 bg-violet-50/25 dark:bg-violet-950/10">
+                    {rowContent}
+                  </div>
+                ) : (
+                  <div key={p.id}>{rowContent}</div>
+                );
+              })
             )}
           </div>
         </aside>
@@ -1283,7 +1352,7 @@ export function ProfilesManager({
         {/* Right: Active Profile Settings + 4 PDFs */}
         <div className="lg:col-span-8 space-y-6">
           {isDemoActive && (
-            <div className="rounded-xl border border-violet-500/45 bg-violet-500/10 p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="rounded-xl border-2 border-violet-500/50 dark:border-violet-400/45 bg-violet-500/10 p-4 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-start gap-2.5 min-w-0">
                 <ShieldCheck className="h-5 w-5 text-violet-600 dark:text-violet-400 shrink-0 mt-0.5" />
                 <div className="text-xs text-violet-950 dark:text-violet-100 space-y-0.5">

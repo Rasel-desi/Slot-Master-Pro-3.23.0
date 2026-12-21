@@ -37,6 +37,7 @@ import {
   ExternalLink,
   Copy,
   Check,
+  Keyboard,
 } from 'lucide-react';
 import {useMemo, useState} from 'react';
 import {AnimatePresence, motion} from 'motion/react';
@@ -45,6 +46,7 @@ import {IVAC_MISSIONS, PAYMENT_PROVIDERS} from '../data/ivacCatalog';
 import {matchProfileFieldsFromApplicant} from '../utils/pdfExtractor';
 import {isChromeExtension} from '../utils/extRuntime';
 import {DateDemoChecker} from './DateDemoChecker';
+import {PreDropReadinessBar, evaluateProfilesReadiness} from './PreDropReadinessBar';
 import {ProfileOtpTimerBar} from './ProfileOtpTimerBar';
 import {ProfileStatusMatrix} from './ProfileStatusMatrix';
 import {ScheduleTimerBar} from './ScheduleTimerBar';
@@ -124,6 +126,9 @@ interface RunConsoleProps {
   boundTabs: Record<string, {tabId: number; url: string; active: boolean}>;
   onLaunchProfileTab: (profile: ProfileSettings) => void;
   onExpressAutoFillPayment: () => void;
+  vaultCredentials: VaultCredential[];
+  vaultUnlocked: boolean;
+  onOpenCookiesSettings: (profileId: string) => void;
   schedule: ScheduleConfig;
   onScheduleChange: (next: ScheduleConfig) => void;
   onLog: (level: LogEntry['level'], en: string, bn: string) => void;
@@ -277,6 +282,9 @@ export function RunConsole({
   boundTabs,
   onLaunchProfileTab,
   onExpressAutoFillPayment,
+  vaultCredentials,
+  vaultUnlocked,
+  onOpenCookiesSettings,
   schedule,
   onScheduleChange,
   onLog,
@@ -288,8 +296,29 @@ export function RunConsole({
   const [showFullHealReport, setShowFullHealReport] = useState(false);
   const [visiblePasswords, setVisiblePasswords] = useState<Record<string, boolean>>({});
   const [copiedPaymentField, setCopiedPaymentField] = useState<string | null>(null);
+  const [readinessExpanded, setReadinessExpanded] = useState(false);
+  const [preStartWarningActive, setPreStartWarningActive] = useState(false);
+  const [showHotkeysBar, setShowHotkeysBar] = useState(false);
   const inExt = isChromeExtension();
   const inCooldown = Boolean(smartRetry.cooldownUntil && smartRetry.cooldownUntil > otpTimerNow);
+
+  const handleStartSelectedChecked = () => {
+    const check = evaluateProfilesReadiness(
+      profiles,
+      selectedProfileIds,
+      vaultCredentials,
+      vaultUnlocked,
+      lang,
+      otpTimerNow
+    );
+    if (check.criticalIssueCount > 0 && !preStartWarningActive) {
+      setReadinessExpanded(true);
+      setPreStartWarningActive(true);
+      return;
+    }
+    setPreStartWarningActive(false);
+    onStartSelected();
+  };
 
   const handleCopyPaymentQuick = async (field: string, val: string) => {
     if (!val) return;
@@ -306,6 +335,7 @@ export function RunConsole({
   };
 
   const realProfiles = useMemo(() => profiles.filter((p) => !p.isDemo), [profiles]);
+  const demoProfiles = useMemo(() => profiles.filter((p) => p.isDemo), [profiles]);
   const firstRealProfile = realProfiles[0] || profiles[0];
   const profile = activeProfile;
   const state = profileStates[profile.id] || {
@@ -509,7 +539,7 @@ export function RunConsole({
             </button>
             <button
               type="button"
-              onClick={onStartSelected}
+              onClick={handleStartSelectedChecked}
               disabled={selectedProfileIds.length === 0}
               className="ctrl-btn-spin ctrl-btn-start inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-500 dark:from-emerald-500 dark:via-emerald-400 dark:to-teal-400 px-3.5 py-1.5 text-xs font-bold text-white dark:text-slate-950 shadow-sm shadow-emerald-600/25 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
             >
@@ -611,8 +641,48 @@ export function RunConsole({
                 <span className="hidden md:inline">{lang === 'en' ? 'Split Console' : 'স্প্লিট কনসোল'}</span>
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={() => setShowHotkeysBar((prev) => !prev)}
+              title={lang === 'en' ? 'Keyboard shortcuts' : 'কিবোর্ড শর্টকাট'}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                showHotkeysBar
+                  ? 'border-emerald-500/50 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Keyboard className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden xl:inline">{lang === 'en' ? 'Keys' : 'শর্টকাট'}</span>
+            </button>
           </div>
         </div>
+
+        {/* Optional 1-Line Keyboard Shortcuts Hint Bar */}
+        {showHotkeysBar && (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#08101C] px-3 py-2 text-[11px] text-slate-600 dark:text-slate-300">
+            <span>
+              <kbd className="font-mono font-bold text-slate-900 dark:text-slate-100">Alt+S</kbd>{' '}
+              {lang === 'en' ? 'Start / Pause' : 'স্টার্ট / পজ'}
+            </span>
+            <span>
+              <kbd className="font-mono font-bold text-slate-900 dark:text-slate-100">Alt+L</kbd>{' '}
+              {lang === 'en' ? 'Multi Sign-In' : 'মাল্টি সাইন-ইন'}
+            </span>
+            <span>
+              <kbd className="font-mono font-bold text-slate-900 dark:text-slate-100">Alt+M</kbd>{' '}
+              {lang === 'en' ? 'Stop Siren' : 'সাইরেন বন্ধ'}
+            </span>
+            <span>
+              <kbd className="font-mono font-bold text-slate-900 dark:text-slate-100">Alt+R</kbd>{' '}
+              {lang === 'en' ? 'Check Live Server' : 'সার্ভার চেক'}
+            </span>
+            <span>
+              <kbd className="font-mono font-bold text-slate-900 dark:text-slate-100">Alt+1/2/3</kbd>{' '}
+              {lang === 'en' ? 'Cards / Grid / Split' : 'কার্ড / গ্রিড / স্প্লিট'}
+            </span>
+          </div>
+        )}
 
         {/* Cron-Style Scheduling Timer */}
         <ScheduleTimerBar
@@ -632,6 +702,28 @@ export function RunConsole({
           onSelectPreset={onSelectRetryPreset}
           onToggleAutoCooldown={onToggleAutoCooldown}
           onCancelCooldown={onCancelCooldown}
+        />
+
+        {/* Pre-Drop Readiness Check & Cookie Expiry Warning */}
+        <PreDropReadinessBar
+          lang={lang}
+          profiles={profiles}
+          selectedProfileIds={selectedProfileIds}
+          vaultCredentials={vaultCredentials}
+          vaultUnlocked={vaultUnlocked}
+          nowMs={otpTimerNow}
+          expanded={readinessExpanded}
+          triggeredBeforeStart={preStartWarningActive}
+          onToggleExpanded={() => setReadinessExpanded((prev) => !prev)}
+          onStartAnyway={() => {
+            setPreStartWarningActive(false);
+            setReadinessExpanded(false);
+            onStartSelected();
+          }}
+          onDismissPreStart={() => setPreStartWarningActive(false)}
+          onEditProfile={onEditProfile}
+          onOpenVault={onOpenVault}
+          onOpenCookiesSettings={onOpenCookiesSettings}
         />
 
         {consoleViewMode === 'matrix' ? (
@@ -685,8 +777,8 @@ export function RunConsole({
           />
         ) : (
         /* Selectable Parallel Profile Tiles with Photo, Main Name & Large Controls */
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
-          {profiles.map((p) => {
+        (() => {
+          const renderProfileCard = (p: ProfileSettings) => {
             const pState = profileStates[p.id];
             const isSelected = selectedProfileIds.includes(p.id);
             const isActiveView = p.id === profile.id;
@@ -773,6 +865,10 @@ export function RunConsole({
               ? `${visuals.cardBorder} ${visuals.pulseClass}`
               : visuals.shouldPulse
               ? `${visuals.cardBorder} ${visuals.pulseClass}`
+              : p.isDemo
+              ? isActiveView
+                ? 'border-violet-500 dark:border-violet-400 bg-gradient-to-b from-violet-50/80 to-white dark:from-[#171636] dark:to-[#0C1626]'
+                : 'border-violet-500/45 dark:border-violet-400/40 bg-white dark:bg-[#0D1624]'
               : isActiveView
               ? 'border-emerald-500/65 dark:border-emerald-400/55 bg-gradient-to-b from-slate-50/90 to-white dark:from-[#101F34] dark:to-[#0C1626]'
               : visuals.cardBorder;
@@ -1518,8 +1614,62 @@ export function RunConsole({
                 </div>
               </motion.div>
             );
-          })}
-        </div>
+          };
+
+          return (
+            <div className="space-y-4">
+              {realProfiles.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-[#08101C]/70 p-6 text-center space-y-2.5">
+                  <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+                    {lang === 'en'
+                      ? 'No applicant profile uploaded yet'
+                      : 'এখনো কোনো প্রোফাইল আপলোড করা হয়নি'}
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                    {lang === 'en'
+                      ? 'Add a new profile or upload applicant PDF files from the Profiles tab to start live date booking.'
+                      : 'লাইভ ডেট হিট শুরু করতে নতুন প্রোফাইল যোগ করুন অথবা প্রোফাইল ট্যাব থেকে আবেদনকারীর PDF আপলোড করুন।'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={onAddProfile}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-3.5 py-2 text-xs font-bold text-white dark:text-slate-950 shadow-xs transition-colors cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>{lang === 'en' ? 'Add New Profile' : 'নতুন প্রোফাইল যোগ করুন'}</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+                  {realProfiles.map(renderProfileCard)}
+                </div>
+              )}
+
+              {demoProfiles.length > 0 && (
+                <div className="rounded-xl border-2 border-violet-500/55 dark:border-violet-400/50 bg-violet-50/45 dark:bg-violet-950/15 p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-violet-500/25 dark:border-violet-400/20">
+                    <div className="flex items-center gap-2 text-xs font-bold text-violet-800 dark:text-violet-200">
+                      <ShieldCheck className="h-4 w-4 text-violet-600 dark:text-violet-400 shrink-0" />
+                      <span>
+                        {lang === 'en'
+                          ? 'Demo Test Card (Isolated Sandbox)'
+                          : 'ডেমো টেস্ট কার্ড (আলাদা স্যান্ডবক্স)'}
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-medium text-violet-700/90 dark:text-violet-300/80">
+                      {lang === 'en'
+                        ? 'Separate from your real uploaded profiles'
+                        : 'আপনার আসল আপলোডকৃত প্রোফাইল থেকে সম্পূর্ণ আলাদা'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+                    {demoProfiles.map(renderProfileCard)}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()
         )}
       </section>
 
