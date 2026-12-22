@@ -2,9 +2,9 @@ import {Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState} from 
 import {Crown, Power, Puzzle, Settings, ShieldCheck, Smartphone} from 'lucide-react';
 import {onAuthStateChanged, type User} from 'firebase/auth';
 import {ExtensionHeader} from './components/ExtensionHeader';
+import {OtpReceiveLinkBar} from './components/OtpReceiveLinkBar';
 import {RunConsole} from './components/RunConsole';
 import {TopSlotOpenBanner} from './components/TopSlotOpenBanner';
-import {SubscriptionGate} from './components/SubscriptionGate';
 import {SessionLimitOverlay, type SessionBlockState} from './components/SessionLimitOverlay';
 import {auth} from './firebase';
 import {
@@ -66,6 +66,11 @@ const SettingsPanel = lazy(() =>
 const SubscriptionAdminPanel = lazy(() =>
   import('./components/SubscriptionAdminPanel').then((m) => ({
     default: m.SubscriptionAdminPanel,
+  }))
+);
+const SubscriptionGate = lazy(() =>
+  import('./components/SubscriptionGate').then((m) => ({
+    default: m.SubscriptionGate,
   }))
 );
 import {COPY} from './data/i18n';
@@ -549,17 +554,24 @@ export default function App() {
     }
   }, [consoleViewMode]);
 
-  // Poll bound Chrome IVAC tabs when running inside Chrome Extension
+  // Poll bound Chrome IVAC tabs when running inside Chrome Extension (skip when hidden & avoid no-op re-renders)
   useEffect(() => {
     if (!isChromeExtension()) return;
     let active = true;
+    let lastSig = '';
     const refresh = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void queryBoundProfileTabs().then((map) => {
-        if (active) setBoundTabs(map);
+        if (!active) return;
+        const sig = JSON.stringify(map);
+        if (sig !== lastSig) {
+          lastSig = sig;
+          setBoundTabs(map);
+        }
       });
     };
     refresh();
-    const id = window.setInterval(refresh, 3000);
+    const id = window.setInterval(refresh, 8000);
     return () => {
       active = false;
       window.clearInterval(id);
@@ -590,7 +602,10 @@ export default function App() {
 
   useEffect(() => {
     if (!isChromeExtension()) return;
-    syncExtActiveProfile(activeProfile, profiles);
+    const timer = window.setTimeout(() => {
+      syncExtActiveProfile(activeProfile, profiles);
+    }, 280);
+    return () => window.clearTimeout(timer);
   }, [activeProfile, profiles]);
 
   const handleCheckExtensionUpdate = useCallback(
@@ -1953,8 +1968,9 @@ export default function App() {
     }
   }, [addLog, clearBatchStartTimers, startProfile, updateProfileState]);
 
-  // Cron-style auto-scheduler polling loop (1s resolution for exact time-of-day launches)
+  // Cron-style auto-scheduler polling loop (only runs when scheduler is enabled -> 0 CPU when off)
   useEffect(() => {
+    if (!appEnabled || !schedule.enabled) return;
     const intervalId = window.setInterval(() => {
       const cfg = scheduleRef.current;
       if (!appEnabledRef.current || !cfg.enabled) return;
@@ -2007,7 +2023,7 @@ export default function App() {
     }, 1000);
 
     return () => window.clearInterval(intervalId);
-  }, [addLog, handleStartSelected]);
+  }, [addLog, appEnabled, handleStartSelected, schedule.enabled]);
 
   const handlePauseSelected = useCallback(() => {
     clearBatchStartTimers();
@@ -2517,8 +2533,10 @@ export default function App() {
       });
       requestExtLiveDateServerCheck();
       const interval = window.setInterval(() => {
-        requestExtLiveDateServerCheck();
-      }, 6000);
+        if (typeof document === 'undefined' || !document.hidden) {
+          requestExtLiveDateServerCheck();
+        }
+      }, 10000);
       return () => {
         cancelled = true;
         window.clearInterval(interval);
@@ -3043,8 +3061,9 @@ export default function App() {
     [profiles]
   );
 
-  // Real-time Android OTP Relay Polling (/api/otp/latest) across ALL profiles' pairing codes
+  // Real-time Android OTP Relay Polling (/api/otp/latest) across ALL profiles' pairing codes (Web App only; Extension background.js handles relay polling natively)
   useEffect(() => {
+    if (isChromeExtension()) return;
     const codes = allPairingCodesKey ? allPairingCodesKey.split(',').filter(Boolean) : [];
     if (!appEnabled || !liveSyncEnabled || mobileSenderMode || codes.length === 0) return;
 
@@ -3055,7 +3074,7 @@ export default function App() {
     }
 
     let cancelled = false;
-    const inExt = isChromeExtension();
+    const inExt = false;
     const poll = async () => {
       try {
         for (const code of codes) {
@@ -3263,7 +3282,12 @@ export default function App() {
     if (userSubscription?.status === 'suspended') return;
     if (autoRequestedUidRef.current === authUser.uid) return;
     autoRequestedUidRef.current = authUser.uid;
-    void ensureLoginApprovalRequest(authUser);
+    void ensureLoginApprovalRequest(authUser).catch((err) => {
+      console.error('[SlotMasterPro] Auto login approval request failed:', err);
+      if (autoRequestedUidRef.current === authUser.uid) {
+        autoRequestedUidRef.current = null;
+      }
+    });
   }, [isExtMode, authReady, authUser, isAdminUser, userSubscription, accessClockMs]);
 
   const hasSubscriptionAccess = useMemo(() => {
@@ -3505,21 +3529,23 @@ export default function App() {
 
   if (!hasSubscriptionAccess) {
     return (
-      <SubscriptionGate
-        lang={lang}
-        onLangChange={setLang}
-        theme={theme}
-        onThemeToggle={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-        isExtensionMode={isExtMode}
-        user={authUser}
-        subscription={userSubscription}
-        config={subConfig}
-        onRefreshStatus={() => setSubRefreshNonce((n) => n + 1)}
-        onExtPassVerified={(verified) => {
-          setExtPassInfo(verified);
-          setIsAdminUser(verified.role === 'admin');
-        }}
-      />
+      <Suspense fallback={tabFallback}>
+        <SubscriptionGate
+          lang={lang}
+          onLangChange={setLang}
+          theme={theme}
+          onThemeToggle={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+          isExtensionMode={isExtMode}
+          user={authUser}
+          subscription={userSubscription}
+          config={subConfig}
+          onRefreshStatus={() => setSubRefreshNonce((n) => n + 1)}
+          onExtPassVerified={(verified) => {
+            setExtPassInfo(verified);
+            setIsAdminUser(verified.role === 'admin');
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -3618,6 +3644,15 @@ export default function App() {
             });
           }, 120);
         }}
+      />
+
+      {/* Universal Copyable OTP Receive Webhook Link — Visible on ALL Panels */}
+      <OtpReceiveLinkBar
+        lang={lang}
+        pairingCode={activeProfile.androidPairingCode}
+        profileLabel={activeProfile.label}
+        latestOtp={otpEvents[0] || null}
+        onLog={(level, en, bn) => addLog(level, en, bn)}
       />
 
       {/* Slot Open & Live Date Server Notification at the VERY TOP */}

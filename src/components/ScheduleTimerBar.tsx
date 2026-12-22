@@ -42,9 +42,11 @@ export function ScheduleTimerBar({
   const [nowTick, setNowTick] = useState(() => new Date());
 
   useEffect(() => {
+    if (!schedule.enabled && !expanded) return;
+    setNowTick(new Date());
     const id = window.setInterval(() => setNowTick(new Date()), 1000);
     return () => window.clearInterval(id);
-  }, []);
+  }, [schedule.enabled, expanded]);
 
   const cronValid =
     schedule.mode === 'daily' || parseCronExpression(schedule.cronExpression) !== null;

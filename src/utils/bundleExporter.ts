@@ -6242,77 +6242,92 @@ export function getExtensionContentJs(): string {
     return null;
   }
 
-  async function runAutoAssistPass() {
-    if (!contextAlive || !appEnabled || !isContextValid()) return;
-    const prof = await ensureActiveProfileLoaded();
+  let autoPassInFlight = false;
+  let lastAutoPassAt = 0;
 
-    // 1. Always check pending or freshly received OTP first & fill live server (respecting Auto vs Manual)!
-    if (pendingOtp && Date.now() < pendingOtpExpiresAt) {
-      if (fillOtpInDocument(pendingOtp, true, pendingOtpForceManual)) {
-        pendingOtp = null;
-        pendingOtpForceManual = false;
+  async function runAutoAssistPass(forceRun) {
+    if (!contextAlive || !appEnabled || !isContextValid()) return;
+    const now = Date.now();
+    const minGap = currentState === 'running' ? 220 : 650;
+    if (autoPassInFlight) return;
+    if (!forceRun && now - lastAutoPassAt < minGap) return;
+    autoPassInFlight = true;
+    lastAutoPassAt = now;
+    try {
+      const prof = await ensureActiveProfileLoaded();
+
+      // 1. Always check pending or freshly received OTP first & fill live server (respecting Auto vs Manual)!
+      if (pendingOtp && Date.now() < pendingOtpExpiresAt) {
+        if (fillOtpInDocument(pendingOtp, true, pendingOtpForceManual)) {
+          pendingOtp = null;
+          pendingOtpForceManual = false;
+          return;
+        }
+      }
+      if (await tryConsumeStoredOtp()) {
         return;
       }
-    }
-    if (await tryConsumeStoredOtp()) {
-      return;
-    }
 
-    if (!isIvacSite) return;
-    // Report real live IVAC date-server status & SMS OTP expiry countdown to background.js
-    pushLiveDateServerReport(false);
-    pushLiveOtpTimerState(false);
-    if (!prof) {
-      setHudHint('Open Extension once to sync profile');
-      return;
-    }
-
-    // NEVER auto-sign-in on login/signin screen! Wait for user to click "Hit Sign-In" in Extension.
-    if (isSignInScreen()) {
-      if (hasEmptyOtpField()) {
-        setHudHint(\`Waiting Android OTP\${activePairingCode ? ' (' + activePairingCode + ')' : ''}...\`);
-      } else {
-        setHudHint('Manual Sign-In — Click "Hit Sign-In" in Extension');
+      if (!isIvacSite) return;
+      // Report real live IVAC date-server status & SMS OTP expiry countdown to background.js
+      pushLiveDateServerReport(false);
+      pushLiveOtpTimerState(false);
+      if (!prof) {
+        setHudHint('Open Extension once to sync profile');
+        return;
       }
-      return;
-    }
 
-    // 2. Auto-fill visible post-login form/cascading dropdowns & checkboxes
-    if (autoFillOnLoad || currentState === 'running') {
-      const res = fillProfileFields(prof);
-      if (res.filled > 0) {
-        flashHud(\`FILLED (\${res.filled})\`);
-        setHudHint(\`Auto-filled \${res.filled} field(s)\`);
-        reportLiveStep(
-          'auto_fill',
-          \`Auto-filled \${res.filled} field(s) on \${location.hostname}.\`,
-          \`\${location.hostname} পেজে \${res.filled}টি তথ্য অটো-ফিলাপ হয়েছে।\`,
-          'info'
-        );
+      // NEVER auto-sign-in on login/signin screen! Wait for user to click "Hit Sign-In" in Extension.
+      if (isSignInScreen()) {
+        if (hasEmptyOtpField()) {
+          setHudHint(\`Waiting Android OTP\${activePairingCode ? ' (' + activePairingCode + ')' : ''}...\`);
+        } else {
+          setHudHint('Manual Sign-In — Click "Hit Sign-In" in Extension');
+        }
+        return;
       }
-    }
 
-    // 3. Check for open appointment dates & time slots
-    const foundSlot = checkForAvailableSlots(prof);
-    if (foundSlot) {
-      if (currentState === 'running') {
-        currentState = 'paused';
-        stopLoop();
+      // 2. Auto-fill visible post-login form/cascading dropdowns & checkboxes
+      if (autoFillOnLoad || currentState === 'running') {
+        const res = fillProfileFields(prof);
+        if (res.filled > 0) {
+          flashHud(\`FILLED (\${res.filled})\`);
+          setHudHint(\`Auto-filled \${res.filled} field(s)\`);
+          reportLiveStep(
+            'auto_fill',
+            \`Auto-filled \${res.filled} field(s) on \${location.hostname}.\`,
+            \`\${location.hostname} পেজে \${res.filled}টি তথ্য অটো-ফিলাপ হয়েছে।\`,
+            'info'
+          );
+        }
       }
-      safeSendMessage({ type: 'SLOT_FOUND', date: foundSlot });
-      flashHud('SLOT HIT!');
-      setHudHint(\`Slot hit: \${foundSlot}\`);
-      if (prof.autoJumpToPayment !== false) {
-        setTimeout(() => tryAutoAdvanceStep(prof), 450);
-      }
-      return;
-    }
 
-    // 4. Auto-progress to next step after Sign-In when enabled
-    if (autoAdvanceSteps && (currentState === 'running' || autoFillOnLoad)) {
-      tryAutoAdvanceStep(prof);
+      // 3. Check for open appointment dates & time slots
+      const foundSlot = checkForAvailableSlots(prof);
+      if (foundSlot) {
+        if (currentState === 'running') {
+          currentState = 'paused';
+          stopLoop();
+        }
+        safeSendMessage({ type: 'SLOT_FOUND', date: foundSlot });
+        flashHud('SLOT HIT!');
+        setHudHint(\`Slot hit: \${foundSlot}\`);
+        if (prof.autoJumpToPayment !== false) {
+          setTimeout(() => tryAutoAdvanceStep(prof), 300);
+        }
+        return;
+      }
+
+      // 4. Auto-progress to next step after Sign-In when enabled
+      if (autoAdvanceSteps && (currentState === 'running' || autoFillOnLoad)) {
+        tryAutoAdvanceStep(prof);
+      }
+    } finally {
+      autoPassInFlight = false;
     }
   }
+
+  let cachedAttemptsCount = null;
 
   async function runCheckCycle() {
     try {
@@ -6322,15 +6337,20 @@ export function getExtensionContentJs(): string {
       }
       if (!appEnabled || currentState !== 'running' || !isTopFrame) return;
 
-      const store = await safeStorageGet(['attempts', 'cycle', 'activeProfile']);
-      if (!store) return;
-      const prof = activeProfile || store.activeProfile || (await ensureActiveProfileLoaded());
-      if (prof) activeProfile = prof;
-
-      const nextAttempts = Number(store.attempts || 0) + 1;
+      if (cachedAttemptsCount === null || !activeProfile) {
+        const store = await safeStorageGet(['attempts', 'activeProfile']);
+        if (!store) return;
+        if (cachedAttemptsCount === null) cachedAttemptsCount = Number(store.attempts || 0);
+        if (!activeProfile) {
+          activeProfile = store.activeProfile || (await ensureActiveProfileLoaded());
+        }
+      }
+      const prof = activeProfile;
+      cachedAttemptsCount += 1;
+      const nextAttempts = cachedAttemptsCount;
       const nextCycle = Math.floor((nextAttempts - 1) / Math.max(1, (prof?.preferredDates || []).length || 1)) + 1;
 
-      await runAutoAssistPass();
+      await runAutoAssistPass(true);
 
       if (hasUnsolvedCaptcha()) {
         await safeStorageSet({
@@ -6345,11 +6365,14 @@ export function getExtensionContentJs(): string {
       const dateList = Array.isArray(prof?.preferredDates) ? prof.preferredDates : [];
       const curDate = dateList.length > 0 ? dateList[(nextAttempts - 1) % dateList.length] : 'Scanning';
 
-      await safeStorageSet({
-        attempts: nextAttempts,
-        cycle: nextCycle,
-        stageLabel: \`Checking \${curDate} (#\${nextAttempts})\`,
-      });
+      // Batch storage writes to keep live loop ultra-fast (every 2 attempts or first attempt)
+      if (nextAttempts === 1 || nextAttempts % 2 === 0) {
+        void safeStorageSet({
+          attempts: nextAttempts,
+          cycle: nextCycle,
+          stageLabel: \`Checking \${curDate} (#\${nextAttempts})\`,
+        });
+      }
       updateHud(nextAttempts);
     } catch (_e) {
       if (!isContextValid()) teardownDeadContext();
@@ -6503,7 +6526,7 @@ export function getExtensionContentJs(): string {
   function startLoop() {
     if (!appEnabled || !isTopFrame || !isIvacSite || !isContextValid()) return;
     stopLoop();
-    const intervalMs = Math.max(1500, Math.min(60000, (Number(activeProfile?.retryIntervalSec) || 2) * 1000));
+    const intervalMs = Math.max(800, Math.min(60000, (Number(activeProfile?.retryIntervalSec) || 1.5) * 1000));
     runCheckCycle().catch(() => {});
     checkTimer = setInterval(() => {
       runCheckCycle().catch(() => {});
@@ -6700,14 +6723,23 @@ export function getExtensionContentJs(): string {
 
   function scheduleAutoPass() {
     if (!contextAlive || !appEnabled) return;
+    if (document.hidden && currentState !== 'running') return;
     if (mutationDebounceTimer) clearTimeout(mutationDebounceTimer);
     mutationDebounceTimer = setTimeout(() => {
-      runAutoAssistPass().catch(() => {});
-    }, 260);
+      runAutoAssistPass(false).catch(() => {});
+    }, currentState === 'running' ? 180 : 450);
   }
 
-  observer = new MutationObserver(() => {
-    if (!contextAlive) return;
+  observer = new MutationObserver((mutations) => {
+    if (!contextAlive || !appEnabled) return;
+    // Ignore mutations coming exclusively from our own Floating HUD
+    if (
+      hudHost &&
+      mutations.length > 0 &&
+      mutations.every((m) => m.target === hudHost || hudHost.contains(m.target))
+    ) {
+      return;
+    }
     if (pendingOtp && Date.now() < pendingOtpExpiresAt) {
       if (fillOtpInDocument(pendingOtp, true, pendingOtpForceManual)) {
         pendingOtp = null;
@@ -6717,7 +6749,7 @@ export function getExtensionContentJs(): string {
     }
     scheduleAutoPass();
   });
-  observer.observe(document.documentElement, { childList: true, subtree: true });
+  observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
 
   if (isContextValid()) {
     try {
@@ -6887,11 +6919,16 @@ export function getExtensionContentJs(): string {
       setTimeout(() => {
         pushLiveDateServerReport(true);
         pushLiveOtpTimerState(true);
-      }, 700);
+      }, 450);
       if (isTopFrame) {
+        let otpTickParity = 0;
         otpTimerWatcher = setInterval(() => {
-          if (!contextAlive || !isContextValid()) return;
-          pushLiveOtpTimerState(false);
+          if (!contextAlive || !isContextValid() || document.hidden) return;
+          otpTickParity = (otpTickParity + 1) % 2;
+          // Scan every 1s only while an OTP countdown is active; otherwise scan every 2s to save CPU
+          if (latestOtpTimerState?.active || otpTickParity === 0) {
+            pushLiveOtpTimerState(false);
+          }
         }, 1000);
       }
     }
@@ -6900,13 +6937,13 @@ export function getExtensionContentJs(): string {
     }
 
     if (appEnabled) {
-      setTimeout(() => runAutoAssistPass().catch(() => {}), 450);
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 300);
       autoFlowTimer = setInterval(() => {
-        if (!contextAlive || !appEnabled) return;
+        if (!contextAlive || !appEnabled || document.hidden) return;
         if (currentState !== 'running') {
-          runAutoAssistPass().catch(() => {});
+          runAutoAssistPass(false).catch(() => {});
         }
-      }, 2000);
+      }, 3500);
     }
 
     if (appEnabled && currentState === 'running') {

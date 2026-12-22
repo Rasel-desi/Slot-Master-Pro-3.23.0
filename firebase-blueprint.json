@@ -57,6 +57,10 @@
           "type": "array",
           "description": "Dynamic list of up to 12 customizable subscription packages managed by Admin."
         },
+        "paymentMethods": {
+          "type": "array",
+          "description": "Dynamic list of up to 24 customizable payment methods (mobile banking and multiple structured bank transfer accounts with bankName, branchName, accountNumber, accountName, routingNumber, accountType) managed by Admin."
+        },
         "bkashNumber": {
           "type": "string",
           "minLength": 0,
@@ -359,8 +363,10 @@
         },
         "paymentMethod": {
           "type": "string",
-          "enum": ["bkash", "nagad", "rocket", "bank", "other"],
-          "description": "Payment channel used."
+          "minLength": 1,
+          "maxLength": 60,
+          "pattern": "^[a-zA-Z0-9_\\- .()/]+$",
+          "description": "Payment channel identifier configured by Admin (e.g. bkash, nagad, rocket, upay, bank, or custom method ID)."
         },
         "transactionId": {
           "type": "string",

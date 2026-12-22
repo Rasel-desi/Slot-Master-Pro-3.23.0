@@ -15,7 +15,19 @@ export default defineConfig(() => {
           outDir: 'dist-ext',
           emptyOutDir: true,
           sourcemap: false,
-          assetsInlineLimit: 0,
+          target: 'es2022',
+          cssCodeSplit: true,
+          assetsInlineLimit: 4096,
+          rollupOptions: {
+            output: {
+              manualChunks(id) {
+                if (id.includes('node_modules/firebase')) return 'vendor-firebase';
+                if (id.includes('node_modules/motion')) return 'vendor-motion';
+                if (id.includes('node_modules/lucide-react')) return 'vendor-icons';
+                if (id.includes('node_modules/react')) return 'vendor-react';
+              },
+            },
+          },
         }
       : undefined,
     plugins: [

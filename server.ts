@@ -5,6 +5,7 @@ import os from 'os';
 import {fileURLToPath} from 'url';
 import crypto from 'crypto';
 import JSZip from 'jszip';
+import nodemailer from 'nodemailer';
 import {GoogleGenAI, ThinkingLevel, Type} from '@google/genai';
 import {IVAC_MISSIONS, PAYMENT_PROVIDERS, VISA_CATEGORIES} from './src/data/ivacCatalog.ts';
 import {
@@ -124,9 +125,20 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   const smallJsonParser = express.json({limit: '32kb'});
+  const smallUrlEncodedParser = express.urlencoded({extended: false, limit: '32kb'});
+  const smallTextParser = express.text({type: ['text/plain', 'text/html'], limit: '32kb'});
   app.use((req: Request, res: Response, next) => {
     if (req.path === '/api/pdf/extract-applicant' || req.path === '/api/extension/build-zip') {
       next();
+      return;
+    }
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    if (ct.includes('application/x-www-form-urlencoded')) {
+      smallUrlEncodedParser(req, res, next);
+      return;
+    }
+    if (ct.startsWith('text/')) {
+      smallTextParser(req, res, next);
       return;
     }
     smallJsonParser(req, res, next);
@@ -261,6 +273,137 @@ async function startServer() {
     otpStore.set(pairingCode, updated);
     res.json({ok: true});
   });
+
+  // 4b. Universal SMS / OTP Forwarder Webhook Endpoint (GET & POST — JSON, Form, Plain Text, Query Params)
+  // Users can paste https://<origin>/api/otp/receive/<PAIRING_CODE> into ANY Android/iOS OTP Forwarder app.
+  const handleUniversalOtpReceive = (req: Request, res: Response) => {
+    const ip = req.ip || 'unknown';
+    if (!checkRateLimit(ip)) {
+      res.status(429).json({ok: false, error: 'Too many requests. Please wait a moment.'});
+      return;
+    }
+
+    const rawBody = req.body;
+    const bodyObj: Record<string, unknown> =
+      rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+    const queryObj = (req.query || {}) as Record<string, unknown>;
+
+    const rawCode =
+      req.params?.pairingCode ||
+      queryObj.pairingCode ||
+      queryObj.pair ||
+      queryObj.code ||
+      bodyObj.pairingCode ||
+      bodyObj.pair ||
+      req.headers['x-pairing-code'];
+
+    const pairingCode = normalizePairingCode(rawCode);
+    if (!pairingCode) {
+      res.status(400).json({ok: false, error: 'Valid pairing code is required in URL path.'});
+      return;
+    }
+
+    const pickString = (keys: string[], maxLen: number): string => {
+      for (const k of keys) {
+        const bv = bodyObj[k];
+        if (typeof bv === 'string' && bv.trim()) return bv.trim().slice(0, maxLen);
+        if (typeof bv === 'number' && Number.isFinite(bv)) return String(bv).slice(0, maxLen);
+        const qv = queryObj[k];
+        if (typeof qv === 'string' && qv.trim()) return qv.trim().slice(0, maxLen);
+      }
+      return '';
+    };
+
+    const senderRaw =
+      pickString(['sender', 'from', 'phone', 'number', 'address', 'title', 'app', 'source'], 60) ||
+      'OTP Forwarder';
+
+    let messageRaw = pickString(
+      ['message', 'text', 'body', 'sms', 'msg', 'content', 'notification', 'value', 'data'],
+      600
+    );
+    if (!messageRaw && typeof rawBody === 'string' && rawBody.trim()) {
+      messageRaw = rawBody.trim().slice(0, 600);
+    }
+    if (!messageRaw && Object.keys(bodyObj).length > 0) {
+      // Fallback: inspect string values in custom forwarder JSON payloads (e.g. Tasker / MacroDroid / SMS Forwarder)
+      const collected = Object.entries(bodyObj)
+        .filter(([k]) => k !== 'pairingCode' && k !== 'pair' && k !== 'token')
+        .map(([, v]) => (typeof v === 'string' || typeof v === 'number' ? String(v) : ''))
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+      if (collected) messageRaw = collected.slice(0, 600);
+    }
+
+    const explicitOtp = pickString(['otp', 'otpCode', 'pin', 'verificationCode'], 12) || undefined;
+
+    // If a forwarder app sends an empty GET request to test connectivity, respond 200 OK
+    const hasAnyInput = Boolean(messageRaw || explicitOtp);
+    if (req.method === 'GET' && !hasAnyInput) {
+      res.json({
+        ok: true,
+        ready: true,
+        pairingCode,
+        service: 'Slot Master Pro 3.26.0 Universal OTP Receiver',
+        usage:
+          'Configure your SMS/OTP Forwarder app to send GET or POST (JSON, Form, or Plain Text) to this URL.',
+      });
+      return;
+    }
+
+    const extracted = extractOtp(senderRaw, messageRaw, explicitOtp);
+    if (!extracted) {
+      // Return 200 ignored so SMS forwarder apps do not endlessly retry non-OTP promotional messages
+      res.status(200).json({
+        ok: true,
+        ignored: true,
+        pairingCode,
+        reason: 'No 4–8 digit OTP found in forwarded message.',
+      });
+      return;
+    }
+
+    const kindParam = pickString(['kind', 'type'], 16).toLowerCase();
+    const kindOverride: 'login' | 'payment' =
+      kindParam === 'payment' || kindParam === 'login' ? kindParam : extracted.kind;
+
+    const safePreview = messageRaw
+      ? messageRaw.slice(0, 140)
+      : `OTP ${extracted.otpCode} received from ${senderRaw}`;
+
+    const entry: StoredOtpMessage = {
+      id: `otp-${crypto.randomUUID()}`,
+      pairingCode,
+      sender: senderRaw,
+      otpCode: extracted.otpCode,
+      kind: kindOverride,
+      preview: safePreview,
+      receivedAt: Date.now(),
+      consumed: false,
+    };
+
+    pruneExpired();
+    const list = otpStore.get(pairingCode) || [];
+    otpStore.set(pairingCode, [entry, ...list].slice(0, MAX_MESSAGES_PER_CODE));
+
+    res.status(201).json({
+      ok: true,
+      id: entry.id,
+      pairingCode: entry.pairingCode,
+      otpCode: entry.otpCode,
+      kind: entry.kind,
+      sender: entry.sender,
+      receivedAt: entry.receivedAt,
+    });
+  };
+
+  app.get('/api/otp/receive/:pairingCode', handleUniversalOtpReceive);
+  app.post('/api/otp/receive/:pairingCode', handleUniversalOtpReceive);
+  app.get('/api/otp/receive', handleUniversalOtpReceive);
+  app.post('/api/otp/receive', handleUniversalOtpReceive);
 
   // ---- Date Server Auto-Sync & Update Detection State ----
   interface DateServerState {
@@ -2144,6 +2287,314 @@ async function startServer() {
       revokedExtUids.delete(targetUid);
     }
     res.json({ok: true, uid: targetUid, revoked});
+  });
+
+  // ---- Payment Confirmation Email Notification (Admin-Authenticated) ----
+  const emailRateLimits = new Map<string, {count: number; resetAt: number}>();
+  const EMAIL_RATE_MAX = 20;
+  function checkEmailRateLimit(ip: string): boolean {
+    const now = Date.now();
+    const entry = emailRateLimits.get(ip);
+    if (!entry || now > entry.resetAt) {
+      emailRateLimits.set(ip, {count: 1, resetAt: now + RATE_WINDOW_MS});
+      return true;
+    }
+    if (entry.count >= EMAIL_RATE_MAX) return false;
+    entry.count += 1;
+    return true;
+  }
+
+  function escapeHtmlText(raw: string): string {
+    return raw
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function sanitizeSingleLine(raw: unknown, maxLen = 160): string {
+    if (typeof raw !== 'string') return '';
+    return raw.replace(/[\r\n\0]+/g, ' ').trim().slice(0, maxLen);
+  }
+
+  function isSafeEmailAddress(email: string): boolean {
+    if (!email || email.length > 200 || /[\r\n,;\s<>]/.test(email)) return false;
+    return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email);
+  }
+
+  function getConfiguredEmailProvider(): 'smtp' | 'resend' | null {
+    if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
+      return 'smtp';
+    }
+    if (process.env.RESEND_API_KEY) {
+      return 'resend';
+    }
+    return null;
+  }
+
+  app.get('/api/subscription/email-status', async (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization || '';
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const verifiedUser = idToken ? await verifyFirebaseIdTokenOnServer(idToken) : null;
+    if (
+      !verifiedUser ||
+      !verifiedUser.emailVerified ||
+      verifiedUser.email.toLowerCase() !== OWNER_ADMIN_EMAIL.toLowerCase()
+    ) {
+      res.status(403).json({ok: false, error: 'Admin authorization required.'});
+      return;
+    }
+    const provider = getConfiguredEmailProvider();
+    res.json({ok: true, configured: Boolean(provider), provider});
+  });
+
+  app.post('/api/subscription/send-approval-email', async (req: Request, res: Response) => {
+    const ip = req.ip || 'unknown';
+    if (!checkEmailRateLimit(ip)) {
+      res.status(429).json({ok: false, error: 'Too many email requests. Please wait a moment.'});
+      return;
+    }
+
+    const authHeader = req.headers.authorization || '';
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const verifiedUser = idToken ? await verifyFirebaseIdTokenOnServer(idToken) : null;
+    if (
+      !verifiedUser ||
+      !verifiedUser.emailVerified ||
+      verifiedUser.email.toLowerCase() !== OWNER_ADMIN_EMAIL.toLowerCase()
+    ) {
+      res.status(403).json({ok: false, error: 'Admin authorization required.'});
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const toEmail = sanitizeSingleLine(body.toEmail, 200);
+    if (!isSafeEmailAddress(toEmail)) {
+      res.status(400).json({ok: false, error: 'Valid recipient email address is required.'});
+      return;
+    }
+
+    const displayName = sanitizeSingleLine(body.displayName, 120) || toEmail.split('@')[0] || 'User';
+    const planName = sanitizeSingleLine(body.planName, 120) || 'Subscription';
+    const durationLabel = sanitizeSingleLine(body.durationLabel, 80) || '30 days';
+    const paymentMethod = sanitizeSingleLine(body.paymentMethod, 80) || 'Payment';
+    const transactionId = sanitizeSingleLine(body.transactionId, 80);
+    const amountBdt = Math.max(0, Math.min(10_000_000, Math.round(Number(body.amountBdt) || 0)));
+    const maxBrowsers = Math.max(1, Math.min(20, Math.round(Number(body.maxBrowsers) || 1)));
+    const maxTabs = Math.max(1, Math.min(20, Math.round(Number(body.maxTabs) || 1)));
+    const isTrial = Boolean(body.isTrial);
+    const expiresAtMs = Number(body.expiresAtMs) || 0;
+    const expiryDateText =
+      expiresAtMs > 0
+        ? new Date(expiresAtMs).toLocaleString('en-GB', {
+            year: 'numeric',
+            month: 'short',
+            day: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+          })
+        : durationLabel;
+
+    const portalUrl = (
+      process.env.APP_URL ||
+      'https://ais-pre-2dbncrn7wj7ufgxnr5pyhz-984495279464.asia-southeast1.run.app'
+    ).replace(/\/+$/, '');
+
+    const subject = isTrial
+      ? 'Slot Master Pro 3.26.0 — পরীক্ষামূলক ট্রায়াল অনুমোদিত / Trial Access Approved'
+      : 'Slot Master Pro 3.26.0 — পেমেন্ট কনফার্ম ও সাবস্ক্রিপশন চালু হয়েছে / Payment Confirmed';
+
+    const plainText = [
+      `আসসালামু আলাইকুম ${displayName},`,
+      '',
+      isTrial
+        ? `আপনার Slot Master Pro 3.26.0 পরীক্ষামূলক ট্রায়াল অ্যাক্সেস অনুমোদিত হয়েছে।`
+        : `আপনার পেমেন্ট সফলভাবে রিসিভ ও কনফার্ম হয়েছে এবং আপনার Slot Master Pro 3.26.0 সাবস্ক্রিপশন চালু করা হয়েছে।`,
+      '',
+      `প্যাকেজ / Package: ${planName}`,
+      `মেয়াদ / Duration: ${durationLabel}`,
+      !isTrial && amountBdt > 0 ? `পরিমাণ / Amount: ৳${amountBdt.toLocaleString()}` : '',
+      !isTrial && paymentMethod ? `পেমেন্ট মাধ্যম / Method: ${paymentMethod}` : '',
+      !isTrial && transactionId && transactionId !== 'LOGIN_APPROVAL' && transactionId !== 'TRIAL_REQUEST'
+        ? `Transaction ID: ${transactionId}`
+        : '',
+      `অনুমোদিত ব্রাউজার ও ট্যাব / Access: ${maxBrowsers} Browser / ${maxTabs} Tab`,
+      `মেয়াদ শেষ / Valid Until: ${expiryDateText}`,
+      '',
+      `এখনই লগইন করে ব্যবহার শুরু করুন: ${portalUrl}`,
+      '',
+      'ধন্যবাদ,',
+      'Slot Master Pro 3.26.0 Support',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const safeName = escapeHtmlText(displayName);
+    const safePlan = escapeHtmlText(planName);
+    const safeDuration = escapeHtmlText(durationLabel);
+    const safeMethod = escapeHtmlText(paymentMethod);
+    const safeTrx = escapeHtmlText(transactionId);
+    const safeExpiry = escapeHtmlText(expiryDateText);
+    const safePortal = escapeHtmlText(portalUrl);
+
+    const htmlBody = `<!doctype html>
+<html lang="bn">
+  <body style="margin:0;padding:24px;background:#f1f5f9;font-family:Segoe UI,Arial,sans-serif;color:#0f172a;">
+    <div style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;">
+      <div style="background:#0f172a;padding:20px 24px;color:#ffffff;">
+        <div style="font-size:12px;letter-spacing:0.06em;text-transform:uppercase;color:#34d399;font-weight:700;">
+          Slot Master Pro 3.26.0
+        </div>
+        <h1 style="margin:6px 0 0;font-size:20px;line-height:1.3;">
+          ${isTrial ? 'পরীক্ষামূলক ট্রায়াল অনুমোদিত হয়েছে' : 'পেমেন্ট কনফার্ম ও সাবস্ক্রিপশন চালু হয়েছে'}
+        </h1>
+      </div>
+      <div style="padding:24px;font-size:14px;line-height:1.65;color:#334155;">
+        <p style="margin-top:0;">আসসালামু আলাইকুম <strong>${safeName}</strong>,</p>
+        <p>
+          ${
+            isTrial
+              ? 'আপনার পরীক্ষামূলক ট্রায়াল অ্যাক্সেস অ্যাডমিন কর্তৃক অনুমোদিত হয়েছে। এখন আপনি অ্যাপের সব ফিচার ব্যবহার করতে পারবেন।'
+              : 'আপনার পেমেন্ট সফলভাবে রিসিভ ও যাচাই সম্পন্ন হয়েছে। আপনার অ্যাকাউন্টের সাবস্ক্রিপশন এখন সক্রিয় রয়েছে।'
+          }
+        </p>
+        <table style="width:100%;border-collapse:collapse;margin:18px 0;font-size:13px;border:1px solid #e2e8f0;border-radius:8px;">
+          <tr>
+            <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;color:#64748b;">প্যাকেজ / Plan</td>
+            <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-weight:700;color:#0f172a;">${safePlan}</td>
+          </tr>
+          <tr>
+            <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;color:#64748b;">মেয়াদ / Duration</td>
+            <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-weight:700;color:#0f172a;">${safeDuration}</td>
+          </tr>
+          ${
+            !isTrial && amountBdt > 0
+              ? `<tr>
+            <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;color:#64748b;">পরিমাণ / Amount</td>
+            <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-weight:700;color:#059669;">৳${amountBdt.toLocaleString()}</td>
+          </tr>`
+              : ''
+          }
+          ${
+            !isTrial && safeMethod
+              ? `<tr>
+            <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;color:#64748b;">মাধ্যম / Method</td>
+            <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-weight:600;color:#0f172a;">${safeMethod}</td>
+          </tr>`
+              : ''
+          }
+          ${
+            !isTrial && safeTrx && safeTrx !== 'LOGIN_APPROVAL' && safeTrx !== 'TRIAL_REQUEST'
+              ? `<tr>
+            <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;color:#64748b;">Transaction ID</td>
+            <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-family:monospace;font-weight:700;color:#0f172a;">${safeTrx}</td>
+          </tr>`
+              : ''
+          }
+          <tr>
+            <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;color:#64748b;">ডিভাইস সীমা / Quotas</td>
+            <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-weight:600;color:#0f172a;">${maxBrowsers} Browser · ${maxTabs} Tab</td>
+          </tr>
+          <tr>
+            <td style="padding:10px 12px;color:#64748b;">মেয়াদ শেষ / Valid Until</td>
+            <td style="padding:10px 12px;font-weight:700;color:#0f172a;">${safeExpiry}</td>
+          </tr>
+        </table>
+        <div style="margin:22px 0 8px;">
+          <a href="${safePortal}" style="display:inline-block;background:#059669;color:#ffffff;text-decoration:none;font-weight:700;padding:11px 20px;border-radius:8px;font-size:13px;">
+            ড্যাশবোর্ড খুলুন / Open Dashboard
+          </a>
+        </div>
+        <p style="margin-top:20px;font-size:12px;color:#64748b;">
+          ধন্যবাদান্তে,<br />Slot Master Pro 3.26.0 টিম
+        </p>
+      </div>
+    </div>
+  </body>
+</html>`;
+
+    const provider = getConfiguredEmailProvider();
+    if (!provider) {
+      res.json({
+        ok: true,
+        sent: false,
+        configured: false,
+        subject,
+        plainText,
+        error:
+          'SMTP or Resend credentials are not configured yet. Add SMTP_HOST, SMTP_USER, SMTP_PASS (or RESEND_API_KEY) in Secrets.',
+      });
+      return;
+    }
+
+    try {
+      if (provider === 'smtp') {
+        const port = Number(process.env.SMTP_PORT || 587);
+        const transporter = nodemailer.createTransport({
+          host: process.env.SMTP_HOST,
+          port: Number.isFinite(port) ? port : 587,
+          secure: port === 465,
+          auth: {
+            user: process.env.SMTP_USER,
+            pass: process.env.SMTP_PASS,
+          },
+          connectionTimeout: 10_000,
+          greetingTimeout: 10_000,
+          socketTimeout: 15_000,
+        });
+        const fromAddress =
+          process.env.SMTP_FROM || `Slot Master Pro 3.26.0 <${process.env.SMTP_USER}>`;
+        await transporter.sendMail({
+          from: fromAddress,
+          to: toEmail,
+          subject,
+          text: plainText,
+          html: htmlBody,
+        });
+        res.json({ok: true, sent: true, configured: true, provider: 'smtp'});
+        return;
+      }
+
+      // Resend REST API fallback
+      const resendFrom =
+        process.env.RESEND_FROM || 'Slot Master Pro 3.26.0 <onboarding@resend.dev>';
+      const resendResp = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(10_000),
+        body: JSON.stringify({
+          from: resendFrom,
+          to: [toEmail],
+          subject,
+          text: plainText,
+          html: htmlBody,
+        }),
+      });
+      if (!resendResp.ok) {
+        const errText = await resendResp.text().catch(() => '');
+        res.status(502).json({
+          ok: false,
+          sent: false,
+          configured: true,
+          provider: 'resend',
+          error: `Email provider returned HTTP ${resendResp.status}${errText ? `: ${errText.slice(0, 120)}` : ''}`,
+        });
+        return;
+      }
+      res.json({ok: true, sent: true, configured: true, provider: 'resend'});
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        sent: false,
+        configured: true,
+        provider,
+        error: err instanceof Error ? err.message.slice(0, 180) : 'Email delivery failed.',
+      });
+    }
   });
 
   // ---- Static / Vite Middleware ----

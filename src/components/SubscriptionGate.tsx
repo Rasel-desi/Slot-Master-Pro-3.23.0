@@ -7,6 +7,8 @@ import {
   ExternalLink,
   FlaskConical,
   KeyRound,
+  Landmark,
+  Languages,
   Laptop,
   Layers,
   Lock,
@@ -27,18 +29,24 @@ import {
 import type {Language, ThemeMode} from '../types';
 import {
   claimSelfServiceTrial,
+  DEFAULT_PAYMENT_METHODS,
   DEFAULT_SUBSCRIPTION_PACKAGES,
+  ensureLoginApprovalRequest,
   fetchMySubscriptionRequests,
   formatDurationLabel,
   formatShortDate,
+  getPaymentMethodLabel,
   getWebPortalUrl,
+  isBankPaymentMethod,
   normalizeLicenseKeyInput,
   redeemLicenseKey,
   signInWithGoogle,
   signOutUser,
   submitSubscriptionRequest,
   submitTrialAccessRequest,
+  subscribeMySubscriptionRequests,
   verifyExtensionAccessPass,
+  type PaymentMethodConfig,
   type RequestPaymentMethod,
   type SubscriptionAppConfig,
   type SubscriptionPackage,
@@ -96,9 +104,26 @@ export function SubscriptionGate({
     [visiblePackages, selectedPlanId]
   );
 
+  const activePaymentMethods = useMemo<PaymentMethodConfig[]>(() => {
+    const enabled = (config.paymentMethods || []).filter((pm) => pm.enabled !== false);
+    if (enabled.length > 0) return enabled;
+    return DEFAULT_PAYMENT_METHODS.filter((pm) => pm.enabled);
+  }, [config.paymentMethods]);
+
   // Payment request form
   const [phone, setPhone] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState<RequestPaymentMethod>('bkash');
+  const [paymentMethod, setPaymentMethod] = useState<RequestPaymentMethod>(
+    activePaymentMethods[0]?.id || 'bkash'
+  );
+
+  useEffect(() => {
+    if (
+      activePaymentMethods.length > 0 &&
+      !activePaymentMethods.some((pm) => pm.id === paymentMethod)
+    ) {
+      setPaymentMethod(activePaymentMethods[0].id);
+    }
+  }, [activePaymentMethods, paymentMethod]);
   const [transactionId, setTransactionId] = useState('');
   const [note, setNote] = useState('');
   const [submittingReq, setSubmittingReq] = useState(false);
@@ -124,6 +149,7 @@ export function SubscriptionGate({
   const [trialPhone, setTrialPhone] = useState('');
   const [trialNote, setTrialNote] = useState('');
   const [trialFeedback, setTrialFeedback] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
+  const [sendingLoginReq, setSendingLoginReq] = useState(false);
 
   const isSuspended = subscription?.status === 'suspended';
   const isExpired =
@@ -151,10 +177,51 @@ export function SubscriptionGate({
   };
 
   useEffect(() => {
-    if (user?.uid && !isExtensionMode) {
-      void loadRequests(user.uid);
+    if (!user?.uid || isExtensionMode) {
+      setMyRequests([]);
+      return;
     }
+    setLoadingRequests(true);
+    const unsub = subscribeMySubscriptionRequests(
+      user.uid,
+      (list) => {
+        setMyRequests(list);
+        setLoadingRequests(false);
+      },
+      () => {
+        setLoadingRequests(false);
+      }
+    );
+    return () => unsub();
   }, [user?.uid, isExtensionMode]);
+
+  const handleManualLoginRequest = async () => {
+    if (!user) return;
+    setSendingLoginReq(true);
+    setTrialFeedback(null);
+    try {
+      await ensureLoginApprovalRequest(user);
+      setTrialFeedback({
+        type: 'ok',
+        text:
+          lang === 'en'
+            ? 'Approval request sent to Admin! Admin will review it shortly.'
+            : 'অনুমোদনের রিকোয়েস্ট অ্যাডমিনের কাছে পাঠানো হয়েছে! অ্যাডমিন শীঘ্রই যাচাই করবেন।',
+      });
+    } catch (err) {
+      setTrialFeedback({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : lang === 'en'
+            ? 'Could not send approval request. Please try again.'
+            : 'রিকোয়েস্ট পাঠানো যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
+      });
+    } finally {
+      setSendingLoginReq(false);
+    }
+  };
 
   const handleCopyText = async (value: string, label: string) => {
     try {
@@ -384,30 +451,44 @@ export function SubscriptionGate({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <div className="inline-flex h-8 items-center rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0F1B2B] p-0.5">
-              <button
-                type="button"
-                onClick={() => onLangChange('en')}
-                className={`h-full px-2 text-[11px] font-semibold rounded-md cursor-pointer ${
-                  lang === 'en'
-                    ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                EN
-              </button>
-              <button
-                type="button"
-                onClick={() => onLangChange('bn')}
-                className={`h-full px-2 text-[11px] font-semibold rounded-md cursor-pointer ${
-                  lang === 'bn'
-                    ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                বাং
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => onLangChange(lang === 'en' ? 'bn' : 'en')}
+              title={
+                lang === 'en'
+                  ? 'Switch language to বাংলা (BN)'
+                  : 'ভাষা English (EN)-এ পরিবর্তন করুন'
+              }
+              aria-label={
+                lang === 'en'
+                  ? 'Switch language to Bengali'
+                  : 'Switch language to English'
+              }
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0F1B2B] px-2.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              <Languages className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span className="inline-flex items-center gap-1 leading-none">
+                <span
+                  className={
+                    lang === 'en'
+                      ? 'text-emerald-600 dark:text-emerald-400 font-extrabold'
+                      : 'text-slate-400 dark:text-slate-500 font-medium'
+                  }
+                >
+                  EN
+                </span>
+                <span className="text-slate-300 dark:text-slate-600">/</span>
+                <span
+                  className={
+                    lang === 'bn'
+                      ? 'text-emerald-600 dark:text-emerald-400 font-extrabold'
+                      : 'text-slate-400 dark:text-slate-500 font-medium'
+                  }
+                >
+                  বাং
+                </span>
+              </span>
+            </button>
             <button
               type="button"
               onClick={onThemeToggle}
@@ -562,10 +643,28 @@ export function SubscriptionGate({
                     : `অ্যাকাউন্ট স্ট্যাটাস: অ্যাডমিন অনুমোদনের অপেক্ষায় (${user.email})`}
                 </span>
               </div>
-              {hasPendingTrialOrLogin && (
+              {hasPendingTrialOrLogin ? (
                 <span className="rounded-md bg-amber-500/20 px-2 py-0.5 text-[11px] font-bold text-amber-800 dark:text-amber-200">
                   {lang === 'en' ? 'Request Sent to Admin' : 'অ্যাডমিনে রিকোয়েস্ট গেছে'}
                 </span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={sendingLoginReq}
+                  onClick={() => void handleManualLoginRequest()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer"
+                >
+                  <Send className="h-3 w-3" />
+                  <span>
+                    {sendingLoginReq
+                      ? lang === 'en'
+                        ? 'Sending...'
+                        : 'পাঠানো হচ্ছে...'
+                      : lang === 'en'
+                      ? 'Send Approval Request'
+                      : 'অ্যাডমিনে রিকোয়েস্ট পাঠান'}
+                  </span>
+                </button>
               )}
             </div>
           )}
@@ -959,63 +1058,203 @@ export function SubscriptionGate({
                   </p>
 
                   <div className="space-y-2 pt-1">
-                    {config.bkashNumber && (
-                      <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] px-3 py-2">
-                        <div>
-                          <div className="text-[10px] font-bold uppercase text-pink-600 dark:text-pink-400">
-                            bKash
-                          </div>
-                          <div className="text-sm font-mono font-bold tabular-nums">
-                            {config.bkashNumber}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyText(config.bkashNumber, 'bkash')}
-                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                        >
-                          <Copy className="h-3 w-3" />
-                          <span>
-                            {copiedLabel === 'bkash'
-                              ? lang === 'en'
-                                ? 'Copied'
-                                : 'কপি হয়েছে'
-                              : lang === 'en'
-                              ? 'Copy'
-                              : 'কপি'}
-                          </span>
-                        </button>
-                      </div>
-                    )}
+                    {activePaymentMethods.map((pm) => {
+                      const isBankCard = isBankPaymentMethod(pm);
+                      if (isBankCard) {
+                        const copyBundle = [
+                          pm.bankName ? `Bank: ${pm.bankName}` : '',
+                          pm.branchName ? `Branch: ${pm.branchName}` : '',
+                          pm.accountName ? `A/C Name: ${pm.accountName}` : '',
+                          pm.accountNumber ? `A/C No: ${pm.accountNumber}` : '',
+                          pm.routingNumber ? `Routing: ${pm.routingNumber}` : '',
+                          pm.accountType ? `Type: ${pm.accountType}` : '',
+                        ]
+                          .filter(Boolean)
+                          .join('\n');
 
-                    {config.nagadNumber && (
-                      <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] px-3 py-2">
-                        <div>
-                          <div className="text-[10px] font-bold uppercase text-orange-600 dark:text-orange-400">
-                            Nagad
+                        return (
+                          <div
+                            key={pm.id}
+                            className="rounded-lg border border-sky-500/35 bg-white dark:bg-[#0D1624] p-3 space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <Landmark className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                                <span className="text-[11px] font-bold uppercase text-sky-700 dark:text-sky-300 truncate">
+                                  {pm.bankName?.trim()
+                                    ? pm.bankName.trim()
+                                    : lang === 'bn'
+                                    ? 'ব্যাংক ট্রান্সফার'
+                                    : 'Bank Transfer'}
+                                </span>
+                                {pm.accountType && (
+                                  <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-sky-700 dark:text-sky-300 shrink-0">
+                                    {pm.accountType}
+                                  </span>
+                                )}
+                              </div>
+                              {copyBundle && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopyText(copyBundle, `${pm.id}_all`)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2 py-0.5 text-[10.5px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                                >
+                                  <Copy className="h-3 w-3" />
+                                  <span>
+                                    {copiedLabel === `${pm.id}_all`
+                                      ? lang === 'en'
+                                        ? 'Copied'
+                                        : 'কপি হয়েছে'
+                                      : lang === 'en'
+                                      ? 'Copy All'
+                                      : 'সব কপি'}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="grid grid-cols-1 gap-1 text-[11px]">
+                              {pm.bankName && (
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-slate-500 dark:text-slate-400">
+                                    {lang === 'en' ? 'Bank Name' : 'ব্যাংক নেম'}:
+                                  </span>
+                                  <span className="font-semibold text-slate-900 dark:text-slate-100 text-right">
+                                    {pm.bankName}
+                                  </span>
+                                </div>
+                              )}
+                              {pm.branchName && (
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-slate-500 dark:text-slate-400">
+                                    {lang === 'en' ? 'Branch Name' : 'ব্রাঞ্চ নেম'}:
+                                  </span>
+                                  <span className="font-semibold text-slate-900 dark:text-slate-100 text-right">
+                                    {pm.branchName}
+                                  </span>
+                                </div>
+                              )}
+                              {pm.accountName && (
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-slate-500 dark:text-slate-400">
+                                    {lang === 'en' ? 'Account Name' : 'একাউন্ট নেম'}:
+                                  </span>
+                                  <span className="font-semibold text-slate-900 dark:text-slate-100 text-right">
+                                    {pm.accountName}
+                                  </span>
+                                </div>
+                              )}
+                              {pm.accountNumber && (
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-slate-500 dark:text-slate-400">
+                                    {lang === 'en' ? 'Account No' : 'একাউন্ট নাম্বার'}:
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleCopyText(pm.accountNumber, pm.id)}
+                                    className="inline-flex items-center gap-1 font-mono font-bold text-slate-900 dark:text-slate-100 hover:text-emerald-600 dark:hover:text-emerald-400 cursor-pointer"
+                                  >
+                                    <span>{pm.accountNumber}</span>
+                                    <Copy className="h-3 w-3 opacity-60" />
+                                  </button>
+                                </div>
+                              )}
+                              {pm.routingNumber && (
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-slate-500 dark:text-slate-400">
+                                    {lang === 'en' ? 'Routing No' : 'রাউটিং নাম্বার'}:
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleCopyText(pm.routingNumber || '', `${pm.id}_rt`)
+                                    }
+                                    className="inline-flex items-center gap-1 font-mono font-semibold text-slate-800 dark:text-slate-200 hover:text-emerald-600 dark:hover:text-emerald-400 cursor-pointer"
+                                  >
+                                    <span>{pm.routingNumber}</span>
+                                    <Copy className="h-3 w-3 opacity-60" />
+                                  </button>
+                                </div>
+                              )}
+                              {pm.accountType && (
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-slate-500 dark:text-slate-400">
+                                    {lang === 'en' ? 'Account Type' : 'অ্যাকাউন্টের ধরন'}:
+                                  </span>
+                                  <span className="font-semibold text-slate-900 dark:text-slate-100 text-right">
+                                    {pm.accountType}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+
+                            {pm.note && (
+                              <div className="pt-1 border-t border-slate-200/80 dark:border-slate-800 text-[10.5px] text-slate-500 dark:text-slate-400 leading-snug">
+                                {pm.note}
+                              </div>
+                            )}
                           </div>
-                          <div className="text-sm font-mono font-bold tabular-nums">
-                            {config.nagadNumber}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyText(config.nagadNumber, 'nagad')}
-                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        );
+                      }
+
+                      const accentClass =
+                        pm.id === 'bkash'
+                          ? 'text-pink-600 dark:text-pink-400'
+                          : pm.id === 'nagad'
+                          ? 'text-orange-600 dark:text-orange-400'
+                          : pm.id === 'rocket'
+                          ? 'text-purple-600 dark:text-purple-400'
+                          : pm.id === 'upay'
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-emerald-600 dark:text-emerald-400';
+                      return (
+                        <div
+                          key={pm.id}
+                          className="flex items-start justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] px-3 py-2"
                         >
-                          <Copy className="h-3 w-3" />
-                          <span>
-                            {copiedLabel === 'nagad'
-                              ? lang === 'en'
-                                ? 'Copied'
-                                : 'কপি হয়েছে'
-                              : lang === 'en'
-                              ? 'Copy'
-                              : 'কপি'}
-                          </span>
-                        </button>
-                      </div>
-                    )}
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className={`text-[10.5px] font-bold uppercase ${accentClass}`}>
+                                {lang === 'bn' ? pm.nameBn || pm.nameEn : pm.nameEn}
+                              </span>
+                              {pm.accountType && (
+                                <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[9.5px] font-semibold text-slate-600 dark:text-slate-400">
+                                  {pm.accountType}
+                                </span>
+                              )}
+                            </div>
+                            {pm.accountNumber && (
+                              <div className="text-sm font-mono font-bold tabular-nums break-all">
+                                {pm.accountNumber}
+                              </div>
+                            )}
+                            {pm.note && (
+                              <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                                {pm.note}
+                              </div>
+                            )}
+                          </div>
+                          {pm.accountNumber && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyText(pm.accountNumber, pm.id)}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                            >
+                              <Copy className="h-3 w-3" />
+                              <span>
+                                {copiedLabel === pm.id
+                                  ? lang === 'en'
+                                    ? 'Copied'
+                                    : 'কপি হয়েছে'
+                                  : lang === 'en'
+                                  ? 'Copy'
+                                  : 'কপি'}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
 
                   <div className="pt-2">
@@ -1050,14 +1289,23 @@ export function SubscriptionGate({
                       </label>
                       <select
                         value={paymentMethod}
-                        onChange={(e) => setPaymentMethod(e.target.value as RequestPaymentMethod)}
+                        onChange={(e) => setPaymentMethod(e.target.value)}
                         className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] px-3 py-2 text-xs font-semibold"
                       >
-                        <option value="bkash">bKash</option>
-                        <option value="nagad">Nagad</option>
-                        <option value="rocket">Rocket</option>
-                        <option value="bank">Bank Transfer</option>
-                        <option value="other">Other</option>
+                        {activePaymentMethods.map((pm) => {
+                          const label = isBankPaymentMethod(pm)
+                            ? `${lang === 'bn' ? 'ব্যাংক ট্রান্সফার' : 'Bank Transfer'}${
+                                pm.bankName?.trim() ? ` · ${pm.bankName.trim()}` : ''
+                              }${pm.accountNumber ? ` (${pm.accountNumber.slice(-4)})` : ''}`
+                            : `${lang === 'bn' ? pm.nameBn || pm.nameEn : pm.nameEn}${
+                                pm.accountType ? ` (${pm.accountType})` : ''
+                              }`;
+                          return (
+                            <option key={pm.id} value={pm.id}>
+                              {label}
+                            </option>
+                          );
+                        })}
                       </select>
                     </div>
 
@@ -1229,7 +1477,12 @@ export function SubscriptionGate({
                           reqItem.requestType !== 'trial_request' && (
                             <>
                               <span className="font-mono text-slate-500">
-                                {reqItem.paymentMethod.toUpperCase()} · {reqItem.transactionId}
+                                {getPaymentMethodLabel(
+                                  reqItem.paymentMethod,
+                                  config.paymentMethods,
+                                  lang
+                                )}{' '}
+                                · {reqItem.transactionId}
                               </span>
                               <span className="font-mono font-semibold tabular-nums">
                                 ৳{reqItem.amountBdt.toLocaleString()}

@@ -20,7 +20,9 @@ service cloud.firestore {
     }
 
     function isBootstrappedAdmin() {
-      return isVerified() && request.auth.token.email == '017rasel@gmail.com';
+      return isVerified() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == '017rasel@gmail.com';
     }
 
     function isAdmin() {
@@ -79,6 +81,7 @@ service cloud.firestore {
           'quarterlyPriceBdt',
           'yearlyPriceBdt',
           'packages',
+          'paymentMethods',
           'bkashNumber',
           'nagadNumber',
           'whatsappNumber',
@@ -102,6 +105,11 @@ service cloud.firestore {
           data.packages is list &&
           data.packages.size() <= 12 &&
           (data.packages.size() == 0 || data.packages[0] is map)
+        )) &&
+        (!('paymentMethods' in data) || (
+          data.paymentMethods is list &&
+          data.paymentMethods.size() <= 24 &&
+          (data.paymentMethods.size() == 0 || data.paymentMethods[0] is map)
         )) &&
         data.bkashNumber is string && data.bkashNumber.size() <= 40 &&
         data.nagadNumber is string && data.nagadNumber.size() <= 40 &&
@@ -239,7 +247,10 @@ service cloud.firestore {
         (!('maxBrowsers' in data) || (data.maxBrowsers is number && data.maxBrowsers >= 1 && data.maxBrowsers <= 20)) &&
         (!('maxTabs' in data) || (data.maxTabs is number && data.maxTabs >= 1 && data.maxTabs <= 20)) &&
         data.amountBdt is number && data.amountBdt >= 0 && data.amountBdt <= 1000000 &&
-        data.paymentMethod is string && data.paymentMethod in ['bkash', 'nagad', 'rocket', 'bank', 'other'] &&
+        data.paymentMethod is string &&
+        data.paymentMethod.size() >= 1 &&
+        data.paymentMethod.size() <= 60 &&
+        data.paymentMethod.matches('^[a-zA-Z0-9_\\- .()/]+$') &&
         data.transactionId is string && data.transactionId.size() <= 80 &&
         data.note is string && data.note.size() <= 300 &&
         data.status is string && data.status in ['pending', 'approved', 'rejected'] &&
@@ -459,13 +470,18 @@ service cloud.firestore {
     }
 
     match /subscriptionRequests/{requestId} {
-      allow get: if isSignedIn() && isValidId(requestId) && (isAdmin() || existing().uid == request.auth.uid);
+      allow get: if isSignedIn() && isValidId(requestId) && (
+        isAdmin() ||
+        (resource != null && existing().uid == request.auth.uid) ||
+        (resource == null && requestId == ('login_' + request.auth.uid))
+      );
       allow list: if isSignedIn() && (isAdmin() || resource.data.uid == request.auth.uid);
       allow create: if isVerified() &&
         isValidId(requestId) &&
         isValidSubscriptionRequest(incoming(), requestId) &&
         incoming().uid == request.auth.uid &&
-        incoming().email == request.auth.token.email &&
+        request.auth.token.email is string &&
+        incoming().email.lower() == request.auth.token.email.lower() &&
         incoming().status == 'pending' &&
         incoming().adminNote == '' &&
         incoming().createdAt == request.time &&

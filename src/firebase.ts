@@ -75,6 +75,6 @@ async function testConnection() {
   }
 }
 
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && window.location?.protocol !== 'chrome-extension:') {
   void testConnection();
 }

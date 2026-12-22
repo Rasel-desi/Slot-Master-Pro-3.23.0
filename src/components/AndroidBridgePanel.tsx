@@ -104,6 +104,7 @@ export function AndroidBridgePanel({
   const [smsText, setSmsText] = useState('Your IVAC verification OTP is 482913. Do not share this code.');
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedWebhookUrl, setCopiedWebhookUrl] = useState(false);
   const [pushFeedback, setPushFeedback] = useState<{ok: boolean; text: string} | null>(null);
 
   const safeApkUrl = normalizeDirectApkUrl(androidApkUrl);
@@ -119,6 +120,13 @@ export function AndroidBridgePanel({
   const mobileSenderUrl =
     typeof window !== 'undefined'
       ? `${getPublicOrigin()}/?mode=mobile-sender&pair=${encodeURIComponent(
+          activeProfile.androidPairingCode
+        )}`
+      : '';
+
+  const universalOtpWebhookUrl =
+    typeof window !== 'undefined'
+      ? `${getPublicOrigin()}/api/otp/receive/${encodeURIComponent(
           activeProfile.androidPairingCode
         )}`
       : '';
@@ -216,6 +224,20 @@ export function AndroidBridgePanel({
       await navigator.clipboard.writeText(mobileSenderUrl);
       setCopiedUrl(true);
       setTimeout(() => setCopiedUrl(false), 1800);
+    } catch {
+      setPushFeedback({
+        ok: false,
+        text: lang === 'en' ? 'Clipboard blocked — copy the link manually.' : 'ক্লিপবোর্ড ব্লক হয়েছে — লিংকটি ম্যানুয়ালি কপি করুন।',
+      });
+    }
+  };
+
+  const copyWebhookUrl = async () => {
+    if (!universalOtpWebhookUrl) return;
+    try {
+      await navigator.clipboard.writeText(universalOtpWebhookUrl);
+      setCopiedWebhookUrl(true);
+      setTimeout(() => setCopiedWebhookUrl(false), 1800);
     } catch {
       setPushFeedback({
         ok: false,
@@ -396,6 +418,49 @@ export function AndroidBridgePanel({
                   <span>{lang === 'en' ? 'New' : 'নতুন'}</span>
                 </button>
               </div>
+            </div>
+          </div>
+
+          {/* Universal SMS / OTP Forwarder Webhook URL */}
+          <div className="space-y-2 rounded-lg border border-emerald-500/30 bg-emerald-500/[0.05] p-3.5">
+            <div className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+              <Radio className="h-3.5 w-3.5 text-emerald-500" />
+              <span>
+                {lang === 'en'
+                  ? 'Universal OTP Forwarder Webhook Link (Any App)'
+                  : 'যেকোনো OTP Forward অ্যাপের ওয়েব লিংক'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+              {lang === 'en'
+                ? 'Paste this URL in any SMS/OTP Forwarder app (GET or POST — JSON, Form, or Plain Text) to receive OTP directly in the extension.'
+                : 'এই লিংকটি কপি করে যেকোনো SMS/OTP Forward অ্যাপে বসিয়ে দিলে (GET বা POST) সাথে সাথে OTP এক্সটেনশনে চলে আসবে।'}
+            </p>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                readOnly
+                value={universalOtpWebhookUrl}
+                onFocus={(e) => e.currentTarget.select()}
+                className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#070E17] px-3 py-2 text-[11px] font-mono text-slate-700 dark:text-slate-200 truncate"
+              />
+              <button
+                type="button"
+                onClick={copyWebhookUrl}
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-2 text-xs font-bold text-white cursor-pointer shrink-0"
+                title="Copy Webhook URL"
+              >
+                {copiedWebhookUrl ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>
+                  {copiedWebhookUrl
+                    ? lang === 'en'
+                      ? 'Copied'
+                      : 'কপি হয়েছে'
+                    : lang === 'en'
+                    ? 'Copy'
+                    : 'কপি'}
+                </span>
+              </button>
             </div>
           </div>
 

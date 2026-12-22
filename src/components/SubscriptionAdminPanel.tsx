@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  CreditCard,
   Crown,
   Download,
   Eye,
@@ -15,10 +16,12 @@ import {
   ExternalLink,
   FlaskConical,
   KeyRound,
+  Landmark,
   Laptop,
   Layers,
   LayoutDashboard,
   Lock,
+  Mail,
   Package,
   Plus,
   Puzzle,
@@ -46,6 +49,7 @@ import {
   adminRevokeLicenseKey,
   adminSetSubscriptionStatus,
   adminUpdateSubscriberPermissions,
+  DEFAULT_PAYMENT_METHODS,
   DEFAULT_SUBSCRIPTION_PACKAGES,
   fetchAllLicenseKeys,
   fetchAllSubscriptionRequests,
@@ -54,18 +58,23 @@ import {
   formatRemainingTime,
   formatShortDate,
   getEffectiveQuotas,
+  getPaymentMethodLabel,
+  isBankPaymentMethod,
   isSubscriptionCurrentlyActive,
   issueExtensionAccessPass,
   normalizeDirectApkUrl,
   normalizeLicenseKeyInput,
   PLAN_DURATION_DAYS,
   redeemLicenseKey,
+  sanitizePaymentMethodId,
   sanitizePlanId,
   saveSubscriptionConfig,
+  sendPaymentConfirmationEmail,
   subscribeAllLicenseKeys,
   subscribeAllSubscriptionRequests,
   subscribeAllSubscriptions,
   type LicenseKeyRecord,
+  type PaymentMethodConfig,
   type SubscriptionAppConfig,
   type SubscriptionPackage,
   type SubscriptionRequestRecord,
@@ -169,7 +178,13 @@ export function SubscriptionAdminPanel({
   // Subscriber key renewal
   const [renewKeyInput, setRenewKeyInput] = useState('');
   const [renewing, setRenewing] = useState(false);
-  const [feedback, setFeedback] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
+  const [feedback, setFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+    mailtoUrl?: string;
+    mailtoLabel?: string;
+  } | null>(null);
+  const [sendingEmailReqId, setSendingEmailReqId] = useState<string | null>(null);
 
   useEffect(() => {
     setDraftConfig(config);
@@ -233,12 +248,25 @@ export function SubscriptionAdminPanel({
       if (settled >= 3) setLoadingAdmin(false);
     };
 
+    const handleListenerError = (label: string, err: unknown) => {
+      console.error(`[SlotMasterPro Admin] ${label} listener error:`, err);
+      markSettled();
+      const msg = err instanceof Error ? err.message : String(err || 'Permission or network error');
+      setFeedback({
+        type: 'err',
+        text:
+          lang === 'en'
+            ? `Live sync issue (${label}): ${msg}`
+            : `ডাটা লোড করতে সমস্যা (${label}): ${msg}`,
+      });
+    };
+
     const unsubReqs = subscribeAllSubscriptionRequests(
       (list) => {
         setRequests(list);
         markSettled();
       },
-      () => markSettled()
+      (err) => handleListenerError('requests', err)
     );
     const unsubSubs = subscribeAllSubscriptions(
       (list) => {
@@ -246,14 +274,14 @@ export function SubscriptionAdminPanel({
         syncPermDraftsFromSubs(list);
         markSettled();
       },
-      () => markSettled()
+      (err) => handleListenerError('subscriptions', err)
     );
     const unsubKeys = subscribeAllLicenseKeys(
       (list) => {
         setLicenseKeys(list);
         markSettled();
       },
-      () => markSettled()
+      (err) => handleListenerError('licenseKeys', err)
     );
 
     const fallbackTimer = window.setTimeout(() => setLoadingAdmin(false), 3500);
@@ -323,6 +351,110 @@ export function SubscriptionAdminPanel({
       unit: config.defaultAdminTrialUnit || 'hours',
     };
 
+  const buildFallbackMailto = (toEmail: string, subject?: string, bodyText?: string): string => {
+    const sub = encodeURIComponent(
+      subject || 'Slot Master Pro 3.26.0 — Payment Confirmed / পেমেন্ট কনফার্ম হয়েছে'
+    );
+    const body = encodeURIComponent(
+      bodyText ||
+        'Your payment has been received and your Slot Master Pro 3.26.0 subscription is now active.'
+    );
+    return `mailto:${encodeURIComponent(toEmail)}?subject=${sub}&body=${body}`;
+  };
+
+  const triggerApprovalEmailNotification = async (params: {
+    reqItem: SubscriptionRequestRecord;
+    durationLabel: string;
+    expiresAtMs: number;
+    maxBrowsers: number;
+    maxTabs: number;
+    isTrial: boolean;
+  }) => {
+    const {reqItem, durationLabel, expiresAtMs, maxBrowsers, maxTabs, isTrial} = params;
+    if (!reqItem.email) return null;
+    const methodLabel = getPaymentMethodLabel(
+      reqItem.paymentMethod,
+      config.paymentMethods,
+      'en'
+    );
+    const res = await sendPaymentConfirmationEmail({
+      toEmail: reqItem.email,
+      displayName: reqItem.displayName || reqItem.email,
+      planName: reqItem.planName || reqItem.planId,
+      durationLabel,
+      amountBdt: reqItem.amountBdt || 0,
+      paymentMethod: methodLabel,
+      transactionId: reqItem.transactionId || '',
+      expiresAtMs,
+      maxBrowsers,
+      maxTabs,
+      isTrial,
+    });
+    if (res.sent) {
+      onLog(
+        'success',
+        `Payment confirmation email sent to ${reqItem.email}.`,
+        `${reqItem.email}-এ পেমেন্ট কনফার্মেশন ইমেইল পাঠানো হয়েছে।`
+      );
+    } else if (!res.configured) {
+      onLog(
+        'info',
+        `Approval saved for ${reqItem.email}. Configure SMTP_HOST/SMTP_USER/SMTP_PASS (or RESEND_API_KEY) in Secrets for automatic background email delivery.`,
+        `${reqItem.email}-এর অনুমোদন সম্পন্ন। স্বয়ংক্রিয় ইমেইল পাঠাতে Secrets-এ SMTP_USER ও SMTP_PASS (বা RESEND_API_KEY) সেট করুন।`
+      );
+    }
+    return res;
+  };
+
+  const handleManualResendApprovalEmail = async (reqItem: SubscriptionRequestRecord) => {
+    if (!reqItem.email) return;
+    setSendingEmailReqId(reqItem.id);
+    try {
+      const matchedSub = subscribers.find((s) => s.uid === reqItem.uid);
+      const reqDays =
+        reqItem.durationDays && reqItem.durationDays > 0
+          ? reqItem.durationDays
+          : PLAN_DURATION_DAYS[reqItem.planId] || 30;
+      const isTrial = reqItem.planId === 'trial' || reqItem.requestType === 'trial_request';
+      const emailRes = await triggerApprovalEmailNotification({
+        reqItem,
+        durationLabel: matchedSub?.durationLabel || `${reqDays} days`,
+        expiresAtMs: matchedSub?.expiresAtMs || Date.now() + reqDays * 86_400_000,
+        maxBrowsers: matchedSub?.maxBrowsers || reqItem.maxBrowsers || 1,
+        maxTabs: matchedSub?.maxTabs || reqItem.maxTabs || 1,
+        isTrial,
+      });
+      if (emailRes?.sent) {
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'en'
+              ? `Confirmation email delivered to ${reqItem.email}.`
+              : `${reqItem.email}-এ কনফার্মেশন ইমেইল সফলভাবে পাঠানো হয়েছে।`,
+        });
+      } else if (emailRes && !emailRes.configured) {
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'en'
+              ? `Auto-email server is not configured yet (set SMTP_USER & SMTP_PASS in Secrets). You can send directly via your email app:`
+              : `অটো-ইমেইল সার্ভার এখনো সেটআপ করা নেই (Secrets-এ SMTP_USER ও SMTP_PASS দিন)। চাইলে নিচের বাটনে ক্লিক করে সরাসরি ইমেইল পাঠাতে পারেন:`,
+          mailtoUrl: buildFallbackMailto(reqItem.email, emailRes.subject, emailRes.plainText),
+          mailtoLabel: lang === 'en' ? `Email ${reqItem.email}` : `${reqItem.email}-এ ইমেইল পাঠান`,
+        });
+      } else {
+        setFeedback({
+          type: 'err',
+          text:
+            emailRes?.error ||
+            (lang === 'en' ? 'Could not send email notification.' : 'ইমেইল পাঠানো যায়নি।'),
+        });
+      }
+    } finally {
+      setSendingEmailReqId(null);
+    }
+  };
+
   const handleApproveRequest = async (reqItem: SubscriptionRequestRecord) => {
     if (!user) return;
     const matchedPkg = config.packages.find((p) => p.id === reqItem.planId);
@@ -333,7 +465,7 @@ export function SubscriptionAdminPanel({
     const maxBrowsers = reqItem.maxBrowsers || matchedPkg?.maxBrowsers || 1;
     const maxTabs = reqItem.maxTabs || matchedPkg?.maxTabs || 1;
     try {
-      await adminApproveRequest(
+      const approvalRes = await adminApproveRequest(
         reqItem,
         user.uid,
         days,
@@ -345,13 +477,41 @@ export function SubscriptionAdminPanel({
         `Approved ${reqItem.email} (${days}d · ${maxBrowsers} browser, ${maxTabs} tab).`,
         `${reqItem.email}-এর ${days} দিনের সাবস্ক্রিপশন (${maxBrowsers} ব্রাউজার, ${maxTabs} ট্যাব) অনুমোদন করা হয়েছে।`
       );
-      setFeedback({
-        type: 'ok',
-        text:
-          lang === 'en'
-            ? `Approved ${reqItem.email} for ${days} days (${maxBrowsers} browser / ${maxTabs} tab).`
-            : `${reqItem.email}-এর জন্য ${days} দিনের সাবস্ক্রিপশন চালু হয়েছে (${maxBrowsers} ব্রাউজার / ${maxTabs} ট্যাব)।`,
+      const emailRes = await triggerApprovalEmailNotification({
+        reqItem,
+        durationLabel: approvalRes.durationLabel,
+        expiresAtMs: approvalRes.expiresAtMs,
+        maxBrowsers,
+        maxTabs,
+        isTrial: reqItem.planId === 'trial' || reqItem.requestType === 'trial_request',
       });
+      if (emailRes?.sent) {
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'en'
+              ? `Approved ${reqItem.email} (${days}d) and sent confirmation email notification.`
+              : `${reqItem.email}-এর ${days} দিনের সাবস্ক্রিপশন চালু হয়েছে এবং ইমেইলে কনফার্মেশন নোটিফিকেশন পাঠানো হয়েছে।`,
+        });
+      } else if (emailRes && !emailRes.configured) {
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'en'
+              ? `Approved ${reqItem.email} (${days}d). Add SMTP_USER & SMTP_PASS in Secrets for automatic email delivery, or send now:`
+              : `${reqItem.email}-এর ${days} দিনের সাবস্ক্রিপশন চালু হয়েছে। অটো ইমেইল পাঠাতে Secrets-এ SMTP_USER ও SMTP_PASS যোগ করুন, অথবা এখনই ইমেইল পাঠান:`,
+          mailtoUrl: buildFallbackMailto(reqItem.email, emailRes.subject, emailRes.plainText),
+          mailtoLabel: lang === 'en' ? 'Send Email Now' : 'এখনই ইমেইল পাঠান',
+        });
+      } else {
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'en'
+              ? `Approved ${reqItem.email} for ${days} days (${maxBrowsers} browser / ${maxTabs} tab).`
+              : `${reqItem.email}-এর জন্য ${days} দিনের সাবস্ক্রিপশন চালু হয়েছে (${maxBrowsers} ব্রাউজার / ${maxTabs} ট্যাব)।`,
+        });
+      }
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -369,7 +529,7 @@ export function SubscriptionAdminPanel({
     const labelEn = formatDurationLabel(value, unit, 'en');
     const labelBn = formatDurationLabel(value, unit, 'bn');
     try {
-      await adminApproveWithDuration(reqItem, user.uid, value, unit, {
+      const approvalRes = await adminApproveWithDuration(reqItem, user.uid, value, unit, {
         isTrial: true,
         adminNote: `Experimental Trial Granted (${labelEn})`,
         maxBrowsers: 1,
@@ -380,12 +540,29 @@ export function SubscriptionAdminPanel({
         `Granted ${labelEn} experimental trial to ${reqItem.email}.`,
         `${reqItem.email}-কে ${labelBn}-এর পরীক্ষামূলক ট্রায়াল অ্যাক্সেস দেওয়া হয়েছে।`
       );
+      const emailRes = await triggerApprovalEmailNotification({
+        reqItem,
+        durationLabel: approvalRes.durationLabel,
+        expiresAtMs: approvalRes.expiresAtMs,
+        maxBrowsers: 1,
+        maxTabs: 1,
+        isTrial: true,
+      });
       setFeedback({
         type: 'ok',
-        text:
-          lang === 'en'
-            ? `Granted ${labelEn} experimental trial to ${reqItem.email}. Access will auto-lock when time ends.`
-            : `${reqItem.email}-কে ${labelBn}-এর পরীক্ষামূলক অ্যাক্সেস দেওয়া হয়েছে। মেয়াদ শেষে স্বয়ংক্রিয়ভাবে লক হয়ে যাবে।`,
+        text: emailRes?.sent
+          ? lang === 'en'
+            ? `Granted ${labelEn} trial to ${reqItem.email} and emailed confirmation.`
+            : `${reqItem.email}-কে ${labelBn}-এর পরীক্ষামূলক অ্যাক্সেস দেওয়া হয়েছে এবং ইমেইল নোটিফিকেশন পাঠানো হয়েছে।`
+          : lang === 'en'
+          ? `Granted ${labelEn} experimental trial to ${reqItem.email}. Access will auto-lock when time ends.`
+          : `${reqItem.email}-কে ${labelBn}-এর পরীক্ষামূলক অ্যাক্সেস দেওয়া হয়েছে। মেয়াদ শেষে স্বয়ংক্রিয়ভাবে লক হয়ে যাবে।`,
+        ...(emailRes && !emailRes.configured
+          ? {
+              mailtoUrl: buildFallbackMailto(reqItem.email, emailRes.subject, emailRes.plainText),
+              mailtoLabel: lang === 'en' ? 'Send Email Now' : 'ইমেইল পাঠান',
+            }
+          : {}),
       });
     } catch (err) {
       setFeedback({
@@ -662,6 +839,81 @@ export function SubscriptionAdminPanel({
     }));
   };
 
+  const handleUpdatePaymentMethod = (
+    idx: number,
+    patch: Partial<PaymentMethodConfig>
+  ) => {
+    setDraftConfig((prev) => ({
+      ...prev,
+      paymentMethods: (prev.paymentMethods || []).map((pm, i) =>
+        i === idx ? {...pm, ...patch} : pm
+      ),
+    }));
+  };
+
+  const handleAddPaymentMethod = (
+    preset?: Partial<PaymentMethodConfig>
+  ) => {
+    const current = draftConfig.paymentMethods || [];
+    if (current.length >= 24) return;
+    const isBank = preset?.kind === 'bank';
+    const bankIndex =
+      current.filter((m) => isBankPaymentMethod(m)).length + 1;
+    const baseNameEn =
+      preset?.nameEn ||
+      (isBank ? `Bank Account ${bankIndex}` : `Custom Method ${current.length + 1}`);
+    const baseNameBn =
+      preset?.nameBn ||
+      (isBank ? `ব্যাংক একাউন্ট ${bankIndex}` : `কাস্টম মাধ্যম ${current.length + 1}`);
+    const baseId = sanitizePaymentMethodId(
+      preset?.id ||
+        (isBank
+          ? `bank_${bankIndex}_${Date.now().toString(36).slice(-3)}`
+          : `${baseNameEn}_${Date.now().toString(36).slice(-3)}`)
+    );
+    const uniqueId = current.some((m) => m.id === baseId)
+      ? `${baseId}_${current.length + 1}`
+      : baseId;
+    const nextMethod: PaymentMethodConfig = {
+      id: uniqueId,
+      kind: isBank ? 'bank' : 'mfs',
+      nameEn: baseNameEn,
+      nameBn: baseNameBn,
+      accountNumber: preset?.accountNumber || '',
+      accountType: preset?.accountType || (isBank ? 'Savings' : 'Personal (Send Money)'),
+      ...(isBank
+        ? {
+            bankName: preset?.bankName || '',
+            branchName: preset?.branchName || '',
+            accountName: preset?.accountName || '',
+            routingNumber: preset?.routingNumber || '',
+          }
+        : {}),
+      note: preset?.note || '',
+      enabled: true,
+    };
+    setDraftConfig((prev) => ({
+      ...prev,
+      paymentMethods: [...(prev.paymentMethods || []), nextMethod],
+    }));
+  };
+
+  const handleDeletePaymentMethod = (idx: number) => {
+    const current = draftConfig.paymentMethods || [];
+    if (current.length <= 1) return;
+    setDraftConfig((prev) => ({
+      ...prev,
+      paymentMethods: (prev.paymentMethods || []).filter((_, i) => i !== idx),
+    }));
+  };
+
+  const handleResetDefaultPaymentMethods = () => {
+    setDraftConfig((prev) => ({
+      ...prev,
+      paymentMethods: DEFAULT_PAYMENT_METHODS.map((pm) => ({...pm})),
+    }));
+  };
+
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return;
@@ -849,8 +1101,8 @@ export function SubscriptionAdminPanel({
                 >
                   {isAdmin
                     ? lang === 'en'
-                      ? 'Owner Admin'
-                      : 'মালিক (অ্যাডমিন)'
+                      ? 'Admin'
+                      : 'অ্যাডমিন'
                     : !userHasActiveAccess
                     ? lang === 'en'
                       ? 'Pending Approval'
@@ -880,7 +1132,7 @@ export function SubscriptionAdminPanel({
                   <span>
                     {' · '}
                     {lang === 'en'
-                      ? `Unlimited Owner Access · ${activeTrialCount} active trial(s) · Real-Time Approval Queue`
+                      ? `Unlimited Admin Access · ${activeTrialCount} active trial(s) · Real-Time Approval Queue`
                       : `আনলিমিটেড অ্যাডমিন অ্যাক্সেস · ${activeTrialCount}টি চলমান ট্রায়াল · লাইভ রিকোয়েস্ট কিউ`}
                   </span>
                 )}
@@ -943,6 +1195,11 @@ export function SubscriptionAdminPanel({
                 type="button"
                 onClick={handleGenerateExtPass}
                 disabled={generatingPass}
+                title={
+                  lang === 'en'
+                    ? 'Generates a signed pass token to unlock the Chrome Extension popup with your active plan'
+                    : 'আপনার অ্যাক্টিভ অ্যাকাউন্ট দিয়ে Chrome এক্সটেনশন আনলক করার নিরাপদ পাস কোড তৈরি করে'
+                }
                 className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 px-3 py-1.5 text-xs font-bold text-white cursor-pointer"
               >
                 <Puzzle className="h-3.5 w-3.5" />
@@ -1026,13 +1283,22 @@ export function SubscriptionAdminPanel({
 
         {feedback && (
           <div
-            className={`rounded-lg px-3 py-2 text-xs font-semibold ${
+            className={`rounded-lg px-3.5 py-2.5 text-xs font-semibold flex flex-wrap items-center justify-between gap-2 ${
               feedback.type === 'ok'
-                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
-                : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30'
+                ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                : 'bg-rose-500/12 text-rose-700 dark:text-rose-300 border border-rose-500/30'
             }`}
           >
-            {feedback.text}
+            <span>{feedback.text}</span>
+            {feedback.mailtoUrl && (
+              <a
+                href={feedback.mailtoUrl}
+                className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 px-3 py-1 text-[11px] font-bold text-white whitespace-nowrap shrink-0"
+              >
+                <Mail className="h-3.5 w-3.5" />
+                <span>{feedback.mailtoLabel || (lang === 'en' ? 'Send Email' : 'ইমেইল পাঠান')}</span>
+              </a>
+            )}
           </div>
         )}
       </section>
@@ -1069,314 +1335,422 @@ export function SubscriptionAdminPanel({
 
       {/* Admin Full Management Workspace */}
       {isAdmin && !isExtensionMode && user && (
-        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 space-y-5">
-          {/* Admin Sub-tabs & Refresh */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setAdminTab('overview')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold cursor-pointer ${
-                  adminTab === 'overview'
-                    ? 'bg-amber-500 text-slate-950'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                }`}
-              >
-                <LayoutDashboard className="h-3.5 w-3.5" />
-                <span>{lang === 'en' ? 'Dashboard Overview' : 'ড্যাশবোর্ড ওভারভিউ'}</span>
-              </button>
+        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1320] overflow-hidden shadow-xs">
+          {/* Modern Executive Workspace Header & Segmented Navigation */}
+          <div className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#09101C] px-5 pt-5 pb-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-50">
+                  {lang === 'en' ? 'Admin Control Center' : 'অ্যাডমিন কন্ট্রোল সেন্টার'}
+                </h3>
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  <span>
+                    {lang === 'en'
+                      ? `${activeSubCount} active subscribers`
+                      : `${activeSubCount} সক্রিয় সাবস্ক্রাইবার`}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className={pendingCount > 0 ? 'font-semibold text-rose-600 dark:text-rose-400' : ''}>
+                    {lang === 'en'
+                      ? `${pendingCount} pending requests`
+                      : `${pendingCount} পেন্ডিং রিকোয়েস্ট`}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {lang === 'en'
+                      ? `${activeKeyCount} unused keys`
+                      : `${activeKeyCount} অব্যবহৃত কী`}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {lang === 'en'
+                      ? `৳${approvedRevenueBdt.toLocaleString()} approved`
+                      : `৳${approvedRevenueBdt.toLocaleString()} অনুমোদিত আয়`}
+                  </span>
+                </div>
+              </div>
 
               <button
                 type="button"
-                onClick={() => setAdminTab('requests')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold cursor-pointer ${
-                  adminTab === 'requests'
-                    ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                }`}
+                onClick={() => void loadAdminData()}
+                disabled={loadingAdmin}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0E1828] px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
-                <Clock className="h-3.5 w-3.5" />
-                <span>{lang === 'en' ? 'Requests' : 'রিকোয়েস্ট'}</span>
-                <span className="rounded bg-black/15 px-1.5 py-0.5 text-[10px] tabular-nums">
-                  {pendingCount}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setAdminTab('subscribers')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold cursor-pointer ${
-                  adminTab === 'subscribers'
-                    ? 'bg-sky-600 text-white dark:bg-sky-500 dark:text-slate-950'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                }`}
-              >
-                <Users className="h-3.5 w-3.5" />
-                <span>
-                  {lang === 'en' ? 'Subscribers & Permissions' : 'সাবস্ক্রাইবার ও পারমিশন'}
-                </span>
-                <span className="rounded bg-black/15 px-1.5 py-0.5 text-[10px] tabular-nums">
-                  {activeSubCount}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setAdminTab('keys')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold cursor-pointer ${
-                  adminTab === 'keys'
-                    ? 'bg-indigo-600 text-white dark:bg-indigo-500'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                }`}
-              >
-                <KeyRound className="h-3.5 w-3.5" />
-                <span>{lang === 'en' ? 'License Keys' : 'লাইসেন্স কী'}</span>
-                <span className="rounded bg-black/15 px-1.5 py-0.5 text-[10px] tabular-nums">
-                  {activeKeyCount}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setAdminTab('config')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold cursor-pointer ${
-                  adminTab === 'config'
-                    ? 'bg-teal-600 text-white dark:bg-teal-400 dark:text-slate-950'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                }`}
-              >
-                <Sliders className="h-3.5 w-3.5" />
-                <span>{lang === 'en' ? 'Package Builder & Payment' : 'প্যাকেজ সেটিংস ও পেমেন্ট'}</span>
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingAdmin ? 'animate-spin' : ''}`} />
+                <span>{lang === 'en' ? 'Refresh' : 'রিফ্রেশ'}</span>
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => void loadAdminData()}
-              disabled={loadingAdmin}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            {/* Standard Modern 5-Tab Bordered Navigation Cards */}
+            <div
+              role="tablist"
+              aria-label={lang === 'en' ? 'Admin sections' : 'অ্যাডমিন মেনু'}
+              className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${loadingAdmin ? 'animate-spin' : ''}`} />
-              <span>{lang === 'en' ? 'Refresh' : 'রিফ্রেশ'}</span>
-            </button>
+              {(
+                [
+                  {
+                    id: 'overview' as const,
+                    label: lang === 'en' ? 'Dashboard Overview' : 'ড্যাশবোর্ড ওভারভিউ',
+                    sub: lang === 'en' ? 'Live metrics' : 'সারাংশ ও স্ট্যাটাস',
+                    icon: LayoutDashboard,
+                    accentBar: 'bg-amber-500',
+                    activeBorder: 'border-amber-500/75 dark:border-amber-400/70',
+                    iconColor: 'text-amber-600 dark:text-amber-400',
+                    count: null as number | null,
+                    alert: false,
+                  },
+                  {
+                    id: 'requests' as const,
+                    label: lang === 'en' ? 'Requests' : 'রিকোয়েস্ট',
+                    sub: lang === 'en' ? 'Payments & trials' : 'পেমেন্ট ও ট্রায়াল',
+                    icon: Clock,
+                    accentBar: 'bg-emerald-500',
+                    activeBorder: 'border-emerald-500/75 dark:border-emerald-400/70',
+                    iconColor: 'text-emerald-600 dark:text-emerald-400',
+                    count: pendingCount,
+                    alert: pendingCount > 0,
+                  },
+                  {
+                    id: 'subscribers' as const,
+                    label: lang === 'en' ? 'Subscribers & Permissions' : 'সাবস্ক্রাইবার ও পারমিশন',
+                    sub: lang === 'en' ? 'Devices & limits' : 'ইউজার ও ব্রাউজার সীমা',
+                    icon: Users,
+                    accentBar: 'bg-sky-500',
+                    activeBorder: 'border-sky-500/75 dark:border-sky-400/70',
+                    iconColor: 'text-sky-600 dark:text-sky-400',
+                    count: activeSubCount,
+                    alert: false,
+                  },
+                  {
+                    id: 'keys' as const,
+                    label: lang === 'en' ? 'License Keys' : 'লাইসেন্স কী',
+                    sub: lang === 'en' ? 'Generate & revoke' : 'কী তৈরি ও নিয়ন্ত্রণ',
+                    icon: KeyRound,
+                    accentBar: 'bg-indigo-500',
+                    activeBorder: 'border-indigo-500/75 dark:border-indigo-400/70',
+                    iconColor: 'text-indigo-600 dark:text-indigo-400',
+                    count: activeKeyCount,
+                    alert: false,
+                  },
+                  {
+                    id: 'config' as const,
+                    label: lang === 'en' ? 'Packages & Payment' : 'প্যাকেজ ও পেমেন্ট',
+                    sub: lang === 'en' ? 'Plans, banks & APK' : 'প্ল্যান, ব্যাংক ও APK',
+                    icon: Sliders,
+                    accentBar: 'bg-teal-500',
+                    activeBorder: 'border-teal-500/75 dark:border-teal-400/70',
+                    iconColor: 'text-teal-600 dark:text-teal-400',
+                    count: enabledPackagesCount,
+                    alert: false,
+                  },
+                ] as const
+              ).map((tab) => {
+                const active = adminTab === tab.id;
+                const Icon = tab.icon;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setAdminTab(tab.id)}
+                    className={`relative flex flex-col justify-between gap-2 rounded-xl border px-3.5 py-3 text-left transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
+                      active
+                        ? `${tab.activeBorder} bg-white dark:bg-[#121F34] text-slate-900 dark:text-white shadow-sm`
+                        : 'border-slate-300/90 dark:border-slate-700/80 bg-white/80 dark:bg-[#0C1626] text-slate-700 dark:text-slate-300 hover:border-slate-400 dark:hover:border-slate-500 hover:bg-white dark:hover:bg-[#111D30] hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 w-full">
+                      <span
+                        className={`inline-flex h-7 w-7 items-center justify-center rounded-lg border shrink-0 ${
+                          active
+                            ? 'border-slate-300/90 dark:border-slate-600 bg-slate-50 dark:bg-[#0A1320]'
+                            : 'border-slate-200 dark:border-slate-700/80 bg-slate-100/80 dark:bg-slate-800/70'
+                        }`}
+                      >
+                        <Icon className={`h-3.5 w-3.5 ${tab.iconColor}`} />
+                      </span>
+                      {tab.count !== null && (
+                        <span
+                          className={`text-xs font-bold tabular-nums px-1.5 py-0.5 rounded-md ${
+                            tab.alert
+                              ? 'bg-rose-600 text-white'
+                              : active
+                              ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                              : 'bg-slate-100/80 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {tab.count}
+                        </span>
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold leading-snug truncate">
+                        {tab.label}
+                      </div>
+                      <div className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate">
+                        {tab.sub}
+                      </div>
+                    </div>
+                    {active && (
+                      <span
+                        className={`absolute inset-x-3 bottom-0 h-[2.5px] rounded-full ${tab.accentBar}`}
+                        aria-hidden="true"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
+          <div className="p-5 space-y-5">
           {/* Tab 0: Admin Dashboard Overview */}
           {adminTab === 'overview' && (
             <div className="space-y-5">
-              {/* Executive KPI Grid */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-                <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-4 space-y-1.5">
-                  <div className="flex items-center justify-between text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-                    <span>{lang === 'en' ? 'Active Subscribers' : 'সক্রিয় সাবস্ক্রাইবার'}</span>
-                    <Users className="h-4 w-4" />
+              {/* Executive 4-Column Bordered KPI Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <button
+                  type="button"
+                  onClick={() => setAdminTab('subscribers')}
+                  className="rounded-xl border border-slate-300/85 dark:border-slate-700/80 bg-slate-50/60 dark:bg-[#08101C] p-4 text-left hover:border-emerald-500/60 hover:bg-white dark:hover:bg-[#0E192B] transition-colors cursor-pointer space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                      {lang === 'en' ? 'Active Subscribers' : 'সক্রিয় সাবস্ক্রাইবার'}
+                    </span>
+                    <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1828] text-emerald-600 dark:text-emerald-400">
+                      <Users className="h-4 w-4" />
+                    </span>
                   </div>
-                  <div className="text-2xl font-extrabold tabular-nums text-slate-900 dark:text-slate-50">
-                    {activeSubCount}
-                    <span className="ml-1.5 text-xs font-semibold text-slate-500">
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="text-2xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-slate-50">
+                      {activeSubCount}
+                    </span>
+                    <span className="text-xs font-medium text-slate-500 tabular-nums">
                       / {subscribers.length} {lang === 'en' ? 'total' : 'মোট'}
                     </span>
                   </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                     {suspendedSubCount > 0
                       ? lang === 'en'
                         ? `${suspendedSubCount} suspended · ${multiDeviceSubCount} multi-device`
                         : `${suspendedSubCount} সাসপেন্ড · ${multiDeviceSubCount} মাল্টি-ডিভাইস`
                       : lang === 'en'
-                      ? `${multiDeviceSubCount} with Multi-Browser / Multi-Tab`
-                      : `${multiDeviceSubCount} জনের মাল্টি-ব্রাউজার / ট্যাব আছে`}
-                  </p>
-                </div>
-
-                <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.06] p-4 space-y-1.5">
-                  <div className="flex items-center justify-between text-xs font-semibold text-amber-700 dark:text-amber-300">
-                    <span>{lang === 'en' ? 'Pending Requests' : 'পেন্ডিং রিকোয়েস্ট'}</span>
-                    <Clock className="h-4 w-4" />
+                      ? `${multiDeviceSubCount} multi-browser · ${activeTrialCount} trial`
+                      : `${multiDeviceSubCount} মাল্টি-ডিভাইস · ${activeTrialCount} ট্রায়াল`}
                   </div>
-                  <div className="text-2xl font-extrabold tabular-nums text-slate-900 dark:text-slate-50">
-                    {pendingCount}
-                    <span className="ml-1.5 text-xs font-semibold text-slate-500">
-                      {lang === 'en' ? 'awaiting' : 'অপেক্ষমাণ'}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-400 flex items-center gap-1 tabular-nums">
-                    <TrendingUp className="h-3 w-3 text-emerald-500 shrink-0" />
-                    <span>
-                      {lang === 'en'
-                        ? `Approved Revenue: ৳${approvedRevenueBdt.toLocaleString()}`
-                        : `অনুমোদিত আয়: ৳${approvedRevenueBdt.toLocaleString()}`}
-                    </span>
-                  </p>
-                </div>
-
-                <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/[0.06] p-4 space-y-1.5">
-                  <div className="flex items-center justify-between text-xs font-semibold text-indigo-700 dark:text-indigo-300">
-                    <span>{lang === 'en' ? 'License Keys' : 'লাইসেন্স কী'}</span>
-                    <KeyRound className="h-4 w-4" />
-                  </div>
-                  <div className="text-2xl font-extrabold tabular-nums text-slate-900 dark:text-slate-50">
-                    {activeKeyCount}
-                    <span className="ml-1.5 text-xs font-semibold text-slate-500">
-                      {lang === 'en' ? 'unused' : 'অব্যবহৃত'}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
-                    {lang === 'en'
-                      ? `${redeemedKeyCount} redeemed · ${licenseKeys.length} generated`
-                      : `${redeemedKeyCount} ব্যবহৃত · মোট ${licenseKeys.length}টি তৈরি`}
-                  </p>
-                </div>
-
-                <div className="rounded-xl border border-sky-500/25 bg-sky-500/[0.06] p-4 space-y-1.5">
-                  <div className="flex items-center justify-between text-xs font-semibold text-sky-700 dark:text-sky-300">
-                    <span>{lang === 'en' ? 'Live Packages' : 'চালু প্যাকেজ'}</span>
-                    <Package className="h-4 w-4" />
-                  </div>
-                  <div className="text-2xl font-extrabold tabular-nums text-slate-900 dark:text-slate-50">
-                    {enabledPackagesCount}
-                    <span className="ml-1.5 text-xs font-semibold text-slate-500">
-                      / {config.packages.length} {lang === 'en' ? 'plans' : 'প্ল্যান'}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                    {expiringSoonSubs.length > 0
-                      ? lang === 'en'
-                        ? `${expiringSoonSubs.length} subscriber(s) expiring ≤7d`
-                        : `${expiringSoonSubs.length} জনের মেয়াদ ৭ দিনের মধ্যে শেষ`
-                      : lang === 'en'
-                      ? 'Default: 1 PC · 1 Browser · 1 Tab'
-                      : 'ডিফল্ট: ১ পিসি · ১ ব্রাউজার · ১ ট্যাব'}
-                  </p>
-                </div>
-              </div>
-
-              {/* Quick Command Bar */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setAdminTab('keys')}
-                  className="flex items-center justify-between rounded-xl border border-indigo-500/30 bg-indigo-500/10 hover:bg-indigo-500/15 px-3.5 py-3 text-left transition-colors cursor-pointer"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <KeyRound className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                        {lang === 'en' ? 'Generate License Key' : 'নতুন লাইসেন্স কী বানান'}
-                      </div>
-                      <div className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate">
-                        {lang === 'en' ? 'Custom days, browsers & tabs' : 'মেয়াদ, ব্রাউজার ও ট্যাব সেট করুন'}
-                      </div>
-                    </div>
-                  </div>
-                  <ArrowRight className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setAdminTab('requests')}
-                  className="flex items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/15 px-3.5 py-3 text-left transition-colors cursor-pointer"
+                  className="rounded-xl border border-slate-300/85 dark:border-slate-700/80 bg-slate-50/60 dark:bg-[#08101C] p-4 text-left hover:border-amber-500/60 hover:bg-white dark:hover:bg-[#0E192B] transition-colors cursor-pointer space-y-2"
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                        {lang === 'en' ? 'Approve Requests' : 'পেমেন্ট রিকোয়েস্ট দেখুন'}
-                      </div>
-                      <div className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate">
-                        {lang === 'en'
-                          ? `${pendingCount} pending verification`
-                          : `${pendingCount}টি যাচাইয়ের অপেক্ষায়`}
-                      </div>
-                    </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                      {lang === 'en' ? 'Pending Requests' : 'পেন্ডিং রিকোয়েস্ট'}
+                    </span>
+                    <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1828] text-amber-600 dark:text-amber-400">
+                      <Clock className="h-4 w-4" />
+                    </span>
                   </div>
-                  <ArrowRight className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                  <div className="flex items-baseline gap-1.5">
+                    <span
+                      className={`text-2xl font-bold tracking-tight tabular-nums ${
+                        pendingCount > 0
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-slate-900 dark:text-slate-50'
+                      }`}
+                    >
+                      {pendingCount}
+                    </span>
+                    <span className="text-xs font-medium text-slate-500">
+                      {lang === 'en' ? 'awaiting review' : 'যাচাইয়ের অপেক্ষায়'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1 tabular-nums truncate">
+                    <TrendingUp className="h-3 w-3 text-emerald-500 shrink-0" />
+                    <span>
+                      {lang === 'en'
+                        ? `Approved: ৳${approvedRevenueBdt.toLocaleString()}`
+                        : `অনুমোদিত আয়: ৳${approvedRevenueBdt.toLocaleString()}`}
+                    </span>
+                  </div>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => setAdminTab('subscribers')}
-                  className="flex items-center justify-between rounded-xl border border-sky-500/30 bg-sky-500/10 hover:bg-sky-500/15 px-3.5 py-3 text-left transition-colors cursor-pointer"
+                  onClick={() => setAdminTab('keys')}
+                  className="rounded-xl border border-slate-300/85 dark:border-slate-700/80 bg-slate-50/60 dark:bg-[#08101C] p-4 text-left hover:border-indigo-500/60 hover:bg-white dark:hover:bg-[#0E192B] transition-colors cursor-pointer space-y-2"
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Laptop className="h-4 w-4 text-sky-600 dark:text-sky-400 shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                        {lang === 'en' ? 'Browser & Tab Permissions' : 'ব্রাউজার ও ট্যাব পারমিশন'}
-                      </div>
-                      <div className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate">
-                        {lang === 'en' ? 'Grant multi-tab or reset PC' : 'মাল্টি-ট্যাব দিন বা পিসি রিসেট করুন'}
-                      </div>
-                    </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                      {lang === 'en' ? 'License Keys' : 'লাইসেন্স কী'}
+                    </span>
+                    <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1828] text-indigo-600 dark:text-indigo-400">
+                      <KeyRound className="h-4 w-4" />
+                    </span>
                   </div>
-                  <ArrowRight className="h-3.5 w-3.5 text-sky-500 shrink-0" />
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="text-2xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-slate-50">
+                      {activeKeyCount}
+                    </span>
+                    <span className="text-xs font-medium text-slate-500">
+                      {lang === 'en' ? 'available' : 'অব্যবহৃত'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                    {lang === 'en'
+                      ? `${redeemedKeyCount} redeemed · ${licenseKeys.length} generated`
+                      : `${redeemedKeyCount} ব্যবহৃত · মোট ${licenseKeys.length}টি তৈরি`}
+                  </div>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setAdminTab('config')}
-                  className="flex items-center justify-between rounded-xl border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/15 px-3.5 py-3 text-left transition-colors cursor-pointer"
+                  className="rounded-xl border border-slate-300/85 dark:border-slate-700/80 bg-slate-50/60 dark:bg-[#08101C] p-4 text-left hover:border-sky-500/60 hover:bg-white dark:hover:bg-[#0E192B] transition-colors cursor-pointer space-y-2"
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Sliders className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                        {lang === 'en' ? 'Edit Packages & Prices' : 'প্যাকেজ ও মূল্য পরিবর্তন'}
-                      </div>
-                      <div className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate">
-                        {lang === 'en' ? 'Add, edit or hide packages' : 'প্যাকেজ যোগ, এডিট বা হাইড করুন'}
-                      </div>
-                    </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                      {lang === 'en' ? 'Live Packages' : 'চালু প্যাকেজ'}
+                    </span>
+                    <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0E1828] text-sky-600 dark:text-sky-400">
+                      <Package className="h-4 w-4" />
+                    </span>
                   </div>
-                  <ArrowRight className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="text-2xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-slate-50">
+                      {enabledPackagesCount}
+                    </span>
+                    <span className="text-xs font-medium text-slate-500 tabular-nums">
+                      / {config.packages.length} {lang === 'en' ? 'plans' : 'প্ল্যান'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                    {expiringSoonSubs.length > 0
+                      ? lang === 'en'
+                        ? `${expiringSoonSubs.length} expiring within 7d`
+                        : `${expiringSoonSubs.length} জনের মেয়াদ ৭ দিনে শেষ`
+                      : lang === 'en'
+                      ? 'Default: 1 PC · 1 Browser · 1 Tab'
+                      : 'ডিফল্ট: ১ পিসি · ১ ব্রাউজার · ১ ট্যাব'}
+                  </div>
                 </button>
+              </div>
+
+              {/* Clean Quick Command Strip */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {[
+                  {
+                    tab: 'keys' as const,
+                    icon: KeyRound,
+                    iconTint: 'text-indigo-600 dark:text-indigo-400 bg-indigo-500/10',
+                    title: lang === 'en' ? 'Generate License Key' : 'নতুন লাইসেন্স কী বানান',
+                    sub: lang === 'en' ? 'Custom days, browsers & tabs' : 'মেয়াদ, ব্রাউজার ও ট্যাব সেট করুন',
+                  },
+                  {
+                    tab: 'requests' as const,
+                    icon: CheckCircle2,
+                    iconTint: 'text-emerald-600 dark:text-emerald-400 bg-emerald-500/10',
+                    title: lang === 'en' ? 'Review Requests' : 'রিকোয়েস্ট যাচাই করুন',
+                    sub:
+                      lang === 'en'
+                        ? `${pendingCount} waiting for approval`
+                        : `${pendingCount}টি অনুমোদনের অপেক্ষায়`,
+                  },
+                  {
+                    tab: 'subscribers' as const,
+                    icon: Laptop,
+                    iconTint: 'text-sky-600 dark:text-sky-400 bg-sky-500/10',
+                    title: lang === 'en' ? 'Browser & Tab Limits' : 'ব্রাউজার ও ট্যাব পারমিশন',
+                    sub: lang === 'en' ? 'Grant multi-tab or reset PC' : 'মাল্টি-ট্যাব দিন বা পিসি রিসেট',
+                  },
+                  {
+                    tab: 'config' as const,
+                    icon: Sliders,
+                    iconTint: 'text-teal-600 dark:text-teal-400 bg-teal-500/10',
+                    title: lang === 'en' ? 'Packages & Payment' : 'প্যাকেজ ও পেমেন্ট মাধ্যম',
+                    sub: lang === 'en' ? 'Edit plans, banks & APK link' : 'প্ল্যান, ব্যাংক ও APK পরিবর্তন',
+                  },
+                ].map((action) => {
+                  const Icon = action.icon;
+                  return (
+                    <button
+                      key={action.tab}
+                      type="button"
+                      onClick={() => setAdminTab(action.tab)}
+                      className="group flex items-center justify-between gap-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E1726] hover:border-slate-300 dark:hover:border-slate-700 hover:bg-slate-50/80 dark:hover:bg-[#121F33] px-3.5 py-3 text-left transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className={`inline-flex h-8 w-8 items-center justify-center rounded-lg shrink-0 ${action.iconTint}`}
+                        >
+                          <Icon className="h-4 w-4" />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                            {action.title}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {action.sub}
+                          </div>
+                        </div>
+                      </div>
+                      <ArrowRight className="h-3.5 w-3.5 text-slate-400 group-hover:text-slate-700 dark:group-hover:text-slate-200 group-hover:translate-x-0.5 transition-transform duration-150 shrink-0" />
+                    </button>
+                  );
+                })}
               </div>
 
               {/* 2-Column Live Operations Overview */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 {/* Left: Pending Approval, Trial & Payment Requests */}
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#08101C] p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#08101C] overflow-hidden flex flex-col">
+                  <div className="flex items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0B1422] px-4 py-3">
+                    <h4 className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
                       <Clock className="h-3.5 w-3.5 text-amber-500" />
                       <span>
                         {lang === 'en'
                           ? 'Pending Approvals, Trials & Payments'
                           : 'পেন্ডিং অনুমোদন, ট্রায়াল ও পেমেন্ট'}
                       </span>
-                    </h3>
+                    </h4>
                     <button
                       type="button"
                       onClick={() => setAdminTab('requests')}
-                      className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                      className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
                     >
                       {lang === 'en' ? 'View All' : 'সব দেখুন'}
                     </button>
                   </div>
 
                   {pendingRequests.length === 0 ? (
-                    <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 p-5 text-center text-xs text-slate-500">
+                    <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                       {lang === 'en'
                         ? 'All caught up — new user logins & requests appear here live.'
                         : 'বর্তমানে কোনো পেন্ডিং রিকোয়েস্ট নেই। নতুন ইউজার লগইন করলে সাথে সাথে এখানে দেখাবে।'}
                     </div>
                   ) : (
-                    <div className="space-y-2.5">
-                      {pendingRequests.slice(0, 4).map((reqItem) => {
+                    <div className="divide-y divide-slate-200/80 dark:divide-slate-800">
+                      {pendingRequests.slice(0, 10).map((reqItem) => {
                         const defTrialVal = config.defaultAdminTrialValue || 24;
                         const defTrialUnit = config.defaultAdminTrialUnit || 'hours';
                         return (
                           <div
                             key={reqItem.id}
-                            className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-3 flex flex-wrap items-center justify-between gap-2"
+                            className="px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 hover:bg-slate-50/60 dark:hover:bg-white/[0.02] transition-colors"
                           >
                             <div className="min-w-0 space-y-0.5">
-                              <div className="flex items-center gap-1.5 flex-wrap">
+                              <div className="flex items-center gap-2 flex-wrap">
                                 {renderRequestTypeBadge(reqItem)}
                                 <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
                                   {reqItem.displayName || reqItem.email}
                                 </span>
                               </div>
-                              <div className="text-[11px] text-slate-500 font-mono truncate">
+                              <div className="text-[11px] text-slate-500 font-mono truncate tabular-nums">
                                 {reqItem.email}
                                 {reqItem.requestType !== 'login_approval' &&
                                   reqItem.requestType !== 'trial_request' && (
@@ -1400,7 +1774,7 @@ export function SubscriptionAdminPanel({
                                     ? `Grant ${formatDurationLabel(defTrialVal, defTrialUnit, 'en')} Trial`
                                     : `${formatDurationLabel(defTrialVal, defTrialUnit, 'bn')} ট্রায়াল দিন`
                                 }
-                                className="inline-flex items-center gap-1 rounded-md bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer"
+                                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-2.5 py-1.5 text-[11px] font-bold text-white cursor-pointer"
                               >
                                 <Timer className="h-3 w-3" />
                                 <span>
@@ -1410,7 +1784,7 @@ export function SubscriptionAdminPanel({
                               <button
                                 type="button"
                                 onClick={() => void handleApproveRequest(reqItem)}
-                                className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer"
+                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1.5 text-[11px] font-bold text-white cursor-pointer"
                               >
                                 <CheckCircle2 className="h-3 w-3" />
                                 <span>{lang === 'en' ? 'Approve' : 'অনুমোদন'}</span>
@@ -1418,7 +1792,8 @@ export function SubscriptionAdminPanel({
                               <button
                                 type="button"
                                 onClick={() => void handleRejectRequest(reqItem)}
-                                className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 px-2 py-1 text-[11px] font-bold text-rose-700 dark:text-rose-300 cursor-pointer"
+                                aria-label={lang === 'en' ? 'Reject request' : 'বাতিল'}
+                                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 px-2 py-1.5 text-[11px] font-bold text-rose-700 dark:text-rose-300 cursor-pointer"
                               >
                                 <XCircle className="h-3 w-3" />
                               </button>
@@ -1431,101 +1806,99 @@ export function SubscriptionAdminPanel({
                 </div>
 
                 {/* Right: Expiring Soon Alerts + Live Packages Snapshot */}
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#08101C] p-4 space-y-4">
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                        <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
-                        <span>
-                          {lang === 'en'
-                            ? 'Expiring Within 7 Days'
-                            : '৭ দিনের মধ্যে মেয়াদ শেষ হবে'}
-                        </span>
-                      </h3>
-                      <button
-                        type="button"
-                        onClick={() => setAdminTab('subscribers')}
-                        className="text-[11px] font-semibold text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
-                      >
-                        {lang === 'en' ? 'Manage Users' : 'সব ইউজার'}
-                      </button>
-                    </div>
-
-                    {expiringSoonSubs.length === 0 ? (
-                      <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 p-3.5 text-center text-xs text-slate-500">
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#08101C] overflow-hidden flex flex-col">
+                  <div className="flex items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0B1422] px-4 py-3">
+                    <h4 className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
+                      <span>
                         {lang === 'en'
-                          ? 'No active subscribers expiring in the next 7 days.'
-                          : 'আগামী ৭ দিনে কারো সাবস্ক্রিপশন শেষ হচ্ছে না।'}
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        {expiringSoonSubs.slice(0, 3).map((sub) => (
-                          <div
-                            key={sub.uid}
-                            className="rounded-lg border border-amber-500/30 bg-white dark:bg-[#0D1624] p-2.5 flex items-center justify-between gap-2"
-                          >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                                  {sub.displayName || sub.email}
-                                </span>
-                                {sub.isTrial && (
-                                  <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[9px] font-bold uppercase text-indigo-700 dark:text-indigo-300">
-                                    TRIAL
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-[11px] text-amber-700 dark:text-amber-300 font-semibold">
-                                {formatRemainingTime(sub.expiresAtMs, lang, nowMs)} (
-                                {formatShortDate(sub.expiresAtMs, lang)})
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => void handleExtendSubscriber(sub, 30)}
-                              className="rounded-md bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 text-[11px] font-bold text-white shrink-0 cursor-pointer"
-                            >
-                              +30d
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
+                          ? 'Expiring Within 7 Days'
+                          : '৭ দিনের মধ্যে মেয়াদ শেষ হবে'}
+                      </span>
+                    </h4>
+                    <button
+                      type="button"
+                      onClick={() => setAdminTab('subscribers')}
+                      className="text-xs font-semibold text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                    >
+                      {lang === 'en' ? 'Manage Users' : 'সব ইউজার'}
+                    </button>
                   </div>
 
+                  {expiringSoonSubs.length === 0 ? (
+                    <div className="px-4 py-5 text-center text-xs text-slate-500 dark:text-slate-400">
+                      {lang === 'en'
+                        ? 'No active subscribers expiring in the next 7 days.'
+                        : 'আগামী ৭ দিনে কারো সাবস্ক্রিপশন শেষ হচ্ছে না।'}
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-200/80 dark:divide-slate-800">
+                      {expiringSoonSubs.slice(0, 3).map((sub) => (
+                        <div
+                          key={sub.uid}
+                          className="px-4 py-2.5 flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                                {sub.displayName || sub.email}
+                              </span>
+                              {sub.isTrial && (
+                                <span className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400">
+                                  · TRIAL
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-amber-700 dark:text-amber-300 font-semibold tabular-nums">
+                              {formatRemainingTime(sub.expiresAtMs, lang, nowMs)} ·{' '}
+                              {formatShortDate(sub.expiresAtMs, lang)}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleExtendSubscriber(sub, 30)}
+                            className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 text-[11px] font-bold text-white shrink-0 cursor-pointer"
+                          >
+                            +30d
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {/* Active Packages Snapshot */}
-                  <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  <div className="border-t border-slate-200 dark:border-slate-800 mt-auto">
+                    <div className="flex items-center justify-between px-4 py-2.5 bg-slate-50/70 dark:bg-[#0B1422] border-b border-slate-200/70 dark:border-slate-800/80">
+                      <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
                         {lang === 'en' ? 'Active Packages Snapshot' : 'চালু প্যাকেজসমূহ'}
                       </span>
                       <button
                         type="button"
                         onClick={() => setAdminTab('config')}
-                        className="text-[11px] font-semibold text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
+                        className="text-xs font-semibold text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
                       >
                         {lang === 'en' ? 'Customize' : 'পরিবর্তন করুন'}
                       </button>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-slate-200/70 dark:divide-slate-800/80">
                       {config.packages
                         .filter((p) => p.enabled !== false)
                         .slice(0, 4)
                         .map((pkg) => (
                           <div
                             key={pkg.id}
-                            className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] px-3 py-2 flex items-center justify-between gap-2"
+                            className="px-4 py-2.5 flex items-center justify-between gap-2 border-b border-slate-200/50 dark:border-slate-800/60"
                           >
                             <div className="min-w-0">
                               <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
                                 {lang === 'en' ? pkg.nameEn : pkg.nameBn}
                               </div>
-                              <div className="text-[10.5px] text-slate-500">
+                              <div className="text-[10.5px] text-slate-500 tabular-nums">
                                 {pkg.durationDays}d · {pkg.maxBrowsers}B / {pkg.maxTabs}T
                               </div>
                             </div>
-                            <span className="text-xs font-extrabold text-emerald-600 dark:text-emerald-400 tabular-nums shrink-0">
-                              ৳{pkg.priceBdt}
+                            <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400 tabular-nums shrink-0">
+                              ৳{pkg.priceBdt.toLocaleString()}
                             </span>
                           </div>
                         ))}
@@ -1594,7 +1967,12 @@ export function SubscriptionAdminPanel({
                                   {reqBrowsers}B / {reqTabs}T
                                 </span>
                                 <span>
-                                  {reqItem.paymentMethod.toUpperCase()} · TrxID:{' '}
+                                  {getPaymentMethodLabel(
+                                    reqItem.paymentMethod,
+                                    config.paymentMethods,
+                                    lang
+                                  )}{' '}
+                                  · TrxID:{' '}
                                   <strong className="font-mono">{reqItem.transactionId}</strong>
                                 </span>
                               </>
@@ -1642,6 +2020,27 @@ export function SubscriptionAdminPanel({
                             >
                               <XCircle className="h-3.5 w-3.5" />
                               <span>{lang === 'en' ? 'Reject' : 'বাতিল'}</span>
+                            </button>
+                          </div>
+                        )}
+                        {reqItem.status === 'approved' && reqItem.email && (
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              disabled={sendingEmailReqId === reqItem.id}
+                              onClick={() => void handleManualResendApprovalEmail(reqItem)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-500/10 hover:bg-sky-500/20 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-sky-700 dark:text-sky-300 transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              <Mail className="h-3.5 w-3.5" />
+                              <span>
+                                {sendingEmailReqId === reqItem.id
+                                  ? lang === 'en'
+                                    ? 'Sending...'
+                                    : 'পাঠানো হচ্ছে...'
+                                  : lang === 'en'
+                                  ? 'Send Email Receipt'
+                                  : 'ইমেইল রিসিট পাঠান'}
+                              </span>
                             </button>
                           </div>
                         )}
@@ -2708,35 +3107,429 @@ export function SubscriptionAdminPanel({
                 </div>
               </div>
 
-              {/* Payment Numbers & Instructions */}
+              {/* Dynamic Payment Methods Manager & Support Instructions */}
               <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <label className="block text-xs font-semibold mb-1">bKash Number</label>
-                    <input
-                      type="text"
-                      maxLength={40}
-                      value={draftConfig.bkashNumber}
-                      onChange={(e) =>
-                        setDraftConfig({...draftConfig, bkashNumber: e.target.value})
-                      }
-                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] px-3 py-2 text-xs font-mono"
-                    />
+                    <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                      <CreditCard className="h-4 w-4 text-emerald-500" />
+                      <span>
+                        {lang === 'en'
+                          ? 'Payment Methods Manager (bKash, Nagad, Rocket, Upay, Bank, Custom)'
+                          : 'পেমেন্ট মাধ্যম ম্যানেজার (বিকাশ, নগদ, রকেট, উপায়, ব্যাংক বা কাস্টম)'}
+                      </span>
+                    </h4>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      {lang === 'en'
+                        ? 'Add, rename, edit numbers/types, hide, or remove any payment channel. Active methods immediately appear on the customer subscription gate.'
+                        : 'যেকোনো পেমেন্ট মাধ্যম যোগ, নাম ও নম্বর পরিবর্তন, চালু/বন্ধ বা ডিলিট করুন। চালু থাকা মাধ্যমগুলো সাথে সাথে ইউজার প্যানেলে দেখাবে।'}
+                    </p>
                   </div>
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">Nagad Number</label>
-                    <input
-                      type="text"
-                      maxLength={40}
-                      value={draftConfig.nagadNumber}
-                      onChange={(e) =>
-                        setDraftConfig({...draftConfig, nagadNumber: e.target.value})
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleAddPaymentMethod({
+                          kind: 'bank',
+                          nameEn: 'Bank Transfer',
+                          nameBn: 'ব্যাংক ট্রান্সফার',
+                          accountType: 'Savings',
+                        })
                       }
-                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] px-3 py-2 text-xs font-mono"
-                    />
+                      disabled={(draftConfig.paymentMethods || []).length >= 24}
+                      className="inline-flex items-center gap-1 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                    >
+                      <Landmark className="h-3.5 w-3.5" />
+                      <span>
+                        {lang === 'en' ? '+ Add Bank Account' : '+ ব্যাংক একাউন্ট যোগ করুন'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleAddPaymentMethod({
+                          id: 'upay',
+                          kind: 'mfs',
+                          nameEn: 'Upay',
+                          nameBn: 'উপায়',
+                          accountType: 'Personal (Send Money)',
+                        })
+                      }
+                      disabled={(draftConfig.paymentMethods || []).length >= 24}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>{lang === 'en' ? 'Upay' : 'উপায়'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleAddPaymentMethod({kind: 'mfs'})}
+                      disabled={(draftConfig.paymentMethods || []).length >= 24}
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>{lang === 'en' ? 'Add MFS / Custom' : 'নতুন মাধ্যম যোগ করুন'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleResetDefaultPaymentMethods}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>{lang === 'en' ? 'Reset' : 'ডিফল্ট'}</span>
+                    </button>
                   </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {(draftConfig.paymentMethods || []).map((pm, idx) => {
+                    const isBankCard = isBankPaymentMethod(pm);
+                    const cardTitle = isBankCard
+                      ? pm.bankName?.trim()
+                        ? `${lang === 'bn' ? 'ব্যাংক ট্রান্সফার' : 'Bank Transfer'} · ${pm.bankName.trim()}`
+                        : lang === 'bn'
+                        ? 'ব্যাংক ট্রান্সফার'
+                        : 'Bank Transfer'
+                      : lang === 'bn'
+                      ? pm.nameBn || pm.nameEn
+                      : pm.nameEn;
+
+                    return (
+                      <div
+                        key={`${pm.id}_${idx}`}
+                        className={`rounded-xl border p-3.5 space-y-2.5 transition-opacity ${
+                          pm.enabled
+                            ? isBankCard
+                              ? 'border-sky-500/35 bg-sky-500/[0.04] dark:bg-[#08101C]'
+                              : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#08101C]'
+                            : 'border-dashed border-slate-300 dark:border-slate-700 bg-slate-100/50 dark:bg-[#08101C]/40 opacity-75'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {isBankCard && (
+                              <Landmark className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                            )}
+                            <span
+                              className={`text-[11px] font-bold truncate ${
+                                isBankCard
+                                  ? 'text-sky-700 dark:text-sky-300'
+                                  : 'text-emerald-700 dark:text-emerald-400'
+                              }`}
+                            >
+                              #{idx + 1} · {cardTitle}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdatePaymentMethod(idx, {enabled: !pm.enabled})
+                              }
+                              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10.5px] font-bold cursor-pointer ${
+                                pm.enabled
+                                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35'
+                                  : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                              }`}
+                            >
+                              {pm.enabled ? (
+                                <Eye className="h-3 w-3" />
+                              ) : (
+                                <EyeOff className="h-3 w-3" />
+                              )}
+                              <span>
+                                {pm.enabled
+                                  ? lang === 'en'
+                                    ? 'Active'
+                                    : 'চালু'
+                                  : lang === 'en'
+                                  ? 'Hidden'
+                                  : 'লুকানো'}
+                              </span>
+                            </button>
+                            {(draftConfig.paymentMethods || []).length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeletePaymentMethod(idx)}
+                                title={
+                                  isBankCard
+                                    ? lang === 'en'
+                                      ? 'Delete bank account'
+                                      : 'ব্যাংক একাউন্ট ডিলিট করুন'
+                                    : lang === 'en'
+                                    ? 'Remove method'
+                                    : 'মাধ্যম মুছুন'
+                                }
+                                className="inline-flex items-center justify-center rounded-md border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 p-1 text-rose-600 dark:text-rose-400 cursor-pointer"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {isBankCard ? (
+                          <>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <div>
+                                <label className="block text-[10px] font-semibold mb-1 text-slate-600 dark:text-slate-400">
+                                  {lang === 'en' ? 'Bank Name' : 'ব্যাংক নেম'}
+                                </label>
+                                <input
+                                  type="text"
+                                  maxLength={80}
+                                  value={pm.bankName || ''}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    handleUpdatePaymentMethod(idx, {
+                                      bankName: val,
+                                      nameEn: val.trim()
+                                        ? `Bank Transfer (${val.trim()})`
+                                        : 'Bank Transfer',
+                                      nameBn: val.trim()
+                                        ? `ব্যাংক ট্রান্সফার (${val.trim()})`
+                                        : 'ব্যাংক ট্রান্সফার',
+                                    });
+                                  }}
+                                  placeholder={
+                                    lang === 'en'
+                                      ? 'e.g. Dutch-Bangla Bank / Islami Bank'
+                                      : 'যেমন: ডাচ-বাংলা ব্যাংক / ইসলামী ব্যাংক'
+                                  }
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs font-semibold"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-semibold mb-1 text-slate-600 dark:text-slate-400">
+                                  {lang === 'en' ? 'Branch Name' : 'ব্রাঞ্চ নেম'}
+                                </label>
+                                <input
+                                  type="text"
+                                  maxLength={80}
+                                  value={pm.branchName || ''}
+                                  onChange={(e) =>
+                                    handleUpdatePaymentMethod(idx, {branchName: e.target.value})
+                                  }
+                                  placeholder={
+                                    lang === 'en'
+                                      ? 'e.g. Motijheel / Gulshan Branch'
+                                      : 'যেমন: মতিঝিল / গুলশান শাখা'
+                                  }
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <div>
+                                <label className="block text-[10px] font-semibold mb-1 text-slate-600 dark:text-slate-400">
+                                  {lang === 'en' ? 'Account Number' : 'একাউন্ট নাম্বার'}
+                                </label>
+                                <input
+                                  type="text"
+                                  maxLength={80}
+                                  value={pm.accountNumber}
+                                  onChange={(e) =>
+                                    handleUpdatePaymentMethod(idx, {
+                                      accountNumber: e.target.value,
+                                    })
+                                  }
+                                  placeholder="e.g. 2050123456789"
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs font-mono"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-semibold mb-1 text-slate-600 dark:text-slate-400">
+                                  {lang === 'en' ? 'Account Name' : 'একাউন্ট নেম'}
+                                </label>
+                                <input
+                                  type="text"
+                                  maxLength={80}
+                                  value={pm.accountName || ''}
+                                  onChange={(e) =>
+                                    handleUpdatePaymentMethod(idx, {
+                                      accountName: e.target.value,
+                                    })
+                                  }
+                                  placeholder={
+                                    lang === 'en'
+                                      ? 'Account Holder Name'
+                                      : 'একাউন্ট হোল্ডারের নাম'
+                                  }
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs font-semibold"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <div>
+                                <label className="block text-[10px] font-semibold mb-1 text-slate-600 dark:text-slate-400">
+                                  {lang === 'en' ? 'Routing Number' : 'রাউটিং নাম্বার'}
+                                </label>
+                                <input
+                                  type="text"
+                                  maxLength={40}
+                                  value={pm.routingNumber || ''}
+                                  onChange={(e) =>
+                                    handleUpdatePaymentMethod(idx, {
+                                      routingNumber: e.target.value,
+                                    })
+                                  }
+                                  placeholder="e.g. 090270019"
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs font-mono"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-semibold mb-1 text-slate-600 dark:text-slate-400">
+                                  {lang === 'en' ? 'Account Type' : 'অ্যাকাউন্টের ধরন'}
+                                </label>
+                                <input
+                                  type="text"
+                                  maxLength={60}
+                                  value={pm.accountType}
+                                  onChange={(e) =>
+                                    handleUpdatePaymentMethod(idx, {
+                                      accountType: e.target.value,
+                                    })
+                                  }
+                                  placeholder={
+                                    lang === 'en'
+                                      ? 'Savings / Current / Business'
+                                      : 'সেভিংস / কারেন্ট / বিজনেস'
+                                  }
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs"
+                                />
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="block text-[10px] font-semibold mb-1 text-slate-600 dark:text-slate-400">
+                                {lang === 'en'
+                                  ? 'Extra Note (Optional)'
+                                  : 'অতিরিক্ত নির্দেশনা (ঐচ্ছিক)'}
+                              </label>
+                              <input
+                                type="text"
+                                maxLength={180}
+                                value={pm.note}
+                                onChange={(e) =>
+                                  handleUpdatePaymentMethod(idx, {note: e.target.value})
+                                }
+                                placeholder={
+                                  lang === 'en'
+                                    ? 'e.g. NPSB / BEFTN supported · Reference: Your Name'
+                                    : 'যেমন: NPSB / BEFTN সাপোর্টেড · রেফারেন্স: আপনার নাম'
+                                }
+                                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs"
+                              />
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <div>
+                                <label className="block text-[10px] font-semibold mb-1 text-slate-600 dark:text-slate-400">
+                                  {lang === 'en' ? 'Method Name (EN)' : 'মাধ্যমের নাম (ইংরেজি)'}
+                                </label>
+                                <input
+                                  type="text"
+                                  maxLength={60}
+                                  value={pm.nameEn}
+                                  onChange={(e) =>
+                                    handleUpdatePaymentMethod(idx, {nameEn: e.target.value})
+                                  }
+                                  placeholder="e.g. bKash, Nagad, Rocket"
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs font-semibold"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-semibold mb-1 text-slate-600 dark:text-slate-400">
+                                  {lang === 'en' ? 'Method Name (BN)' : 'মাধ্যমের নাম (বাংলা)'}
+                                </label>
+                                <input
+                                  type="text"
+                                  maxLength={60}
+                                  value={pm.nameBn}
+                                  onChange={(e) =>
+                                    handleUpdatePaymentMethod(idx, {nameBn: e.target.value})
+                                  }
+                                  placeholder="যেমন: বিকাশ, নগদ, রকেট"
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs font-semibold"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <div>
+                                <label className="block text-[10px] font-semibold mb-1 text-slate-600 dark:text-slate-400">
+                                  {lang === 'en' ? 'Account / Number' : 'অ্যাকাউন্ট / মোবাইল নম্বর'}
+                                </label>
+                                <input
+                                  type="text"
+                                  maxLength={80}
+                                  value={pm.accountNumber}
+                                  onChange={(e) =>
+                                    handleUpdatePaymentMethod(idx, {
+                                      accountNumber: e.target.value,
+                                    })
+                                  }
+                                  placeholder="017XXXXXXXX"
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs font-mono"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-semibold mb-1 text-slate-600 dark:text-slate-400">
+                                  {lang === 'en' ? 'Account Type' : 'অ্যাকাউন্টের ধরন'}
+                                </label>
+                                <input
+                                  type="text"
+                                  maxLength={60}
+                                  value={pm.accountType}
+                                  onChange={(e) =>
+                                    handleUpdatePaymentMethod(idx, {accountType: e.target.value})
+                                  }
+                                  placeholder="Personal / Merchant / Agent"
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs"
+                                />
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="block text-[10px] font-semibold mb-1 text-slate-600 dark:text-slate-400">
+                                {lang === 'en'
+                                  ? 'Extra Info (Optional)'
+                                  : 'অতিরিক্ত নির্দেশনা (ঐচ্ছিক)'}
+                              </label>
+                              <input
+                                type="text"
+                                maxLength={180}
+                                value={pm.note}
+                                onChange={(e) =>
+                                  handleUpdatePaymentMethod(idx, {note: e.target.value})
+                                }
+                                placeholder={
+                                  lang === 'en'
+                                    ? 'e.g. Send Money only · Reference: Your Name'
+                                    : 'যেমন: শুধুমাত্র সেন্ড মানি করুন · রেফারেন্স: আপনার নাম'
+                                }
+                                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs"
+                              />
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* WhatsApp Support & Notices */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2">
                   <div>
-                    <label className="block text-xs font-semibold mb-1">WhatsApp Number</label>
+                    <label className="block text-xs font-semibold mb-1">
+                      {lang === 'en' ? 'WhatsApp Support Number' : 'হোয়াটসঅ্যাপ সাপোর্ট নম্বর'}
+                    </label>
                     <input
                       type="text"
                       maxLength={40}
@@ -2747,9 +3540,6 @@ export function SubscriptionAdminPanel({
                       className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] px-3 py-2 text-xs font-mono"
                     />
                   </div>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-semibold mb-1">
                       Payment Notice (English)
@@ -2900,6 +3690,7 @@ export function SubscriptionAdminPanel({
               </button>
             </form>
           )}
+          </div>
         </section>
       )}
     </div>

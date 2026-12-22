@@ -28,11 +28,34 @@ import {isChromeExtension} from './extRuntime';
 
 export type SubscriptionPlanId = string;
 export type SubscriptionStatus = 'active' | 'expired' | 'suspended';
-export type RequestPaymentMethod = 'bkash' | 'nagad' | 'rocket' | 'bank' | 'other';
+export type RequestPaymentMethod = string;
 export type SubscriptionRequestStatus = 'pending' | 'approved' | 'rejected';
 export type SubscriptionRequestType = 'payment' | 'login_approval' | 'trial_request';
 export type LicenseKeyStatus = 'active' | 'redeemed' | 'revoked';
 export type TrialDurationUnit = 'minutes' | 'hours' | 'days';
+
+export interface PaymentMethodConfig {
+  id: string;
+  kind?: 'mfs' | 'bank';
+  nameEn: string;
+  nameBn: string;
+  accountNumber: string;
+  accountType: string;
+  bankName?: string;
+  branchName?: string;
+  accountName?: string;
+  routingNumber?: string;
+  note: string;
+  enabled: boolean;
+}
+
+export function isBankPaymentMethod(pm: Partial<PaymentMethodConfig> | null | undefined): boolean {
+  if (!pm) return false;
+  if (pm.kind === 'bank') return true;
+  if (pm.kind === 'mfs') return false;
+  const id = String(pm.id || '').toLowerCase();
+  return id === 'bank' || id.startsWith('bank_') || Boolean(pm.bankName || pm.routingNumber);
+}
 
 export interface SubscriptionPackage {
   id: string;
@@ -55,6 +78,7 @@ export interface SubscriptionAppConfig {
   quarterlyPriceBdt: number;
   yearlyPriceBdt: number;
   packages: SubscriptionPackage[];
+  paymentMethods: PaymentMethodConfig[];
   bkashNumber: string;
   nagadNumber: string;
   whatsappNumber: string;
@@ -204,19 +228,67 @@ export const DEFAULT_SUBSCRIPTION_PACKAGES: SubscriptionPackage[] = [
   },
 ];
 
+export const DEFAULT_PAYMENT_METHODS: PaymentMethodConfig[] = [
+  {
+    id: 'bkash',
+    kind: 'mfs',
+    nameEn: 'bKash',
+    nameBn: 'বিকাশ',
+    accountNumber: '01740610375',
+    accountType: 'Personal (Send Money)',
+    note: '',
+    enabled: true,
+  },
+  {
+    id: 'nagad',
+    kind: 'mfs',
+    nameEn: 'Nagad',
+    nameBn: 'নগদ',
+    accountNumber: '01740610375',
+    accountType: 'Personal (Send Money)',
+    note: '',
+    enabled: true,
+  },
+  {
+    id: 'rocket',
+    kind: 'mfs',
+    nameEn: 'Rocket',
+    nameBn: 'রকেট',
+    accountNumber: '',
+    accountType: 'Personal',
+    note: '',
+    enabled: false,
+  },
+  {
+    id: 'bank',
+    kind: 'bank',
+    nameEn: 'Bank Transfer',
+    nameBn: 'ব্যাংক ট্রান্সফার',
+    bankName: '',
+    branchName: '',
+    accountName: '',
+    accountNumber: '',
+    routingNumber: '',
+    accountType: 'Savings',
+    note: '',
+    enabled: false,
+  },
+];
+
 export const DEFAULT_SUBSCRIPTION_CONFIG: SubscriptionAppConfig = {
   subscriptionRequired: true,
   monthlyPriceBdt: 1500,
   quarterlyPriceBdt: 4000,
   yearlyPriceBdt: 12000,
   packages: DEFAULT_SUBSCRIPTION_PACKAGES,
+  paymentMethods: DEFAULT_PAYMENT_METHODS,
   bkashNumber: '01740610375',
   nagadNumber: '01740610375',
   whatsappNumber: '01740610375',
   supportNoticeEn:
-    'Default access works on 1 PC, 1 Browser, and 1 Tab. Send your package fee via bKash or Nagad and submit the TrxID below, or message মোঃ মনিরুজ্জামান রাসেল on WhatsApp (01740610375) for Multi-Browser / Multi-Tab permission.',
+    'Default access works on 1 PC, 1 Browser, and 1 Tab. Send your package fee via any enabled payment method below and submit the TrxID, or message মোঃ মনিরুজ্জামান রাসেল on WhatsApp (01740610375) for Multi-Browser / Multi-Tab permission.',
   supportNoticeBn:
-    'সাধারণ সাবস্ক্রিপশনে ১ পিসিতে ১ ব্রাউজারে ১ ট্যাবে কাজ করবে। বিকাশ বা নগদে ফি পাঠিয়ে নিচে TrxID সাবমিট করুন; একাধিক ব্রাউজার বা ট্যাবের পারমিশনের জন্য হোয়াটসঅ্যাপে (০১৭৪০৬১০৩৭৫) যোগাযোগ করুন।',
+    'সাধারণ সাবস্ক্রিপশনে ১ পিসিতে ১ ব্রাউজারে ১ ট্যাবে কাজ করবে। নিচের যেকোনো চালু পেমেন্ট মাধ্যমে ফি পাঠিয়ে TrxID সাবমিট করুন; একাধিক ব্রাউজার বা ট্যাবের পারমিশনের জন্য হোয়াটসঅ্যাপে (০১৭৪০৬১০৩৭৫) যোগাযোগ করুন।',
   androidApkUrl: '',
   androidApkVersion: '3.26.0',
   trialEnabled: false,
@@ -374,6 +446,102 @@ export function sanitizePackages(rawList: unknown): SubscriptionPackage[] {
   return result.length > 0 ? result : DEFAULT_SUBSCRIPTION_PACKAGES.map((p) => ({...p}));
 }
 
+export function sanitizePaymentMethodId(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .slice(0, 48);
+  return cleaned || `pm_${Date.now().toString(36)}`;
+}
+
+export function sanitizePaymentMethods(
+  rawList: unknown,
+  legacy?: {bkashNumber?: string; nagadNumber?: string}
+): PaymentMethodConfig[] {
+  if (!Array.isArray(rawList) || rawList.length === 0) {
+    const bkash = trimMax(legacy?.bkashNumber ?? '01740610375', 80);
+    const nagad = trimMax(legacy?.nagadNumber ?? '01740610375', 80);
+    return DEFAULT_PAYMENT_METHODS.map((pm) => {
+      if (pm.id === 'bkash') {
+        return {...pm, accountNumber: bkash, enabled: Boolean(bkash)};
+      }
+      if (pm.id === 'nagad') {
+        return {...pm, accountNumber: nagad, enabled: Boolean(nagad)};
+      }
+      return {...pm};
+    });
+  }
+  const seen = new Set<string>();
+  const result: PaymentMethodConfig[] = [];
+  for (const item of rawList.slice(0, 24)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<PaymentMethodConfig>;
+    const isBank = isBankPaymentMethod(obj);
+    let id = sanitizePaymentMethodId(
+      String(obj.id || (isBank ? `bank_${result.length + 1}` : obj.nameEn || `pm_${result.length + 1}`))
+    );
+    while (seen.has(id)) {
+      id = `${id.slice(0, 40)}_${result.length + 1}`;
+    }
+    seen.add(id);
+    const bankName = trimMax(obj.bankName || '', 80);
+    const branchName = trimMax(obj.branchName || '', 80);
+    const accountName = trimMax(obj.accountName || '', 80);
+    const routingNumber = trimMax(obj.routingNumber || '', 40);
+    const nameEn =
+      trimMax(obj.nameEn || (isBank ? bankName || 'Bank Transfer' : id), 60) ||
+      (isBank ? 'Bank Transfer' : 'Payment Method');
+    const nameBn =
+      trimMax(obj.nameBn || (isBank ? bankName || 'ব্যাংক ট্রান্সফার' : nameEn), 60) || nameEn;
+    result.push({
+      id,
+      kind: isBank ? 'bank' : 'mfs',
+      nameEn,
+      nameBn,
+      accountNumber: trimMax(obj.accountNumber || '', 80),
+      accountType: trimMax(obj.accountType || (isBank ? 'Savings' : ''), 60),
+      ...(isBank
+        ? {
+            bankName,
+            branchName,
+            accountName,
+            routingNumber,
+          }
+        : {}),
+      note: trimMax(obj.note || '', 180),
+      enabled: obj.enabled !== false,
+    });
+  }
+  return result.length > 0 ? result : DEFAULT_PAYMENT_METHODS.map((pm) => ({...pm}));
+}
+
+export function getPaymentMethodLabel(
+  methodId: string,
+  methods: PaymentMethodConfig[] | undefined,
+  lang: 'en' | 'bn'
+): string {
+  const key = (methodId || '').trim().toLowerCase();
+  const match = (methods || []).find(
+    (m) => m.id.toLowerCase() === key || m.nameEn.toLowerCase() === key
+  );
+  if (match) {
+    if (isBankPaymentMethod(match)) {
+      const bankTitle = match.bankName?.trim();
+      const base = lang === 'bn' ? 'ব্যাংক ট্রান্সফার' : 'Bank Transfer';
+      return bankTitle ? `${base} · ${bankTitle}` : base;
+    }
+    return lang === 'bn' ? match.nameBn || match.nameEn : match.nameEn;
+  }
+  if (key === 'bkash') return lang === 'bn' ? 'বিকাশ' : 'bKash';
+  if (key === 'nagad') return lang === 'bn' ? 'নগদ' : 'Nagad';
+  if (key === 'rocket') return lang === 'bn' ? 'রকেট' : 'Rocket';
+  if (key === 'bank' || key.startsWith('bank_')) return lang === 'bn' ? 'ব্যাংক ট্রান্সফার' : 'Bank Transfer';
+  if (key === 'other') return lang === 'bn' ? 'অন্যান্য' : 'Other';
+  return methodId ? methodId.toUpperCase() : 'OTHER';
+}
+
 export function getEffectiveQuotas(
   sub: UserSubscriptionRecord | null,
   isAdmin: boolean,
@@ -490,10 +658,15 @@ function parseSubscriptionConfigData(data: Partial<SubscriptionAppConfig>): Subs
     Array.isArray(data.packages) && data.packages.length > 0
       ? sanitizePackages(data.packages)
       : legacyFallbackPackages;
+  const paymentMethods = sanitizePaymentMethods(data.paymentMethods, {
+    bkashNumber: data.bkashNumber,
+    nagadNumber: data.nagadNumber,
+  });
   return {
     ...DEFAULT_SUBSCRIPTION_CONFIG,
     ...data,
     packages,
+    paymentMethods,
     // Always enforce Admin approval / active subscription for non-admin accounts
     subscriptionRequired: true,
     trialEnabled: Boolean(data.trialEnabled),
@@ -540,6 +713,12 @@ export async function saveSubscriptionConfig(
 ): Promise<SubscriptionAppConfig> {
   const path = 'appConfig/subscriptionSettings';
   const cleanPackages = sanitizePackages(cfg.packages);
+  const cleanPaymentMethods = sanitizePaymentMethods(cfg.paymentMethods, {
+    bkashNumber: cfg.bkashNumber,
+    nagadNumber: cfg.nagadNumber,
+  });
+  const bkashMethod = cleanPaymentMethods.find((m) => m.id === 'bkash' && m.enabled);
+  const nagadMethod = cleanPaymentMethods.find((m) => m.id === 'nagad' && m.enabled);
   const monthlyPkg = cleanPackages.find((p) => p.id === 'monthly') || cleanPackages[0];
   const quarterlyPkg = cleanPackages.find((p) => p.id === 'quarterly') || cleanPackages[1] || monthlyPkg;
   const yearlyPkg = cleanPackages.find((p) => p.id === 'yearly') || cleanPackages[2] || quarterlyPkg;
@@ -555,8 +734,9 @@ export async function saveSubscriptionConfig(
     ),
     yearlyPriceBdt: clampNumber(yearlyPkg?.priceBdt ?? cfg.yearlyPriceBdt, 0, 1_000_000, 12000),
     packages: cleanPackages,
-    bkashNumber: trimMax(cfg.bkashNumber, 40),
-    nagadNumber: trimMax(cfg.nagadNumber, 40),
+    paymentMethods: cleanPaymentMethods,
+    bkashNumber: trimMax(bkashMethod ? bkashMethod.accountNumber : '', 40),
+    nagadNumber: trimMax(nagadMethod ? nagadMethod.accountNumber : '', 40),
     whatsappNumber: trimMax(cfg.whatsappNumber, 40),
     supportNoticeEn: trimMax(cfg.supportNoticeEn, 400),
     supportNoticeBn: trimMax(cfg.supportNoticeBn, 400),
@@ -580,6 +760,7 @@ export async function saveSubscriptionConfig(
       quarterlyPriceBdt: payload.quarterlyPriceBdt,
       yearlyPriceBdt: payload.yearlyPriceBdt,
       packages: cleanPackages,
+      paymentMethods: cleanPaymentMethods,
       bkashNumber: payload.bkashNumber,
       nagadNumber: payload.nagadNumber,
       whatsappNumber: payload.whatsappNumber,
@@ -674,7 +855,7 @@ export async function submitSubscriptionRequest(
     maxBrowsers: clampNumber(input.pkg.maxBrowsers, 1, 20, 1),
     maxTabs: clampNumber(input.pkg.maxTabs, 1, 20, 1),
     amountBdt: clampNumber(input.pkg.priceBdt, 0, 1_000_000, 0),
-    paymentMethod: input.paymentMethod,
+    paymentMethod: sanitizePaymentMethodId(input.paymentMethod || 'other'),
     transactionId,
     note: trimMax(input.note, 300),
     status: 'pending' as const,
@@ -698,24 +879,26 @@ export async function submitSubscriptionRequest(
 /**
  * Automatically creates a pending Admin approval request whenever a new/unapproved
  * Google user signs in, so Admin immediately sees the login request in real time.
- * Uses a deterministic ID per user to prevent duplicates.
+ * Uses list query first (safe when no document exists yet) and generates a fresh ID
+ * if a previous login request was already approved/rejected.
  */
-export async function ensureLoginApprovalRequest(user: User): Promise<void> {
-  if (!user || !user.emailVerified || !user.email) return;
+export async function ensureLoginApprovalRequest(user: User): Promise<boolean> {
+  if (!user || !user.emailVerified || !user.email) return false;
   const safeUid = user.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 100);
-  if (!safeUid) return;
-  const requestId = `login_${safeUid}`;
-  const reqRef = doc(db, 'subscriptionRequests', requestId);
+  if (!safeUid) return false;
+  const deterministicId = `login_${safeUid}`;
+  let requestId = deterministicId;
+  const path = 'subscriptionRequests';
+
   try {
-    const existingSnap = await getDoc(reqRef);
-    if (existingSnap.exists()) {
-      return;
-    }
-    // Check if user already has any pending request
     const myReqs = await fetchMySubscriptionRequests(user.uid);
     if (myReqs.some((r) => r.status === 'pending')) {
-      return;
+      return true;
     }
+    if (myReqs.some((r) => r.id === deterministicId)) {
+      requestId = `login_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    }
+    const reqRef = doc(db, path, requestId);
     await setDoc(reqRef, {
       id: requestId,
       uid: trimMax(user.uid, 128),
@@ -737,8 +920,10 @@ export async function ensureLoginApprovalRequest(user: User): Promise<void> {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-  } catch {
-    // Non-fatal; user can still submit a manual request or trial request
+    return true;
+  } catch (error) {
+    console.error('[SlotMasterPro] Failed to create login approval request:', error);
+    throw error;
   }
 }
 
@@ -850,6 +1035,28 @@ export async function fetchMySubscriptionRequests(
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+export function subscribeMySubscriptionRequests(
+  uid: string,
+  onData: (list: SubscriptionRequestRecord[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const path = 'subscriptionRequests';
+  const q = query(collection(db, path), where('uid', '==', uid), limit(20));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as SubscriptionRequestRecord)
+        .sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+      onData(list);
+    },
+    (error) => {
+      console.error('[SlotMasterPro] subscribeMySubscriptionRequests error:', error);
+      if (onError) onError(error);
+    }
+  );
 }
 
 export async function redeemLicenseKey(
@@ -1104,7 +1311,7 @@ export async function adminApproveWithDuration(
     planId?: string;
     planName?: string;
   } = {}
-): Promise<void> {
+): Promise<{expiresAtMs: number; durationLabel: string}> {
   const grantMs = durationToMs(durationValue, durationUnit);
   const labelEn = formatDurationLabel(durationValue, durationUnit, 'en');
   const isTrial = Boolean(opts.isTrial);
@@ -1198,6 +1405,7 @@ export async function adminApproveWithDuration(
       maxTabs,
       resetDeviceBinding: false,
     });
+    return {expiresAtMs, durationLabel};
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `subscriptionRequests/${reqItem.id}`);
   }
@@ -1209,7 +1417,7 @@ export async function adminApproveRequest(
   durationDays: number,
   adminNote: string,
   quotaOverride?: {maxBrowsers?: number; maxTabs?: number}
-): Promise<void> {
+): Promise<{expiresAtMs: number; durationLabel: string}> {
   return adminApproveWithDuration(reqItem, adminUid, durationDays, 'days', {
     isTrial: reqItem.planId === 'trial' || reqItem.requestType === 'trial_request',
     adminNote,
@@ -1620,6 +1828,63 @@ async function notifyServerRevocationState(uid: string, revoked: boolean): Promi
     });
   } catch {
     // Non-blocking sync to extension relay
+  }
+}
+
+export interface ApprovalEmailSendResult {
+  ok: boolean;
+  sent: boolean;
+  configured: boolean;
+  provider?: 'smtp' | 'resend';
+  subject?: string;
+  plainText?: string;
+  error?: string;
+}
+
+export async function sendPaymentConfirmationEmail(params: {
+  toEmail: string;
+  displayName?: string;
+  planName: string;
+  durationLabel: string;
+  amountBdt?: number;
+  paymentMethod?: string;
+  transactionId?: string;
+  expiresAtMs?: number;
+  maxBrowsers?: number;
+  maxTabs?: number;
+  isTrial?: boolean;
+}): Promise<ApprovalEmailSendResult> {
+  try {
+    const user = auth.currentUser;
+    if (!user || !params.toEmail) {
+      return {ok: false, sent: false, configured: false, error: 'Missing admin session or user email.'};
+    }
+    const idToken = await user.getIdToken();
+    const res = await fetch(`${resolveSubscriptionApiBase()}/api/subscription/send-approval-email`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(params),
+    });
+    const data = (await res.json()) as Partial<ApprovalEmailSendResult>;
+    return {
+      ok: Boolean(data?.ok),
+      sent: Boolean(data?.sent),
+      configured: Boolean(data?.configured),
+      provider: data?.provider,
+      subject: data?.subject,
+      plainText: data?.plainText,
+      error: data?.error,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      sent: false,
+      configured: false,
+      error: err instanceof Error ? err.message : 'Email notification request failed.',
+    };
   }
 }
 

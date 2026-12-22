@@ -1,6 +1,7 @@
 import {
   ArrowUpCircle,
   Crown,
+  Languages,
   LogOut,
   Moon,
   Power,
@@ -149,7 +150,13 @@ export function ExtensionHeader({
   return (
     <>
       {/* 3-Zone Top Bar */}
-      <header className="sticky top-0 z-30 bg-white/95 dark:bg-[#070E17]/95 backdrop-blur-md">
+      <header
+        className={`sticky top-0 z-30 ${
+          isExtensionMode
+            ? 'bg-white dark:bg-[#070E17]'
+            : 'bg-white/95 dark:bg-[#070E17]/95 backdrop-blur-md'
+        }`}
+      >
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 sm:gap-3 md:gap-4 lg:gap-6 px-3 sm:px-4 md:px-6 h-14 lg:h-16">
           {/* Zone 1: Brand Title */}
           <button
@@ -292,35 +299,45 @@ export function ExtensionHeader({
               </span>
             </button>
 
-            {/* EN / বাংলা Segmented Toggle */}
-            <div
-              role="group"
-              aria-label={lang === 'en' ? 'Language selector' : 'ভাষা নির্বাচন'}
-              className="inline-flex h-9 sm:h-8 items-center rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0F1B2B] p-0.5 shrink-0"
+            {/* EN / বাংলা Single Toggle Button */}
+            <button
+              type="button"
+              onClick={() => onLangChange(lang === 'en' ? 'bn' : 'en')}
+              title={
+                lang === 'en'
+                  ? 'Switch language to বাংলা (BN)'
+                  : 'ভাষা English (EN)-এ পরিবর্তন করুন'
+              }
+              aria-label={
+                lang === 'en'
+                  ? 'Switch language to Bengali'
+                  : 'Switch language to English'
+              }
+              className="inline-flex h-9 sm:h-8 items-center gap-1.5 rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0F1B2B] px-2.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
             >
-              <button
-                type="button"
-                onClick={() => onLangChange('en')}
-                className={`h-full px-2 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer touch-manipulation ${
-                  lang === 'en'
-                    ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                }`}
-              >
-                EN
-              </button>
-              <button
-                type="button"
-                onClick={() => onLangChange('bn')}
-                className={`h-full px-2 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer touch-manipulation ${
-                  lang === 'bn'
-                    ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                }`}
-              >
-                বাং
-              </button>
-            </div>
+              <Languages className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span className="inline-flex items-center gap-1 leading-none">
+                <span
+                  className={
+                    lang === 'en'
+                      ? 'text-emerald-600 dark:text-emerald-400 font-extrabold'
+                      : 'text-slate-400 dark:text-slate-500 font-medium'
+                  }
+                >
+                  EN
+                </span>
+                <span className="text-slate-300 dark:text-slate-600">/</span>
+                <span
+                  className={
+                    lang === 'bn'
+                      ? 'text-emerald-600 dark:text-emerald-400 font-extrabold'
+                      : 'text-slate-400 dark:text-slate-500 font-medium'
+                  }
+                >
+                  বাং
+                </span>
+              </span>
+            </button>
 
             {/* Dark / Light Mode Toggle */}
             <button
