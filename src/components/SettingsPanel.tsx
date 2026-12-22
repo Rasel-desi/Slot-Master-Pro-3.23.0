@@ -22,9 +22,11 @@ import {
   triggerNotification,
 } from '../utils/audio';
 import {SessionCookiesCard} from './SessionCookiesCard';
+import {BUILD_APP_VERSION, formatBrandTitle} from '../utils/appVersion';
 
 interface SettingsPanelProps {
   lang: Language;
+  appVersion?: string;
   profiles: ProfileSettings[];
   activeProfile: ProfileSettings;
   onSelectProfile: (id: string) => void;
@@ -49,6 +51,7 @@ interface SettingsPanelProps {
 
 export function SettingsPanel({
   lang,
+  appVersion = BUILD_APP_VERSION,
   profiles,
   activeProfile,
   onSelectProfile,
@@ -66,6 +69,7 @@ export function SettingsPanel({
   onOpenBackup,
   onLog,
 }: SettingsPanelProps) {
+  const liveBrand = formatBrandTitle(appVersion);
   const webhookActive = hasActiveWebhookChannel(webhook);
   const tgConfigured = Boolean(webhook.telegram.botToken.trim() && webhook.telegram.chatId.trim());
   const dcConfigured = Boolean(webhook.discord.webhookUrl.trim());
@@ -81,7 +85,7 @@ export function SettingsPanel({
     onAudioChange({...audio, browserNotifications: next});
     if (next) {
       triggerNotification(
-        'Slot Master Pro 3.26.0',
+        liveBrand,
         lang === 'en' ? 'Desktop notifications enabled!' : 'ডেস্কটপ নোটিফিকেশন চালু হয়েছে!',
         true
       );
@@ -310,7 +314,7 @@ export function SettingsPanel({
                 type="button"
                 onClick={() =>
                   triggerNotification(
-                    'Slot Master Pro 3.26.0',
+                    liveBrand,
                     lang === 'en'
                       ? 'Test notification delivered successfully!'
                       : 'টেস্ট নোটিফিকেশন সফলভাবে কাজ করছে!',

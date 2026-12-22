@@ -16,6 +16,7 @@ import {
   toBase64,
 } from './cryptoVault';
 import {mergeAudioConfig} from './audio';
+import {BUILD_APP_VERSION, formatBrandTitle} from './appVersion';
 import {mergeScheduleConfig} from './cronScheduler';
 import {mergeWebhookConfig} from './webhook';
 
@@ -192,7 +193,7 @@ export function buildBackupPayload(input: BuildBackupInput): BackupPayload {
 
   const payload: BackupPayload = {
     app: 'Slot Master Pro',
-    appVersion: '3.26.0',
+    appVersion: BUILD_APP_VERSION,
     exportedAt: new Date().toISOString(),
     includes: {
       profiles: options.includeProfiles,
@@ -269,7 +270,7 @@ export async function encryptBackupPayload(
   return {
     format: BACKUP_FORMAT,
     version: BACKUP_VERSION,
-    app: 'Slot Master Pro 3.26.0',
+    app: formatBrandTitle(BUILD_APP_VERSION),
     createdAt: payload.exportedAt,
     kdf: {
       name: 'PBKDF2',

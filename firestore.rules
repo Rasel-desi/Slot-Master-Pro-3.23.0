@@ -94,6 +94,10 @@ service cloud.firestore {
           'trialDurationUnit',
           'defaultAdminTrialValue',
           'defaultAdminTrialUnit',
+          'appVersion',
+          'releaseNoteEn',
+          'releaseNoteBn',
+          'versionUpdatedAtMs',
           'updatedAt',
           'updatedBy'
         ]) &&
@@ -130,6 +134,24 @@ service cloud.firestore {
         (!('trialDurationUnit' in data) || (data.trialDurationUnit is string && data.trialDurationUnit in ['minutes', 'hours', 'days'])) &&
         (!('defaultAdminTrialValue' in data) || (data.defaultAdminTrialValue is number && data.defaultAdminTrialValue >= 1 && data.defaultAdminTrialValue <= 3650)) &&
         (!('defaultAdminTrialUnit' in data) || (data.defaultAdminTrialUnit is string && data.defaultAdminTrialUnit in ['minutes', 'hours', 'days'])) &&
+        (!('appVersion' in data) || (
+          data.appVersion is string &&
+          data.appVersion.size() >= 1 &&
+          data.appVersion.size() <= 24 &&
+          data.appVersion.matches('^[0-9]+\\.[0-9]+\\.[0-9]+$')
+        )) &&
+        (!('releaseNoteEn' in data) || (
+          data.releaseNoteEn is string &&
+          data.releaseNoteEn.size() <= 300
+        )) &&
+        (!('releaseNoteBn' in data) || (
+          data.releaseNoteBn is string &&
+          data.releaseNoteBn.size() <= 300
+        )) &&
+        (!('versionUpdatedAtMs' in data) || (
+          data.versionUpdatedAtMs is number &&
+          data.versionUpdatedAtMs >= 0
+        )) &&
         data.updatedAt is timestamp &&
         data.updatedBy is string && isValidId(data.updatedBy);
     }

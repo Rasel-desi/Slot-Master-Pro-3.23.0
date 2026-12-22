@@ -125,6 +125,29 @@
           "enum": ["minutes", "hours", "days"],
           "description": "Default time unit prefilled when Admin grants a trial to a user."
         },
+        "appVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+          "description": "Live sequential application version number (e.g. 3.26.1, 3.26.2, 3.26.3)."
+        },
+        "releaseNoteEn": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300,
+          "description": "Optional English update release note broadcast to all panels."
+        },
+        "releaseNoteBn": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300,
+          "description": "Optional Bengali update release note broadcast to all panels."
+        },
+        "versionUpdatedAtMs": {
+          "type": "number",
+          "description": "Epoch millisecond timestamp of the latest published version update."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",

@@ -46,9 +46,11 @@ import {
 
 import promoBannerUrl from '../assets/images/ivac_promo_banner_1797159605260.jpg';
 import extensionIconUrl from '../assets/images/ivac_extension_icon_1797159605518.jpg';
+import {BUILD_APP_VERSION, formatBrandTitle} from '../utils/appVersion';
 
 interface ExtensionShowcaseProps {
   lang: Language;
+  appVersion?: string;
   theme: ThemeMode;
   profiles: ProfileSettings[];
   audio: AudioConfig;
@@ -77,6 +79,7 @@ const BROWSER_URLS: {id: BrowserId; name: string; url: string}[] = [
 
 export function ExtensionShowcase({
   lang,
+  appVersion = BUILD_APP_VERSION,
   theme,
   profiles,
   audio,
@@ -256,7 +259,7 @@ export function ExtensionShowcase({
             step: 6,
             icon: Pin,
             title: 'Pin to Toolbar & Use Live on IVAC',
-            desc: 'Click the Puzzle icon on your browser toolbar, pin Slot Master Pro 3.26.0, then open appointment.ivacbd.com and hit Sign-In from the extension.',
+            desc: `Click the Puzzle icon on your browser toolbar, pin ${formatBrandTitle(appVersion || BUILD_APP_VERSION)}, then open appointment.ivacbd.com and hit Sign-In from the extension.`,
           },
         ]
       : [
@@ -294,7 +297,7 @@ export function ExtensionShowcase({
             step: 6,
             icon: Pin,
             title: 'টুলবারে পিন করুন ও ব্যবহার শুরু করুন',
-            desc: 'ব্রাউজারের উপরের ডান পাশে পাজল আইকনে ক্লিক করে Slot Master Pro 3.26.0 এর পাশের Pin আইকনে ক্লিক করুন। এরপর appointment.ivacbd.com খুলে এক্সটেনশন থেকে ব্যবহার শুরু করুন।',
+            desc: `ব্রাউজারের উপরের ডান পাশে পাজল আইকনে ক্লিক করে ${formatBrandTitle(appVersion || BUILD_APP_VERSION)} এর পাশের Pin আইকনে ক্লিক করুন। এরপর appointment.ivacbd.com খুলে এক্সটেনশন থেকে ব্যবহার শুরু করুন।`,
           },
         ];
 
@@ -304,7 +307,7 @@ export function ExtensionShowcase({
       <section className="relative overflow-hidden rounded-2xl border border-slate-800 bg-[#081018] min-h-[160px] flex items-center">
         <img
           src={promoBannerUrl}
-          alt="Slot Master Pro 3.26.0 banner"
+          alt={`${formatBrandTitle(appVersion || BUILD_APP_VERSION)} banner`}
           referrerPolicy="no-referrer"
           className="absolute inset-0 h-full w-full object-cover object-center"
         />
@@ -313,7 +316,7 @@ export function ExtensionShowcase({
           <div className="flex items-center gap-3.5">
             <img
               src={extensionIconUrl}
-              alt="Slot Master Pro 3.26.0 icon"
+              alt={`${formatBrandTitle(appVersion || BUILD_APP_VERSION)} icon`}
               referrerPolicy="no-referrer"
               className="h-12 w-12 rounded-xl border border-emerald-400/30 shadow-lg shrink-0"
             />
@@ -324,7 +327,7 @@ export function ExtensionShowcase({
                   : 'ক্রোম এক্সটেনশন আপডেট ও সেটাপ নির্দেশনা'}
               </h2>
               <p className="text-xs font-mono text-emerald-300 mt-0.5">
-                {t.brand} · Manifest V3 · Chrome · Edge · Brave · Opera
+                {formatBrandTitle(appVersion || BUILD_APP_VERSION)} · Manifest V3 · Chrome · Edge · Brave · Opera
               </p>
             </div>
           </div>

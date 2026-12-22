@@ -3,7 +3,9 @@ import type {User} from 'firebase/auth';
 import {
   AlertTriangle,
   ArrowRight,
+  ArrowUpCircle,
   Ban,
+  BellRing,
   Check,
   CheckCircle2,
   Clock,
@@ -45,6 +47,7 @@ import {
   adminDeleteSubscription,
   adminExtendSubscription,
   adminExtendSubscriptionByDuration,
+  adminPublishVersionUpdate,
   adminRejectRequest,
   adminRevokeLicenseKey,
   adminSetSubscriptionStatus,
@@ -82,9 +85,16 @@ import {
   type UserSubscriptionRecord,
   type VerifiedExtPassInfo,
 } from '../utils/subscriptionService';
+import {
+  BUILD_APP_VERSION,
+  formatBrandTitle,
+  incrementPatchVersion,
+  resolveHighestVersion,
+} from '../utils/appVersion';
 
 interface SubscriptionAdminPanelProps {
   lang: Language;
+  appVersion?: string;
   isExtensionMode: boolean;
   user: User | null;
   isAdmin: boolean;
@@ -124,6 +134,7 @@ const TRIAL_QUICK_PRESETS: Array<{labelEn: string; labelBn: string; value: numbe
 
 export function SubscriptionAdminPanel({
   lang,
+  appVersion,
   isExtensionMode,
   user,
   isAdmin,
@@ -136,6 +147,8 @@ export function SubscriptionAdminPanel({
   onLog,
 }: SubscriptionAdminPanelProps) {
   void _onClearExtPass;
+  const currentVersion = resolveHighestVersion(BUILD_APP_VERSION, config.appVersion, appVersion);
+  const nextAutoVersion = incrementPatchVersion(currentVersion);
   const [adminTab, setAdminTab] = useState<
     'overview' | 'requests' | 'subscribers' | 'keys' | 'config'
   >('overview');
@@ -143,6 +156,9 @@ export function SubscriptionAdminPanel({
   const [subscribers, setSubscribers] = useState<UserSubscriptionRecord[]>([]);
   const [licenseKeys, setLicenseKeys] = useState<LicenseKeyRecord[]>([]);
   const [loadingAdmin, setLoadingAdmin] = useState(false);
+  const [publishingVersion, setPublishingVersion] = useState(false);
+  const [versionNoteEn, setVersionNoteEn] = useState('');
+  const [versionNoteBn, setVersionNoteBn] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
 
@@ -352,14 +368,51 @@ export function SubscriptionAdminPanel({
     };
 
   const buildFallbackMailto = (toEmail: string, subject?: string, bodyText?: string): string => {
+    const brandTitle = formatBrandTitle(currentVersion);
     const sub = encodeURIComponent(
-      subject || 'Slot Master Pro 3.26.0 — Payment Confirmed / পেমেন্ট কনফার্ম হয়েছে'
+      subject || `${brandTitle} — Payment Confirmed / পেমেন্ট কনফার্ম হয়েছে`
     );
     const body = encodeURIComponent(
       bodyText ||
-        'Your payment has been received and your Slot Master Pro 3.26.0 subscription is now active.'
+        `Your payment has been received and your ${brandTitle} subscription is now active.`
     );
     return `mailto:${encodeURIComponent(toEmail)}?subject=${sub}&body=${body}`;
+  };
+
+  const handlePublishNextVersion = async () => {
+    if (!user || publishingVersion) return;
+    setPublishingVersion(true);
+    setFeedback(null);
+    try {
+      const res = await adminPublishVersionUpdate(draftConfig, user.uid, {
+        releaseNoteEn: versionNoteEn,
+        releaseNoteBn: versionNoteBn,
+        syncApkVersion: true,
+      });
+      onConfigUpdated(res.config);
+      setDraftConfig(res.config);
+      setVersionNoteEn('');
+      setVersionNoteBn('');
+      setFeedback({
+        type: 'ok',
+        text:
+          lang === 'en'
+            ? `Published v${res.nextVersion} (was v${res.previousVersion}). All panels now display v${res.nextVersion} and received an update notification.`
+            : `নতুন ভার্সন v${res.nextVersion} প্রকাশ হয়েছে (আগে ছিল v${res.previousVersion})। প্রতিটি প্যানেলে ভার্সন নাম্বার পরিবর্তন হয়ে নোটিফিকেশন পাঠানো হয়েছে।`,
+      });
+      onLog(
+        'success',
+        `Published version update v${res.previousVersion} → v${res.nextVersion}.`,
+        `ভার্সন আপডেট প্রকাশ হয়েছে: v${res.previousVersion} → v${res.nextVersion}।`
+      );
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Version publish failed.',
+      });
+    } finally {
+      setPublishingVersion(false);
+    }
   };
 
   const triggerApprovalEmailNotification = async (params: {
@@ -1340,9 +1393,14 @@ export function SubscriptionAdminPanel({
           <div className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#09101C] px-5 pt-5 pb-4 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
-                <h3 className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-50">
-                  {lang === 'en' ? 'Admin Control Center' : 'অ্যাডমিন কন্ট্রোল সেন্টার'}
-                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-50">
+                    {lang === 'en' ? 'Admin Control Center' : 'অ্যাডমিন কন্ট্রোল সেন্টার'}
+                  </h3>
+                  <span className="inline-flex items-center rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-mono font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                    v{currentVersion}
+                  </span>
+                </div>
                 <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                   <span>
                     {lang === 'en'
@@ -3631,11 +3689,11 @@ export function SubscriptionAdminPanel({
                     <input
                       type="text"
                       maxLength={40}
-                      value={draftConfig.androidApkVersion || '3.26.0'}
+                      value={draftConfig.androidApkVersion || currentVersion}
                       onChange={(e) =>
                         setDraftConfig({...draftConfig, androidApkVersion: e.target.value})
                       }
-                      placeholder="3.26.0"
+                      placeholder={currentVersion}
                       className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] px-3 py-2 text-xs font-mono"
                     />
                   </div>
@@ -3670,6 +3728,92 @@ export function SubscriptionAdminPanel({
                     )}
                   </div>
                 )}
+              </div>
+
+              {/* Sequential App Version Release & Live Panel Notification Broadcast */}
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/[0.06] dark:bg-[#0B1524] p-4 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                      <BellRing className="h-4 w-4 text-amber-500" />
+                      <span>
+                        {lang === 'en'
+                          ? 'Version Update & Live Notification Broadcast (0 → 1 → 2 → 3)'
+                          : 'ভার্সন আপডেট ও লাইভ নোটিফিকেশন সিস্টেম (০ → ১ → ২ → ৩)'}
+                      </span>
+                    </h4>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                      {lang === 'en'
+                        ? `Current live version: v${currentVersion}. Clicking publish increments sequentially to v${nextAutoVersion}, updates the version number across all panels, and notifies every user.`
+                        : `বর্তমান লাইভ ভার্সন: v${currentVersion}। নিচের বাটনে ক্লিক করলে ভার্সন ধারাবাহিকভাবে v${nextAutoVersion}-এ বাড়বে, প্রতিটি প্যানেলের ভার্সন নাম্বার পরিবর্তন হবে এবং সবার কাছে আপডেট নোটিফিকেশন যাবে।`}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs font-mono font-bold tabular-nums shrink-0">
+                    <span className="text-slate-500">v{currentVersion}</span>
+                    <ArrowRight className="h-3.5 w-3.5 text-amber-500" />
+                    <span className="text-emerald-600 dark:text-emerald-400">
+                      v{nextAutoVersion}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                      {lang === 'en'
+                        ? 'Update Note (Bengali — optional)'
+                        : 'আপডেট নোটিফিকেশন বার্তা (বাংলা — ঐচ্ছিক)'}
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={300}
+                      value={versionNoteBn}
+                      onChange={(e) => setVersionNoteBn(e.target.value)}
+                      placeholder={`নতুন ভার্সন v${nextAutoVersion} আপডেট হয়েছে — পারফরম্যান্স ও নতুন ফিচার যুক্ত হয়েছে।`}
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                      {lang === 'en'
+                        ? 'Update Note (English — optional)'
+                        : 'আপডেট নোটিফিকেশন বার্তা (ইংরেজি — ঐচ্ছিক)'}
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={300}
+                      value={versionNoteEn}
+                      onChange={(e) => setVersionNoteEn(e.target.value)}
+                      placeholder={`Version v${nextAutoVersion} is live with speed & reliability improvements.`}
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] px-3 py-2 text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {lang === 'en'
+                      ? 'Automatically updates Header, Footer, Login Gate, Android Bridge & Extension version numbers.'
+                      : 'হেডার, ফুটার, লগইন পেজ, এন্ড্রোয়েড ও এক্সটেনশনসহ প্রতিটি প্যানেলের ভার্সন অটো আপডেট হবে।'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={publishingVersion}
+                    onClick={() => void handlePublishNextVersion()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 px-4 py-2 text-xs font-bold text-slate-950 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <ArrowUpCircle className="h-3.5 w-3.5" />
+                    <span>
+                      {publishingVersion
+                        ? lang === 'en'
+                          ? 'Publishing...'
+                          : 'প্রকাশ হচ্ছে...'
+                        : lang === 'en'
+                        ? `Publish v${nextAutoVersion} (+1) & Notify All`
+                        : `v${nextAutoVersion} (+1) প্রকাশ ও নোটিফিকেশন পাঠান`}
+                    </span>
+                  </button>
+                </div>
               </div>
 
               <button

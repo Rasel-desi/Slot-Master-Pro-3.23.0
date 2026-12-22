@@ -55,10 +55,19 @@ import {
   type VerifiedExtPassInfo,
 } from '../utils/subscriptionService';
 import {PreApprovalDemoSandbox} from './PreApprovalDemoSandbox';
+import {VersionUpdateBanner} from './VersionUpdateBanner';
+import {
+  BUILD_APP_VERSION,
+  formatBrandTitle,
+  resolveHighestVersion,
+} from '../utils/appVersion';
 import extensionIconUrl from '../assets/images/ivac_extension_icon_1797159605518.jpg';
 
 interface SubscriptionGateProps {
   lang: Language;
+  appVersion?: string;
+  lastSeenVersion?: string;
+  onAcknowledgeVersion?: () => void;
   onLangChange: (lang: Language) => void;
   theme: ThemeMode;
   onThemeToggle: () => void;
@@ -72,6 +81,9 @@ interface SubscriptionGateProps {
 
 export function SubscriptionGate({
   lang,
+  appVersion,
+  lastSeenVersion,
+  onAcknowledgeVersion,
   onLangChange,
   theme,
   onThemeToggle,
@@ -82,6 +94,8 @@ export function SubscriptionGate({
   onRefreshStatus,
   onExtPassVerified,
 }: SubscriptionGateProps) {
+  const effectiveVersion = resolveHighestVersion(BUILD_APP_VERSION, config.appVersion, appVersion);
+  const liveBrand = formatBrandTitle(effectiveVersion);
   const visiblePackages = useMemo<SubscriptionPackage[]>(() => {
     const enabled = (config.packages || []).filter((p) => p.enabled !== false);
     return enabled.length > 0 ? enabled : DEFAULT_SUBSCRIPTION_PACKAGES;
@@ -425,8 +439,8 @@ export function SubscriptionGate({
     : 'Monthly';
   const waMessage = encodeURIComponent(
     lang === 'en'
-      ? `Hello, I want to subscribe to Slot Master Pro 3.26.0 — ${selectedLabel}. My email: ${user?.email || 'Not signed in yet'}`
-      : `আসসালামু আলাইকুম, আমি Slot Master Pro 3.26.0 এর সাবস্ক্রিপশন নিতে চাই — ${selectedLabel}। আমার ইমেইল: ${user?.email || 'এখনো লগইন করা হয়নি'}`
+      ? `Hello, I want to subscribe to ${liveBrand} — ${selectedLabel}. My email: ${user?.email || 'Not signed in yet'}`
+      : `আসসালামু আলাইকুম, আমি ${liveBrand} এর সাবস্ক্রিপশন নিতে চাই — ${selectedLabel}। আমার ইমেইল: ${user?.email || 'এখনো লগইন করা হয়নি'}`
   );
   const portalUrl = getWebPortalUrl();
 
@@ -438,12 +452,12 @@ export function SubscriptionGate({
           <div className="flex items-center gap-2.5 min-w-0">
             <img
               src={extensionIconUrl}
-              alt="Slot Master Pro 3.26.0"
+              alt={liveBrand}
               referrerPolicy="no-referrer"
               className="h-8 w-8 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
             />
             <div className="min-w-0">
-              <div className="text-sm font-bold tracking-tight truncate">Slot Master Pro 3.26.0</div>
+              <div className="text-sm font-bold tracking-tight truncate">{liveBrand}</div>
               <div className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
                 {lang === 'en' ? 'Subscription Access Control' : 'সাবস্ক্রিপশন অ্যাক্সেস কন্ট্রোল'}
               </div>
@@ -521,6 +535,18 @@ export function SubscriptionGate({
         </div>
       </header>
 
+      {lastSeenVersion && onAcknowledgeVersion && (
+        <VersionUpdateBanner
+          lang={lang}
+          previousVersion={lastSeenVersion}
+          activeVersion={effectiveVersion}
+          releaseNoteEn={config.releaseNoteEn}
+          releaseNoteBn={config.releaseNoteBn}
+          isExtensionMode={isExtensionMode}
+          onAcknowledge={onAcknowledgeVersion}
+        />
+      )}
+
       <main className="flex-1 mx-auto w-full max-w-5xl px-4 py-6 sm:py-10 space-y-6">
         {/* Hero Status Banner */}
         <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 sm:p-6 shadow-sm">
@@ -570,8 +596,8 @@ export function SubscriptionGate({
                       : 'সাধারণ সাবস্ক্রিপশনে ১ পিসিতে ১ ব্রাউজারে ১ ট্যাবে কাজ করবে (একাধিক ব্রাউজার ও ট্যাবের জন্য অ্যাডমিনের পারমিশন লাগবে)। ওয়েব পোর্টালে লগইন করে পাওয়া Extension Access Pass নিচে দিয়ে আনলক করুন।'
                     : !user
                     ? lang === 'en'
-                      ? 'Access to Slot Master Pro 3.26.0 strictly requires Admin approval or an active subscription/trial (1 PC · 1 Browser · 1 Tab default). Sign in with Google to send an approval request.'
-                      : 'Slot Master Pro 3.26.0 ব্যবহার করতে অবশ্যই অ্যাডমিনের অনুমোদন, পরীক্ষামূলক ট্রায়াল বা সাবস্ক্রিপশন লাগবে। অ্যাডমিনের কাছে রিকোয়েস্ট পাঠাতে Google দিয়ে লগইন করুন।'
+                      ? `Access to ${liveBrand} strictly requires Admin approval or an active subscription/trial (1 PC · 1 Browser · 1 Tab default). Sign in with Google to send an approval request.`
+                      : `${liveBrand} ব্যবহার করতে অবশ্যই অ্যাডমিনের অনুমোদন, পরীক্ষামূলক ট্রায়াল বা সাবস্ক্রিপশন লাগবে। অ্যাডমিনের কাছে রিকোয়েস্ট পাঠাতে Google দিয়ে লগইন করুন।`
                     : isSuspended
                     ? lang === 'en'
                       ? `Account (${user.email}) has been suspended by the administrator. Contact মোঃ মনিরুজ্জামান রাসেল on WhatsApp for assistance.`

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import {useState} from 'react';
 import {COPY} from '../data/i18n';
+import {BUILD_APP_VERSION} from '../utils/appVersion';
 import type {AndroidOtpEvent, Language, ProfileSettings} from '../types';
 import {getPublicOrigin} from '../utils/extRuntime';
 import {usePWAInstall} from '../hooks/usePWAInstall';
@@ -83,7 +84,7 @@ export function AndroidBridgePanel({
   lang,
   isAdmin = false,
   androidApkUrl = '',
-  androidApkVersion = '3.26.0',
+  androidApkVersion = BUILD_APP_VERSION,
   whatsappNumber = '01740610375',
   onOpenAdminApkSettings,
   profiles,
@@ -108,7 +109,7 @@ export function AndroidBridgePanel({
   const [pushFeedback, setPushFeedback] = useState<{ok: boolean; text: string} | null>(null);
 
   const safeApkUrl = normalizeDirectApkUrl(androidApkUrl);
-  const displayApkVersion = (androidApkVersion || '3.26.0').trim();
+  const displayApkVersion = (androidApkVersion || BUILD_APP_VERSION).trim();
   const waDigits = (whatsappNumber || '01740610375').replace(/[^\d]/g, '');
   const waIntl = waDigits.startsWith('88') ? waDigits : `88${waDigits}`;
   const waApkText = encodeURIComponent(

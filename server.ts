@@ -13,6 +13,10 @@ import {
   getExtensionContentJs,
   getExtensionReadmeMd,
 } from './src/utils/bundleExporter.ts';
+import {BUILD_APP_VERSION, formatBrandTitle} from './src/utils/appVersion.ts';
+
+const SERVER_APP_VERSION = BUILD_APP_VERSION;
+const SERVER_APP_BRAND = formatBrandTitle(SERVER_APP_VERSION);
 
 function createGeminiClient(): GoogleGenAI {
   return new GoogleGenAI({
@@ -170,7 +174,7 @@ async function startServer() {
   app.get('/api/otp/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      service: 'Slot Master Pro 3.26.0 OTP Relay',
+      service: `${SERVER_APP_BRAND} OTP Relay`,
       timestamp: Date.now(),
     });
   });
@@ -347,7 +351,7 @@ async function startServer() {
         ok: true,
         ready: true,
         pairingCode,
-        service: 'Slot Master Pro 3.26.0 Universal OTP Receiver',
+        service: `${SERVER_APP_BRAND} Universal OTP Receiver`,
         usage:
           'Configure your SMS/OTP Forwarder app to send GET or POST (JSON, Form, or Plain Text) to this URL.',
       });
@@ -1031,7 +1035,7 @@ async function startServer() {
 
     const telegramText = [
       `[${title}]`,
-      'Slot Master Pro 3.26.0',
+      SERVER_APP_BRAND,
       '',
       ...detailLines.map(([label, val]) => `${label}: ${val}`),
     ].join('\n');
@@ -1118,7 +1122,7 @@ async function startServer() {
             redirect: 'error',
             signal: AbortSignal.timeout(8000),
             body: JSON.stringify({
-              username: 'Slot Master Pro 3.26.0',
+              username: SERVER_APP_BRAND,
               allowed_mentions: {parse: []},
               embeds: [
                 {
@@ -1129,7 +1133,7 @@ async function startServer() {
                     value,
                     inline: name !== 'Applicant' && name !== 'Time',
                   })),
-                  footer: {text: 'Slot Master Pro 3.26.0'},
+                  footer: {text: SERVER_APP_BRAND},
                 },
               ],
             }),
@@ -1343,7 +1347,7 @@ async function startServer() {
     }
 
     return {
-      buildId: `3.26.0-${digest}`,
+      buildId: `${SERVER_APP_VERSION}-${digest}`,
       builtAt: new Date(latestMtime || Date.now()).toISOString(),
       fileCount,
       entryScript,
@@ -1361,8 +1365,8 @@ async function startServer() {
       res.setHeader('Expires', '0');
       res.json({
         ok: true,
-        appName: 'Slot Master Pro 3.26.0',
-        appVersion: '3.26.0',
+        appName: SERVER_APP_BRAND,
+        appVersion: SERVER_APP_VERSION,
         buildId: meta.buildId,
         builtAt: meta.builtAt,
         fileCount: meta.fileCount,
@@ -1489,12 +1493,11 @@ async function startServer() {
 
         const manifest = {
           manifest_version: 3,
-          name: 'Slot Master Pro 3.26.0',
-          version: '3.26.0',
+          name: SERVER_APP_BRAND,
+          version: SERVER_APP_VERSION,
           version_name: buildMeta.buildId,
           author: 'মোঃ মনিরুজ্জামান রাসেল (017rasel@gmail.com | WhatsApp: 01740610375)',
-          description:
-            'Slot Master Pro 3.26.0 — Exact 1:1 Indian Visa appointment assistant, analytics dashboard, multi-profile webfile PDF uploader, encrypted payment vault, payment slip generator, and Android OTP bridge.',
+          description: `${SERVER_APP_BRAND} — Exact 1:1 Indian Visa appointment assistant, analytics dashboard, multi-profile webfile PDF uploader, encrypted payment vault, payment slip generator, and Android OTP bridge.`,
           permissions: [
             'storage',
             'alarms',
@@ -1513,7 +1516,7 @@ async function startServer() {
           },
           action: {
             default_popup: 'popup.html',
-            default_title: 'Slot Master Pro 3.26.0',
+            default_title: SERVER_APP_BRAND,
             default_icon: {
               '16': 'icons/icon-16.png',
               '48': 'icons/icon-48.png',
@@ -2402,15 +2405,15 @@ async function startServer() {
     ).replace(/\/+$/, '');
 
     const subject = isTrial
-      ? 'Slot Master Pro 3.26.0 — পরীক্ষামূলক ট্রায়াল অনুমোদিত / Trial Access Approved'
-      : 'Slot Master Pro 3.26.0 — পেমেন্ট কনফার্ম ও সাবস্ক্রিপশন চালু হয়েছে / Payment Confirmed';
+      ? `${SERVER_APP_BRAND} — পরীক্ষামূলক ট্রায়াল অনুমোদিত / Trial Access Approved`
+      : `${SERVER_APP_BRAND} — পেমেন্ট কনফার্ম ও সাবস্ক্রিপশন চালু হয়েছে / Payment Confirmed`;
 
     const plainText = [
       `আসসালামু আলাইকুম ${displayName},`,
       '',
       isTrial
-        ? `আপনার Slot Master Pro 3.26.0 পরীক্ষামূলক ট্রায়াল অ্যাক্সেস অনুমোদিত হয়েছে।`
-        : `আপনার পেমেন্ট সফলভাবে রিসিভ ও কনফার্ম হয়েছে এবং আপনার Slot Master Pro 3.26.0 সাবস্ক্রিপশন চালু করা হয়েছে।`,
+        ? `আপনার ${SERVER_APP_BRAND} পরীক্ষামূলক ট্রায়াল অ্যাক্সেস অনুমোদিত হয়েছে।`
+        : `আপনার পেমেন্ট সফলভাবে রিসিভ ও কনফার্ম হয়েছে এবং আপনার ${SERVER_APP_BRAND} সাবস্ক্রিপশন চালু করা হয়েছে।`,
       '',
       `প্যাকেজ / Package: ${planName}`,
       `মেয়াদ / Duration: ${durationLabel}`,
@@ -2425,7 +2428,7 @@ async function startServer() {
       `এখনই লগইন করে ব্যবহার শুরু করুন: ${portalUrl}`,
       '',
       'ধন্যবাদ,',
-      'Slot Master Pro 3.26.0 Support',
+      `${SERVER_APP_BRAND} Support`,
     ]
       .filter(Boolean)
       .join('\n');
@@ -2444,7 +2447,7 @@ async function startServer() {
     <div style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;">
       <div style="background:#0f172a;padding:20px 24px;color:#ffffff;">
         <div style="font-size:12px;letter-spacing:0.06em;text-transform:uppercase;color:#34d399;font-weight:700;">
-          Slot Master Pro 3.26.0
+          ${SERVER_APP_BRAND}
         </div>
         <h1 style="margin:6px 0 0;font-size:20px;line-height:1.3;">
           ${isTrial ? 'পরীক্ষামূলক ট্রায়াল অনুমোদিত হয়েছে' : 'পেমেন্ট কনফার্ম ও সাবস্ক্রিপশন চালু হয়েছে'}
@@ -2507,7 +2510,7 @@ async function startServer() {
           </a>
         </div>
         <p style="margin-top:20px;font-size:12px;color:#64748b;">
-          ধন্যবাদান্তে,<br />Slot Master Pro 3.26.0 টিম
+          ধন্যবাদান্তে,<br />${SERVER_APP_BRAND} টিম
         </p>
       </div>
     </div>
@@ -2544,7 +2547,7 @@ async function startServer() {
           socketTimeout: 15_000,
         });
         const fromAddress =
-          process.env.SMTP_FROM || `Slot Master Pro 3.26.0 <${process.env.SMTP_USER}>`;
+          process.env.SMTP_FROM || `${SERVER_APP_BRAND} <${process.env.SMTP_USER}>`;
         await transporter.sendMail({
           from: fromAddress,
           to: toEmail,
@@ -2558,7 +2561,7 @@ async function startServer() {
 
       // Resend REST API fallback
       const resendFrom =
-        process.env.RESEND_FROM || 'Slot Master Pro 3.26.0 <onboarding@resend.dev>';
+        process.env.RESEND_FROM || `${SERVER_APP_BRAND} <onboarding@resend.dev>`;
       const resendResp = await fetch('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
@@ -2677,7 +2680,7 @@ if (typeof HTMLElement !== 'undefined' && typeof customElements !== 'undefined' 
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Slot Master Pro 3.26.0 server running on http://0.0.0.0:${PORT}`);
+    console.log(`${SERVER_APP_BRAND} server running on http://0.0.0.0:${PORT}`);
   });
 }
 

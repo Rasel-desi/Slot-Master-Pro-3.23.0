@@ -25,6 +25,14 @@ import {
   OWNER_ADMIN_EMAIL,
 } from '../firebase';
 import {isChromeExtension} from './extRuntime';
+import {
+  BUILD_APP_VERSION,
+  DEFAULT_RELEASE_NOTE_BN,
+  DEFAULT_RELEASE_NOTE_EN,
+  incrementPatchVersion,
+  resolveHighestVersion,
+  sanitizeSemver,
+} from './appVersion';
 
 export type SubscriptionPlanId = string;
 export type SubscriptionStatus = 'active' | 'expired' | 'suspended';
@@ -91,6 +99,10 @@ export interface SubscriptionAppConfig {
   trialDurationUnit: TrialDurationUnit;
   defaultAdminTrialValue: number;
   defaultAdminTrialUnit: TrialDurationUnit;
+  appVersion?: string;
+  releaseNoteEn?: string;
+  releaseNoteBn?: string;
+  versionUpdatedAtMs?: number;
   updatedAt?: Timestamp;
   updatedBy?: string;
 }
@@ -290,12 +302,16 @@ export const DEFAULT_SUBSCRIPTION_CONFIG: SubscriptionAppConfig = {
   supportNoticeBn:
     'সাধারণ সাবস্ক্রিপশনে ১ পিসিতে ১ ব্রাউজারে ১ ট্যাবে কাজ করবে। নিচের যেকোনো চালু পেমেন্ট মাধ্যমে ফি পাঠিয়ে TrxID সাবমিট করুন; একাধিক ব্রাউজার বা ট্যাবের পারমিশনের জন্য হোয়াটসঅ্যাপে (০১৭৪০৬১০৩৭৫) যোগাযোগ করুন।',
   androidApkUrl: '',
-  androidApkVersion: '3.26.0',
+  androidApkVersion: BUILD_APP_VERSION,
   trialEnabled: false,
   trialDurationValue: 24,
   trialDurationUnit: 'hours',
   defaultAdminTrialValue: 24,
   defaultAdminTrialUnit: 'hours',
+  appVersion: BUILD_APP_VERSION,
+  releaseNoteEn: DEFAULT_RELEASE_NOTE_EN,
+  releaseNoteBn: DEFAULT_RELEASE_NOTE_BN,
+  versionUpdatedAtMs: 0,
 };
 
 export const PLAN_DURATION_DAYS: Record<string, number> = {
@@ -674,6 +690,19 @@ function parseSubscriptionConfigData(data: Partial<SubscriptionAppConfig>): Subs
     trialDurationUnit: sanitizeTrialUnit(data.trialDurationUnit),
     defaultAdminTrialValue: clampNumber(data.defaultAdminTrialValue, 1, 3650, 24),
     defaultAdminTrialUnit: sanitizeTrialUnit(data.defaultAdminTrialUnit),
+    appVersion: resolveHighestVersion(BUILD_APP_VERSION, data.appVersion),
+    releaseNoteEn:
+      typeof data.releaseNoteEn === 'string' && data.releaseNoteEn.trim()
+        ? trimMax(data.releaseNoteEn, 300)
+        : DEFAULT_RELEASE_NOTE_EN,
+    releaseNoteBn:
+      typeof data.releaseNoteBn === 'string' && data.releaseNoteBn.trim()
+        ? trimMax(data.releaseNoteBn, 300)
+        : DEFAULT_RELEASE_NOTE_BN,
+    versionUpdatedAtMs:
+      typeof data.versionUpdatedAtMs === 'number' && Number.isFinite(data.versionUpdatedAtMs)
+        ? Math.max(0, Math.round(data.versionUpdatedAtMs))
+        : 0,
   };
 }
 
@@ -741,12 +770,22 @@ export async function saveSubscriptionConfig(
     supportNoticeEn: trimMax(cfg.supportNoticeEn, 400),
     supportNoticeBn: trimMax(cfg.supportNoticeBn, 400),
     androidApkUrl: normalizeDirectApkUrl(cfg.androidApkUrl),
-    androidApkVersion: trimMax(cfg.androidApkVersion || '3.26.0', 40),
+    androidApkVersion: trimMax(cfg.androidApkVersion || BUILD_APP_VERSION, 40),
     trialEnabled: Boolean(cfg.trialEnabled),
     trialDurationValue: clampNumber(cfg.trialDurationValue, 1, 3650, 24),
     trialDurationUnit: sanitizeTrialUnit(cfg.trialDurationUnit),
     defaultAdminTrialValue: clampNumber(cfg.defaultAdminTrialValue, 1, 3650, 24),
     defaultAdminTrialUnit: sanitizeTrialUnit(cfg.defaultAdminTrialUnit),
+    appVersion: sanitizeSemver(
+      resolveHighestVersion(BUILD_APP_VERSION, cfg.appVersion),
+      BUILD_APP_VERSION
+    ),
+    releaseNoteEn: trimMax(cfg.releaseNoteEn || '', 300),
+    releaseNoteBn: trimMax(cfg.releaseNoteBn || '', 300),
+    versionUpdatedAtMs:
+      typeof cfg.versionUpdatedAtMs === 'number' && Number.isFinite(cfg.versionUpdatedAtMs)
+        ? Math.max(0, Math.round(cfg.versionUpdatedAtMs))
+        : Date.now(),
     updatedAt: serverTimestamp(),
     updatedBy: trimMax(adminUid, 128),
   };
@@ -773,10 +812,54 @@ export async function saveSubscriptionConfig(
       trialDurationUnit: payload.trialDurationUnit,
       defaultAdminTrialValue: payload.defaultAdminTrialValue,
       defaultAdminTrialUnit: payload.defaultAdminTrialUnit,
+      appVersion: payload.appVersion,
+      releaseNoteEn: payload.releaseNoteEn,
+      releaseNoteBn: payload.releaseNoteBn,
+      versionUpdatedAtMs: payload.versionUpdatedAtMs,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
+}
+
+export async function adminPublishVersionUpdate(
+  currentConfig: SubscriptionAppConfig,
+  adminUid: string,
+  options?: {
+    releaseNoteEn?: string;
+    releaseNoteBn?: string;
+    syncApkVersion?: boolean;
+  }
+): Promise<{config: SubscriptionAppConfig; previousVersion: string; nextVersion: string}> {
+  const previousVersion = resolveHighestVersion(BUILD_APP_VERSION, currentConfig.appVersion);
+  const nextVersion = incrementPatchVersion(previousVersion);
+  const noteEn = trimMax(
+    options?.releaseNoteEn?.trim() ||
+      `Version ${nextVersion} is now live with performance and reliability improvements.`,
+    300
+  );
+  const noteBn = trimMax(
+    options?.releaseNoteBn?.trim() ||
+      `নতুন ভার্সন ${nextVersion} প্রকাশ হয়েছে — সিস্টেমের গতি ও স্থায়িত্ব আরও উন্নত করা হয়েছে।`,
+    300
+  );
+  const updated = await saveSubscriptionConfig(
+    {
+      ...currentConfig,
+      appVersion: nextVersion,
+      androidApkVersion:
+        options?.syncApkVersion !== false ? nextVersion : currentConfig.androidApkVersion,
+      releaseNoteEn: noteEn,
+      releaseNoteBn: noteBn,
+      versionUpdatedAtMs: Date.now(),
+    },
+    adminUid
+  );
+  return {
+    config: updated,
+    previousVersion,
+    nextVersion,
+  };
 }
 
 export function subscribeUserSubscription(

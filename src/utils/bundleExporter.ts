@@ -105,7 +105,7 @@ export async function exportChromeExtensionZip(
     if (res.ok && (ct.includes('application/zip') || ct.includes('application/octet-stream'))) {
       const serverZipBlob = await res.blob();
       if (serverZipBlob.size > 10_000) {
-        const buildId = res.headers.get('X-Extension-Build-Id') || '3.26.0';
+        const buildId = res.headers.get('X-Extension-Build-Id') || '3.26.1';
         triggerDownload(serverZipBlob, `Slot-Master-Pro-${buildId}-Chrome-Extension.zip`);
         return;
       }
@@ -141,8 +141,8 @@ export async function exportChromeExtensionZip(
 
   const manifest = {
     manifest_version: 3,
-    name: 'Slot Master Pro 3.26.0',
-    version: '3.26.0',
+    name: 'Slot Master Pro 3.26.1',
+    version: '3.26.1',
     author: 'মোঃ মনিরুজ্জামান রাসেল (017rasel@gmail.com | WhatsApp: 01740610375)',
     description:
       'Complete multi-profile Indian Visa appointment assistant with 5-tab menu (Run, Profiles, Vault & Cookies, Android OTP, Settings), auto-fill, floating IVAC HUD, and EN/BN dark-light UI.',
@@ -163,7 +163,7 @@ export async function exportChromeExtensionZip(
     },
     action: {
       default_popup: 'popup.html',
-      default_title: 'Slot Master Pro 3.26.0',
+      default_title: 'Slot Master Pro 3.26.1',
       default_icon: {
         '16': 'icons/icon-16.png',
         '48': 'icons/icon-48.png',
@@ -293,7 +293,7 @@ export async function exportChromeExtensionZip(
   // Pure-JS offline PDF text extractor & Indian Visa field parser (100% MV3 CSP compliant)
   zip.file(
     'pdfParser.js',
-    `// Slot Master Pro 3.26.0 — Offline PDF Text & Indian Visa Field Parser
+    `// Slot Master Pro 3.26.1 — Offline PDF Text & Indian Visa Field Parser
 (function (global) {
   const MONTH_MAP = {
     jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
@@ -751,7 +751,7 @@ export async function exportChromeExtensionZip(
 <html lang="en" class="dark">
 <head>
   <meta charset="UTF-8" />
-  <title>Slot Master Pro 3.26.0</title>
+  <title>Slot Master Pro 3.26.1</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
@@ -761,7 +761,7 @@ export async function exportChromeExtensionZip(
         <img src="icons/icon-48.png" alt="Logo" class="logo" />
         <div class="brand-text">
           <h1>Slot Master Pro</h1>
-          <span class="ver">v3.26.0</span>
+          <span class="ver">v3.26.1</span>
         </div>
       </div>
       <div class="top-actions">
@@ -1363,7 +1363,7 @@ html.light .dev-name { color: #059669; }
 
   zip.file(
     'popup.js',
-    `// Slot Master Pro 3.26.0 — Complete 5-Tab Extension Popup Controller
+    `// Slot Master Pro 3.26.1 — Complete 5-Tab Extension Popup Controller
 const urlParams = new URLSearchParams(window.location.search);
 const isStandaloneWindow = urlParams.get('mode') === 'window' || urlParams.get('mode') === 'tab';
 if (isStandaloneWindow) {
@@ -3209,7 +3209,7 @@ $('testTgBtn').addEventListener('click', async () => {
 $('exportJsonBtn').addEventListener('click', async () => {
   const telegramConfig = await saveTelegramSettings();
   const payload = {
-    app: 'Slot Master Pro 3.26.0',
+    app: 'Slot Master Pro 3.26.1',
     exportedAt: new Date().toISOString(),
     profiles,
     relayBaseUrl: $('relayUrlInput').value.trim(),
@@ -3324,7 +3324,7 @@ window.addEventListener('pagehide', () => {
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Slot Master Pro 3.26.0 — Settings</title>
+  <title>Slot Master Pro 3.26.1 — Settings</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #070e17; color: #f1f5f9; padding: 28px; max-width: 640px; margin: 0 auto; }
     .card { background: #0d1624; border: 1px solid #1e293b; border-radius: 12px; padding: 18px; margin-top: 16px; }
@@ -3336,7 +3336,7 @@ window.addEventListener('pagehide', () => {
   </style>
 </head>
 <body>
-  <h2>Slot Master Pro 3.26.0 — Extension Options</h2>
+  <h2>Slot Master Pro 3.26.1 — Extension Options</h2>
   <div class="card">
     <label for="relayUrl">Android OTP Relay Base URL (Use Public ais-pre URL)</label>
     <input id="relayUrl" type="url" />
@@ -3410,7 +3410,7 @@ loadOptions();
   zip.file('README.md', getExtensionReadmeMd());
 
   const blob = await zip.generateAsync({type: 'blob'});
-  triggerDownload(blob, 'Slot-Master-Pro-3.26.0-Chrome-Extension.zip');
+  triggerDownload(blob, 'Slot-Master-Pro-3.26.1-Chrome-Extension.zip');
 }
 
 export function getExtensionBackgroundJs(relayOrigin: string): string {
@@ -3446,7 +3446,7 @@ async function safeNotify(title, message, priority) {
       {
         type: 'basic',
         iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
-        title: String(title || 'Slot Master Pro 3.26.0'),
+        title: String(title || 'Slot Master Pro 3.26.1'),
         message: String(message || ''),
         priority: priority || 1,
       },
@@ -4365,7 +4365,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       await chrome.storage.local.set(updates);
       updateBadge('running');
       startFastPoll();
-      await safeNotify('Slot Master Pro 3.26.0', 'Assistant started with 2s live Android OTP sync.', 1);
+      await safeNotify('Slot Master Pro 3.26.1', 'Assistant started with 2s live Android OTP sync.', 1);
       const portalTabs = await broadcastToPortalTabs({
         type: 'EXT_STATE_CHANGED',
         state: 'running',
@@ -4568,7 +4568,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       () =>
         sendTelegramAlert(
           msg.telegramConfig,
-          'Slot Master Pro 3.26.0 — Test notification from Chrome Extension!'
+          'Slot Master Pro 3.26.1 — Test notification from Chrome Extension!'
         ),
       sendResponse
     );
@@ -4598,7 +4598,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (s.telegramConfig?.enabled) {
         await sendTelegramAlert(
           s.telegramConfig,
-          \`[SLOT FOUND] Slot Master Pro 3.26.0\\nProfile: \${s.activeProfile?.label || 'Active'}\\nDate: \${msg.date || 'Available'}\`
+          \`[SLOT FOUND] Slot Master Pro 3.26.1\\nProfile: \${s.activeProfile?.label || 'Active'}\\nDate: \${msg.date || 'Available'}\`
         );
       }
       return { ok: true };
@@ -4735,7 +4735,7 @@ ensureAlarmAndFastPoll().catch(() => {});
 }
 
 export function getExtensionContentJs(): string {
-  return `// Slot Master Pro 3.26.0 Live Auto-Fill, Auto-Login, Auto-OTP & Multi-Step Content Script
+  return `// Slot Master Pro 3.26.1 Live Auto-Fill, Auto-Login, Auto-OTP & Multi-Step Content Script
 // Works on appointment.ivacbd.com/signin, payment.ivacbd.com, indianvisa-bangladesh.nic.in & BD Payment Gateways
 (function () {
   if (window.__SLOT_MASTER_PRO_LOADED__) return;
@@ -6955,14 +6955,14 @@ export function getExtensionContentJs(): string {
 }
 
 export function getExtensionReadmeMd(): string {
-  return `# Slot Master Pro 3.26.0 (Chrome Extension — Manifest V3)
+  return `# Slot Master Pro 3.26.1 (Chrome Extension — Manifest V3)
 
 ## Browser Installation
 1. Unzip this archive to a permanent folder on your computer.
 2. Open \`chrome://extensions\` (or \`edge://extensions\`, \`brave://extensions\`).
 3. Turn ON **Developer mode**.
 4. Click **Load unpacked** and select the extracted folder (containing \`manifest.json\`).
-5. Pin **Slot Master Pro 3.26.0** to your toolbar and reload \`payment.ivacbd.com\`.
+5. Pin **Slot Master Pro 3.26.1** to your toolbar and reload \`payment.ivacbd.com\`.
 6. Tip: You can open the extension from the toolbar icon, Chrome Side Panel, or Extension Options (full tab).
 
 ## Developer Details
@@ -6993,7 +6993,7 @@ export async function exportAndroidKotlinZip(
     'README.md',
     `# Slot Master OTP Bridge — Android App (Kotlin / Gradle)
 
-Complete Android Studio project built to forward **IVAC** and **Mobile Banking (bKash / Nagad / Rocket / Upay)** OTP codes directly from your Android phone to **Slot Master Pro 3.26.0** (both the Web App and Chrome Extension).
+Complete Android Studio project built to forward **IVAC** and **Mobile Banking (bKash / Nagad / Rocket / Upay)** OTP codes directly from your Android phone to **Slot Master Pro 3.26.1** (both the Web App and Chrome Extension).
 
 ## Pre-Configured Settings
 - **Pairing Code:** \`${pairingCode}\`
@@ -7077,7 +7077,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = 1
-        versionName = "3.26.0"
+        versionName = "3.26.1"
     }
 
     buildTypes {
@@ -7615,7 +7615,7 @@ class MainActivity : AppCompatActivity() {
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="v3.26.0 · Auto SMS &amp; Payment OTP Forwarder"
+            android:text="v3.26.1 · Auto SMS &amp; Payment OTP Forwarder"
             android:textColor="@color/emerald"
             android:textSize="12sp" />
 

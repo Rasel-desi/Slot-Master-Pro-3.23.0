@@ -19,11 +19,13 @@ import type {ActiveTab, Language, ProfileSettings, ThemeMode} from '../types';
 import {usePWAInstall} from '../hooks/usePWAInstall';
 import {useState} from 'react';
 import extensionIconUrl from '../assets/images/ivac_extension_icon_1797159605518.jpg';
+import {BUILD_APP_VERSION, formatBrandTitle} from '../utils/appVersion';
 
 interface ExtensionHeaderProps {
   activeTab: ActiveTab;
   onTabChange: (tab: ActiveTab) => void;
   lang: Language;
+  appVersion?: string;
   onLangChange: (lang: Language) => void;
   theme: ThemeMode;
   onThemeToggle: () => void;
@@ -55,6 +57,7 @@ export function ExtensionHeader({
   activeTab,
   onTabChange,
   lang,
+  appVersion = BUILD_APP_VERSION,
   onLangChange,
   theme,
   onThemeToggle,
@@ -72,6 +75,7 @@ export function ExtensionHeader({
   onSignOut,
 }: ExtensionHeaderProps) {
   const t = COPY[lang];
+  const liveBrand = formatBrandTitle(appVersion);
   const prefersReducedMotion = useReducedMotion();
   const {isInstallable, isInstalled, isIOS, install} = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
@@ -166,12 +170,12 @@ export function ExtensionHeader({
           >
             <img
               src={extensionIconUrl}
-              alt="Slot Master Pro 3.26.0"
+              alt={liveBrand}
               referrerPolicy="no-referrer"
               className="h-8 w-8 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
             />
             <span className="text-sm sm:text-base md:text-lg font-bold tracking-tight text-slate-900 dark:text-slate-50 truncate">
-              {t.brand}
+              {liveBrand}
             </span>
           </button>
 

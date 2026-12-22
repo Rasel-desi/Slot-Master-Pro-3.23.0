@@ -5,6 +5,7 @@ import {
   getPublicOrigin,
   isChromeExtension,
 } from './extRuntime';
+import {BUILD_APP_VERSION} from './appVersion';
 
 export interface ExtensionUpdateInfo {
   ok: boolean;
@@ -131,7 +132,7 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
     if (!res.ok || !data?.ok || !data.buildId) {
       return {
         ok: false,
-        appVersion: '3.26.0',
+        appVersion: BUILD_APP_VERSION,
         currentBuildId,
         currentBuiltAt,
         latestBuildId: '',
@@ -151,7 +152,7 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
 
     return {
       ok: true,
-      appVersion: data.appVersion || '3.26.0',
+      appVersion: data.appVersion || BUILD_APP_VERSION,
       currentBuildId,
       currentBuiltAt,
       latestBuildId,
@@ -164,7 +165,7 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
   } catch (err) {
     return {
       ok: false,
-      appVersion: '3.26.0',
+      appVersion: BUILD_APP_VERSION,
       currentBuildId,
       currentBuiltAt,
       latestBuildId: '',
@@ -204,7 +205,7 @@ export async function fetchLatestExtensionZipBlob(
     throw new Error(errPayload?.error || `Update server returned HTTP ${response.status}`);
   }
 
-  const buildId = response.headers.get('X-Extension-Build-Id') || '3.26.0';
+  const buildId = response.headers.get('X-Extension-Build-Id') || BUILD_APP_VERSION;
   const blob = await response.blob();
   return {
     blob,
@@ -401,7 +402,7 @@ export async function performDirectFolderUpdate(options: {
 
   // Post-write verification: read back ext-boot.js from disk to confirm the new build landed properly
   const verifiedBuildId = await readFolderBuildId(dirHandle);
-  if (resolvedBuildId && resolvedBuildId !== '3.26.0' && verifiedBuildId !== resolvedBuildId) {
+  if (resolvedBuildId && resolvedBuildId !== BUILD_APP_VERSION && verifiedBuildId !== resolvedBuildId) {
     throw new Error(
       lang === 'en'
         ? `Disk write verification failed (expected ${resolvedBuildId}, found ${verifiedBuildId || 'none'}). Please pick your extension folder again.`

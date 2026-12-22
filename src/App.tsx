@@ -5,8 +5,17 @@ import {ExtensionHeader} from './components/ExtensionHeader';
 import {OtpReceiveLinkBar} from './components/OtpReceiveLinkBar';
 import {RunConsole} from './components/RunConsole';
 import {TopSlotOpenBanner} from './components/TopSlotOpenBanner';
+import {VersionUpdateBanner} from './components/VersionUpdateBanner';
 import {SessionLimitOverlay, type SessionBlockState} from './components/SessionLimitOverlay';
 import {auth} from './firebase';
+import {
+  BUILD_APP_VERSION,
+  compareSemver,
+  formatBrandTitle,
+  getLastSeenAppVersion,
+  resolveHighestVersion,
+  saveLastSeenAppVersion,
+} from './utils/appVersion';
 import {
   bindFirstDeviceToSubscription,
   checkIsAdminUser,
@@ -427,9 +436,9 @@ export default function App() {
       profileLabel: 'System',
       level: 'info',
       messageEn:
-        'Slot Master Pro 3.26.0 initialized. Parallel runner and date server auto-heal active.',
+        `${formatBrandTitle(BUILD_APP_VERSION)} initialized. Parallel runner and date server auto-heal active.`,
       messageBn:
-        'Slot Master Pro 3.26.0 প্রস্তুত। একসঙ্গে একাধিক প্রোফাইল রানার ও ডেট সার্ভার অটো-সমাধান সচল রয়েছে।',
+        `${formatBrandTitle(BUILD_APP_VERSION)} প্রস্তুত। একসঙ্গে একাধিক প্রোফাইল রানার ও ডেট সার্ভার অটো-সমাধান সচল রয়েছে।`,
     },
   ]);
 
@@ -448,6 +457,10 @@ export default function App() {
   });
 
   const [extUpdateInfo, setExtUpdateInfo] = useState<ExtensionUpdateInfo | null>(null);
+  const [lastSeenAppVersion, setLastSeenAppVersion] = useState<string>(() =>
+    getLastSeenAppVersion()
+  );
+  const notifiedVersionRef = useRef<string>('');
   const [checkingExtUpdate, setCheckingExtUpdate] = useState(false);
   const [sirenActive, setSirenActive] = useState(false);
   const [consoleViewMode, setConsoleViewMode] = useState<ConsoleViewMode>(() => {
@@ -1331,7 +1344,7 @@ export default function App() {
     if (perm === 'granted') {
       setAudio((prev) => ({...prev, browserNotifications: true}));
       triggerNotification(
-        'Slot Master Pro 3.26.0',
+        formatBrandTitle(activeAppVersion),
         lang === 'en' ? 'Desktop alerts enabled!' : 'নোটিফিকেশন চালু হয়েছে!',
         true
       );
@@ -3495,12 +3508,67 @@ export default function App() {
     userSubscription?.boundDeviceLabel,
   ]);
 
+  const activeAppVersion = resolveHighestVersion(
+    BUILD_APP_VERSION,
+    subConfig.appVersion,
+    extUpdateInfo?.appVersion
+  );
+  const hasAppVersionUpdate = compareSemver(activeAppVersion, lastSeenAppVersion) > 0;
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.title = formatBrandTitle(activeAppVersion);
+    }
+  }, [activeAppVersion]);
+
+  useEffect(() => {
+    if (!hasAppVersionUpdate) return;
+    if (notifiedVersionRef.current === activeAppVersion) return;
+    notifiedVersionRef.current = activeAppVersion;
+    addLog(
+      'info',
+      `Version updated: v${lastSeenAppVersion} → v${activeAppVersion}. All panels now show v${activeAppVersion}.`,
+      `নতুন ভার্সন আপডেট হয়েছে: v${lastSeenAppVersion} → v${activeAppVersion}। প্রতিটি প্যানেলে ভার্সন নাম্বার পরিবর্তন হয়েছে।`
+    );
+    if (audio.browserNotifications && notificationPermission === 'granted') {
+      triggerNotification(
+        formatBrandTitle(activeAppVersion),
+        lang === 'en'
+          ? `New update v${activeAppVersion} is now active across all panels.`
+          : `নতুন ভার্সন v${activeAppVersion} আপডেট হয়েছে এবং প্রতিটি প্যানেলে যুক্ত হয়েছে।`,
+        true
+      );
+    }
+  }, [
+    activeAppVersion,
+    addLog,
+    audio.browserNotifications,
+    hasAppVersionUpdate,
+    lang,
+    lastSeenAppVersion,
+    notificationPermission,
+  ]);
+
+  const handleAcknowledgeAppVersion = useCallback(() => {
+    saveLastSeenAppVersion(activeAppVersion);
+    setLastSeenAppVersion(activeAppVersion);
+  }, [activeAppVersion]);
+
+  const handleApplyVersionUpdate = useCallback(() => {
+    saveLastSeenAppVersion(activeAppVersion);
+    setLastSeenAppVersion(activeAppVersion);
+    if (typeof window !== 'undefined' && !isExtMode) {
+      window.location.reload();
+    }
+  }, [activeAppVersion, isExtMode]);
+
   if (mobileSenderMode) {
     return (
       <Suspense fallback={tabFallback}>
         <MobileOtpSender
           initialPairingCode={urlPairingCode || activeProfile.androidPairingCode}
           lang={lang}
+          appVersion={activeAppVersion}
           onExit={() => {
             setMobileSenderMode(false);
             if (typeof window !== 'undefined' && window.location.search.includes('mode=mobile-sender')) {
@@ -3532,6 +3600,9 @@ export default function App() {
       <Suspense fallback={tabFallback}>
         <SubscriptionGate
           lang={lang}
+          appVersion={activeAppVersion}
+          lastSeenVersion={lastSeenAppVersion}
+          onAcknowledgeVersion={handleAcknowledgeAppVersion}
           onLangChange={setLang}
           theme={theme}
           onThemeToggle={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
@@ -3557,6 +3628,7 @@ export default function App() {
     return (
       <SessionLimitOverlay
         lang={lang}
+        appVersion={activeAppVersion}
         block={sessionBlock}
         userEmail={activeEmail}
         whatsappNumber={subConfig.whatsappNumber}
@@ -3620,6 +3692,7 @@ export default function App() {
         activeTab={activeTab}
         onTabChange={handleNavigateTab}
         lang={lang}
+        appVersion={activeAppVersion}
         onLangChange={setLang}
         theme={theme}
         onThemeToggle={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
@@ -3628,12 +3701,35 @@ export default function App() {
         onSelectProfile={setActiveProfileId}
         appEnabled={appEnabled}
         onToggleAppEnabled={() => handleSetAppEnabled(!appEnabled)}
-        updateAvailable={Boolean(extUpdateInfo?.updateAvailable)}
+        updateAvailable={Boolean(extUpdateInfo?.updateAvailable || hasAppVersionUpdate)}
         isAdmin={isAdminUser}
         isExtensionMode={isExtMode}
         pendingRequestCount={adminPendingRequestCount}
         userEmail={isExtMode ? extPassInfo?.email || '' : authUser?.email || ''}
         onSignOut={handleGlobalSignOut}
+        onOpenExtensionUpdater={() => {
+          setActiveTab('settings');
+          setSettingsSubTab('extension');
+          window.setTimeout(() => {
+            document.getElementById('extension-updater-section')?.scrollIntoView({
+              behavior: 'smooth',
+              block: 'start',
+            });
+          }, 120);
+        }}
+      />
+
+      {/* Global Version Update Notification Banner — Visible on ALL Panels */}
+      <VersionUpdateBanner
+        lang={lang}
+        previousVersion={lastSeenAppVersion}
+        activeVersion={activeAppVersion}
+        releaseNoteEn={subConfig.releaseNoteEn}
+        releaseNoteBn={subConfig.releaseNoteBn}
+        extUpdateAvailable={Boolean(extUpdateInfo?.updateAvailable)}
+        isExtensionMode={isExtMode}
+        onAcknowledge={handleAcknowledgeAppVersion}
+        onApplyAndReload={handleApplyVersionUpdate}
         onOpenExtensionUpdater={() => {
           setActiveTab('settings');
           setSettingsSubTab('extension');
@@ -3716,6 +3812,7 @@ export default function App() {
           <Suspense fallback={tabFallback}>
             <SubscriptionAdminPanel
               lang={lang}
+              appVersion={activeAppVersion}
               isExtensionMode={isExtMode}
               user={authUser}
               isAdmin={isAdminUser}
@@ -4012,6 +4109,7 @@ export default function App() {
               <Suspense fallback={tabFallback}>
                 <SettingsPanel
                   lang={lang}
+                  appVersion={activeAppVersion}
                   profiles={profiles}
                   activeProfile={activeProfile}
                   onSelectProfile={setActiveProfileId}
@@ -4036,6 +4134,7 @@ export default function App() {
               <Suspense fallback={tabFallback}>
                 <ExtensionShowcase
                   lang={lang}
+                  appVersion={activeAppVersion}
                   theme={theme}
                   profiles={profiles}
                   audio={audio}
@@ -4057,7 +4156,7 @@ export default function App() {
                   lang={lang}
                   isAdmin={isAdminUser}
                   androidApkUrl={subConfig.androidApkUrl}
-                  androidApkVersion={subConfig.androidApkVersion}
+                  androidApkVersion={subConfig.androidApkVersion || activeAppVersion}
                   whatsappNumber={subConfig.whatsappNumber}
                   onOpenAdminApkSettings={
                     isAdminUser
@@ -4085,6 +4184,7 @@ export default function App() {
               <Suspense fallback={tabFallback}>
                 <SubscriptionAdminPanel
                   lang={lang}
+                  appVersion={activeAppVersion}
                   isExtensionMode={isExtMode}
                   user={authUser}
                   isAdmin={isAdminUser}
@@ -4110,7 +4210,9 @@ export default function App() {
         <div className="mx-auto max-w-7xl flex flex-col gap-2 text-xs text-slate-500 dark:text-slate-400">
           <div className="flex flex-col sm:flex-row items-center justify-between gap-2">
             <p>{t.safetyNotice}</p>
-            <span className="font-mono whitespace-nowrap shrink-0">Slot Master Pro 3.26.0</span>
+            <span className="font-mono whitespace-nowrap shrink-0">
+              {formatBrandTitle(activeAppVersion)}
+            </span>
           </div>
           <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-3 gap-y-1 pt-2 border-t border-slate-200/70 dark:border-slate-800/60">
             <span className="font-semibold text-slate-700 dark:text-slate-200">

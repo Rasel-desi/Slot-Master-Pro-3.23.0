@@ -1,14 +1,21 @@
 import {CheckCircle2, Send, Smartphone, ArrowLeft, Wifi, AlertCircle} from 'lucide-react';
 import {useEffect, useState} from 'react';
 import type {Language} from '../types';
+import {BUILD_APP_VERSION, formatBrandTitle} from '../utils/appVersion';
 
 interface MobileOtpSenderProps {
   initialPairingCode: string;
   lang: Language;
+  appVersion?: string;
   onExit?: () => void;
 }
 
-export function MobileOtpSender({initialPairingCode, lang, onExit}: MobileOtpSenderProps) {
+export function MobileOtpSender({
+  initialPairingCode,
+  lang,
+  appVersion = BUILD_APP_VERSION,
+  onExit,
+}: MobileOtpSenderProps) {
   const [pairingCode, setPairingCode] = useState(initialPairingCode);
   const [sender, setSender] = useState('IVAC-BD');
   const [kind, setKind] = useState<'login' | 'payment'>('login');
@@ -242,8 +249,8 @@ export function MobileOtpSender({initialPairingCode, lang, onExit}: MobileOtpSen
 
       <p className="mt-6 text-center text-[11px] text-slate-500 leading-relaxed">
         {lang === 'en'
-          ? 'Slot Master Pro 3.26.0 · OTP expires automatically after 3 minutes.'
-          : 'Slot Master Pro 3.26.0 · OTP ৩ মিনিট পর স্বয়ংক্রিয়ভাবে মুছে যায়।'}
+          ? `${formatBrandTitle(appVersion || BUILD_APP_VERSION)} · OTP expires automatically after 3 minutes.`
+          : `${formatBrandTitle(appVersion || BUILD_APP_VERSION)} · OTP ৩ মিনিট পর স্বয়ংক্রিয়ভাবে মুছে যায়।`}
       </p>
     </div>
   );

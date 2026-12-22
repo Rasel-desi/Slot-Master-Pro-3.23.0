@@ -1,8 +1,11 @@
 import type {Language} from '../types';
+import {BUILD_APP_VERSION, formatBrandTitle} from '../utils/appVersion';
+
+const DEFAULT_BRAND = formatBrandTitle(BUILD_APP_VERSION);
 
 export const COPY: Record<Language, Record<string, string>> = {
   en: {
-    brand: 'Slot Master Pro 3.26.0',
+    brand: DEFAULT_BRAND,
     navRun: 'Run',
     navProfiles: 'Profiles',
     navVault: 'Vault',
@@ -92,7 +95,7 @@ export const COPY: Record<Language, Record<string, string>> = {
     safetyNotice: 'Local workbench & extension builder: Complete any official human-verification challenge manually and comply with portal terms. Cookies and PINs stay strictly on your device.',
   },
   bn: {
-    brand: 'Slot Master Pro 3.26.0',
+    brand: DEFAULT_BRAND,
     navRun: 'রান',
     navProfiles: 'প্রোফাইল',
     navVault: 'ভল্ট',

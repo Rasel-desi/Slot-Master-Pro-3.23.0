@@ -8,6 +8,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import type {Language} from '../types';
+import {BUILD_APP_VERSION, formatBrandTitle} from '../utils/appVersion';
 
 export interface SessionBlockState {
   reason: 'BROWSER_LOCKED_OTHER_DEVICE' | 'BROWSER_LIMIT_EXCEEDED' | 'TAB_LIMIT_EXCEEDED';
@@ -20,6 +21,7 @@ export interface SessionBlockState {
 
 interface SessionLimitOverlayProps {
   lang: Language;
+  appVersion?: string;
   block: SessionBlockState;
   userEmail: string;
   whatsappNumber: string;
@@ -30,6 +32,7 @@ interface SessionLimitOverlayProps {
 
 export function SessionLimitOverlay({
   lang,
+  appVersion = BUILD_APP_VERSION,
   block,
   userEmail,
   whatsappNumber,
@@ -40,12 +43,13 @@ export function SessionLimitOverlay({
   const isTabIssue = block.reason === 'TAB_LIMIT_EXCEEDED';
   const waDigits = (whatsappNumber || '01740610375').replace(/[^\d]/g, '');
   const waIntl = waDigits.startsWith('88') ? waDigits : `88${waDigits}`;
+  const liveBrand = formatBrandTitle(appVersion);
   const waText = encodeURIComponent(
     lang === 'en'
       ? `Hello Admin, I need ${
           isTabIssue ? 'Multi-Tab' : 'Multi-Browser / Device Reset'
-        } permission for Slot Master Pro 3.26.0. My email: ${userEmail}`
-      : `আসসালামু আলাইকুম অ্যাডমিন, Slot Master Pro 3.26.0 এর জন্য আমার ${
+        } permission for ${liveBrand}. My email: ${userEmail}`
+      : `আসসালামু আলাইকুম অ্যাডমিন, ${liveBrand} এর জন্য আমার ${
           isTabIssue ? 'একাধিক ট্যাব (Multi-Tab)' : 'একাধিক ব্রাউজার / পিসি রিসেট'
         } পারমিশন প্রয়োজন। আমার ইমেইল: ${userEmail}`
   );
