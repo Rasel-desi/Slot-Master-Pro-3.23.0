@@ -9,13 +9,13 @@ export const INITIAL_APP_VERSION = '3.26.0';
  * Current compiled build version. Each code release increments the patch digit:
  * 3.26.0 -> 3.26.1 -> 3.26.2 -> 3.26.3 ...
  */
-export const BUILD_APP_VERSION = '3.26.1';
+export const BUILD_APP_VERSION = '3.26.2';
 
 export const DEFAULT_RELEASE_NOTE_EN =
-  'Version 3.26.1 update: Sequential auto-versioning (0 → 1 → 2 → 3), live update notifications across all panels, and bordered Admin Control Center cards.';
+  'Version 3.26.2 update: Direct New User Registration & Email/Password Login inside the Chrome Extension, plus unified Admin Control Center & Operations Guide.';
 
 export const DEFAULT_RELEASE_NOTE_BN =
-  'ভার্সন 3.26.1 আপডেট: ধারাবাহিক ভার্সন নম্বর সিস্টেম (০ → ১ → ২ → ৩), প্রতিটি প্যানেলে লাইভ আপডেট নোটিফিকেশন এবং অ্যাডমিন কন্ট্রোল সেন্টারের বর্ডার্ড কার্ড যুক্ত হয়েছে।';
+  'ভার্সন 3.26.2 আপডেট: ক্রোম এক্সটেনশন থেকেই নতুন ইউজার তৈরি ও ইমেইল-পাসওয়ার্ড লগইন এবং সমন্বিত অ্যাডমিন পরিচালনা গাইড যুক্ত হয়েছে।';
 
 const LAST_SEEN_VERSION_KEY = 'smp_last_seen_app_version_v1';
 const SEMVER_REGEX = /^\d+\.\d+\.\d+$/;

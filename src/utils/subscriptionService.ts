@@ -1,4 +1,14 @@
-import {signInWithPopup, signOut, type User} from 'firebase/auth';
+import {
+  createUserWithEmailAndPassword,
+  reload,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+  type User,
+} from 'firebase/auth';
 import {
   collection,
   deleteDoc,
@@ -638,6 +648,152 @@ export function formatShortDate(ms: number, lang: 'en' | 'bn'): string {
 export async function signInWithGoogle(): Promise<User> {
   const cred = await signInWithPopup(auth, googleProvider);
   return cred.user;
+}
+
+export function formatFirebaseAuthError(err: unknown, lang: 'en' | 'bn'): string {
+  const rawCode =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as {code?: unknown}).code || '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const combined = `${rawCode} ${msg}`.toLowerCase();
+
+  if (combined.includes('operation-not-allowed')) {
+    return lang === 'en'
+      ? 'Email/Password sign-in is not enabled yet in Firebase Console. Admin: go to Firebase Console → Authentication → Sign-in method → Enable Email/Password.'
+      : 'Firebase Console-এ এখনো Email/Password লগইন চালু করা হয়নি। অ্যাডমিন: Firebase Console → Authentication → Sign-in method → Email/Password চালু (Enable) করে Save দিন।';
+  }
+  if (combined.includes('email-already-in-use')) {
+    return lang === 'en'
+      ? 'This email already has an account. Switch to the Login tab to sign in.'
+      : 'এই ইমেইল দিয়ে ইতিমধ্যে অ্যাকাউন্ট তৈরি করা আছে। লগইন ট্যাবে গিয়ে সাইন ইন করুন।';
+  }
+  if (
+    combined.includes('invalid-credential') ||
+    combined.includes('wrong-password') ||
+    combined.includes('user-not-found') ||
+    combined.includes('invalid-login-credentials')
+  ) {
+    return lang === 'en'
+      ? 'Invalid email or password. Please double-check and try again.'
+      : 'ইমেইল অথবা পাসওয়ার্ড সঠিক নয়। আবার যাচাই করে চেষ্টা করুন।';
+  }
+  if (combined.includes('weak-password')) {
+    return lang === 'en'
+      ? 'Password is too weak. Please use at least 8 characters.'
+      : 'পাসওয়ার্ডটি দুর্বল। কমপক্ষে ৮ অক্ষরের শক্তিশালী পাসওয়ার্ড দিন।';
+  }
+  if (combined.includes('invalid-email')) {
+    return lang === 'en'
+      ? 'Please enter a valid email address.'
+      : 'অনুগ্রহ করে একটি সঠিক ইমেইল ঠিকানা লিখুন।';
+  }
+  if (combined.includes('too-many-requests')) {
+    return lang === 'en'
+      ? 'Too many attempts. Please wait a few minutes before trying again.'
+      : 'অনেকবার চেষ্টা করা হয়েছে। অনুগ্রহ করে কয়েক মিনিট অপেক্ষা করে আবার চেষ্টা করুন।';
+  }
+  if (combined.includes('network-request-failed')) {
+    return lang === 'en'
+      ? 'Network error. Please check your internet connection and try again.'
+      : 'ইন্টারনেট সংযোগে সমস্যা হয়েছে। নেটওয়ার্ক চেক করে আবার চেষ্টা করুন।';
+  }
+  if (combined.includes('user-disabled')) {
+    return lang === 'en'
+      ? 'This account has been disabled. Please contact Admin.'
+      : 'এই অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে। অ্যাডমিনের সাথে যোগাযোগ করুন।';
+  }
+  return lang === 'en'
+    ? 'Authentication could not be completed. Please try again.'
+    : 'লগইন বা রেজিস্ট্রেশন সম্পন্ন করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।';
+}
+
+export async function signUpWithEmailPassword(params: {
+  displayName: string;
+  email: string;
+  password: string;
+}): Promise<{user: User; verificationSent: boolean}> {
+  const cleanName = trimMax(params.displayName, 80);
+  const cleanEmail = trimMax(params.email, 160).toLowerCase();
+  const cleanPassword = params.password;
+
+  if (!cleanName || cleanName.length < 2) {
+    throw new Error('INVALID_NAME');
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('auth/invalid-email');
+  }
+  if (cleanPassword.length < 8) {
+    throw new Error('auth/weak-password');
+  }
+
+  const cred = await createUserWithEmailAndPassword(auth, cleanEmail, cleanPassword);
+  try {
+    await updateProfile(cred.user, {displayName: cleanName});
+  } catch {
+    // non-fatal displayName update error
+  }
+
+  let verificationSent = false;
+  try {
+    await sendEmailVerification(cred.user);
+    verificationSent = true;
+  } catch {
+    verificationSent = false;
+  }
+
+  return {user: cred.user, verificationSent};
+}
+
+export async function signInWithEmailPassword(email: string, password: string): Promise<User> {
+  const cleanEmail = trimMax(email, 160).toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('auth/invalid-email');
+  }
+  if (!password) {
+    throw new Error('auth/invalid-credential');
+  }
+  const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+  try {
+    await reload(cred.user);
+    if (cred.user.emailVerified) {
+      await cred.user.getIdToken(true);
+    }
+  } catch {
+    // keep signed-in user even if reload fails
+  }
+  return cred.user;
+}
+
+export async function resendVerificationEmail(): Promise<void> {
+  const current = auth.currentUser;
+  if (!current) {
+    throw new Error('NOT_SIGNED_IN');
+  }
+  await sendEmailVerification(current);
+}
+
+export async function refreshCurrentAuthUser(): Promise<{
+  user: User | null;
+  emailVerified: boolean;
+}> {
+  const current = auth.currentUser;
+  if (!current) {
+    return {user: null, emailVerified: false};
+  }
+  await reload(current);
+  if (current.emailVerified) {
+    await current.getIdToken(true);
+  }
+  return {user: current, emailVerified: Boolean(current.emailVerified)};
+}
+
+export async function sendPasswordReset(email: string): Promise<void> {
+  const cleanEmail = trimMax(email, 160).toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('auth/invalid-email');
+  }
+  await sendPasswordResetEmail(auth, cleanEmail);
 }
 
 export async function signOutUser(): Promise<void> {

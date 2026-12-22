@@ -5,6 +5,8 @@ import {
   Clock,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   FlaskConical,
   KeyRound,
   Landmark,
@@ -14,6 +16,7 @@ import {
   Lock,
   LogIn,
   LogOut,
+  Mail,
   MessageCircle,
   Moon,
   PlayCircle,
@@ -24,6 +27,7 @@ import {
   Sparkles,
   Sun,
   Timer,
+  UserPlus,
   XCircle,
 } from 'lucide-react';
 import type {Language, ThemeMode} from '../types';
@@ -34,14 +38,20 @@ import {
   ensureLoginApprovalRequest,
   fetchMySubscriptionRequests,
   formatDurationLabel,
+  formatFirebaseAuthError,
   formatShortDate,
   getPaymentMethodLabel,
   getWebPortalUrl,
   isBankPaymentMethod,
   normalizeLicenseKeyInput,
   redeemLicenseKey,
+  refreshCurrentAuthUser,
+  resendVerificationEmail,
+  sendPasswordReset,
+  signInWithEmailPassword,
   signInWithGoogle,
   signOutUser,
+  signUpWithEmailPassword,
   submitSubscriptionRequest,
   submitTrialAccessRequest,
   subscribeMySubscriptionRequests,
@@ -154,6 +164,26 @@ export function SubscriptionGate({
   const [extPassInput, setExtPassInput] = useState('');
   const [verifyingExtPass, setVerifyingExtPass] = useState(false);
   const [extPassError, setExtPassError] = useState<string | null>(null);
+  const [showExtPassInline, setShowExtPassInline] = useState(false);
+
+  // Email/Password Login & New User Registration (works directly inside Chrome Extension & Web)
+  const [authPanelTab, setAuthPanelTab] = useState<'login' | 'signup' | 'extpass'>('login');
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
+  const [loginBusy, setLoginBusy] = useState(false);
+
+  const [signupName, setSignupName] = useState('');
+  const [signupEmail, setSignupEmail] = useState('');
+  const [signupPassword, setSignupPassword] = useState('');
+  const [signupConfirmPassword, setSignupConfirmPassword] = useState('');
+  const [showSignupPassword, setShowSignupPassword] = useState(false);
+  const [signupBusy, setSignupBusy] = useState(false);
+
+  const [resetBusy, setResetBusy] = useState(false);
+  const [verifyingEmailBusy, setVerifyingEmailBusy] = useState(false);
+  const [resendingEmailBusy, setResendingEmailBusy] = useState(false);
+  const [authNotice, setAuthNotice] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
 
   // Copy toast
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
@@ -165,6 +195,8 @@ export function SubscriptionGate({
   const [trialFeedback, setTrialFeedback] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
   const [sendingLoginReq, setSendingLoginReq] = useState(false);
 
+  const isVerifiedUser = Boolean(user && user.emailVerified);
+  const needsEmailVerification = Boolean(user && !user.emailVerified);
   const isSuspended = subscription?.status === 'suspended';
   const isExpired =
     Boolean(subscription) &&
@@ -172,7 +204,7 @@ export function SubscriptionGate({
     (subscription?.status === 'expired' || (subscription?.expiresAtMs || 0) <= Date.now());
   const isTrialExpired = Boolean(isExpired && subscription?.isTrial);
   const canSelfClaimTrial = Boolean(
-    !isExtensionMode && user && !isSuspended && !subscription && config.trialEnabled
+    isVerifiedUser && !isSuspended && !subscription && config.trialEnabled
   );
   const hasPendingTrialOrLogin = myRequests.some(
     (r) => r.status === 'pending' && (r.requestType === 'trial_request' || r.requestType === 'login_approval')
@@ -191,7 +223,7 @@ export function SubscriptionGate({
   };
 
   useEffect(() => {
-    if (!user?.uid || isExtensionMode) {
+    if (!user?.uid || !user.emailVerified) {
       setMyRequests([]);
       return;
     }
@@ -207,7 +239,7 @@ export function SubscriptionGate({
       }
     );
     return () => unsub();
-  }, [user?.uid, isExtensionMode]);
+  }, [user?.uid, user?.emailVerified]);
 
   const handleManualLoginRequest = async () => {
     if (!user) return;
@@ -249,6 +281,7 @@ export function SubscriptionGate({
 
   const handleGoogleLogin = async () => {
     setAuthError(null);
+    setAuthNotice(null);
     setSigningIn(true);
     try {
       await signInWithGoogle();
@@ -263,6 +296,187 @@ export function SubscriptionGate({
       }
     } finally {
       setSigningIn(false);
+    }
+  };
+
+  const handleEmailLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthNotice(null);
+    setAuthError(null);
+    setLoginBusy(true);
+    try {
+      const signedIn = await signInWithEmailPassword(loginEmail, loginPassword);
+      setLoginPassword('');
+      if (signedIn.emailVerified) {
+        onRefreshStatus();
+      } else {
+        setAuthNotice({
+          type: 'ok',
+          text:
+            lang === 'en'
+              ? 'Signed in! Please verify your email address from the link sent to your inbox to activate Admin approval.'
+              : 'লগইন হয়েছে! অ্যাডমিন অনুমোদনের জন্য আপনার ইমেইলে পাঠানো ভেরিফিকেশন লিংকে ক্লিক করে ইমেইল যাচাই করুন।',
+        });
+      }
+    } catch (err) {
+      setAuthNotice({
+        type: 'err',
+        text: formatFirebaseAuthError(err, lang),
+      });
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const handleEmailSignUp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthNotice(null);
+    setAuthError(null);
+    const trimmedName = signupName.trim();
+    if (trimmedName.length < 2) {
+      setAuthNotice({
+        type: 'err',
+        text:
+          lang === 'en'
+            ? 'Please enter your full name (at least 2 characters).'
+            : 'অনুগ্রহ করে আপনার পূর্ণ নাম লিখুন (কমপক্ষে ২ অক্ষর)।',
+      });
+      return;
+    }
+    if (signupPassword.length < 8) {
+      setAuthNotice({
+        type: 'err',
+        text:
+          lang === 'en'
+            ? 'Password must be at least 8 characters long.'
+            : 'পাসওয়ার্ড কমপক্ষে ৮ অক্ষরের হতে হবে।',
+      });
+      return;
+    }
+    if (signupPassword !== signupConfirmPassword) {
+      setAuthNotice({
+        type: 'err',
+        text:
+          lang === 'en'
+            ? 'Passwords do not match. Please re-enter carefully.'
+            : 'দুটি পাসওয়ার্ড মেলেনি। অনুগ্রহ করে একই পাসওয়ার্ড দিন।',
+      });
+      return;
+    }
+
+    setSignupBusy(true);
+    try {
+      const {verificationSent} = await signUpWithEmailPassword({
+        displayName: trimmedName,
+        email: signupEmail,
+        password: signupPassword,
+      });
+      setSignupPassword('');
+      setSignupConfirmPassword('');
+      setAuthNotice({
+        type: 'ok',
+        text: verificationSent
+          ? lang === 'en'
+            ? 'Account created! A verification link has been sent to your email. Click the link, then press "I\'ve Verified — Check Status".'
+            : 'নতুন অ্যাকাউন্ট তৈরি হয়েছে! আপনার ইমেইলে একটি ভেরিফিকেশন লিংক পাঠানো হয়েছে। লিংকে ক্লিক করে নিচের "ভেরিফিকেশন চেক করুন" বাটনে চাপুন।'
+          : lang === 'en'
+          ? 'Account created! Press "Resend Verification Email" below to verify your email address.'
+          : 'নতুন অ্যাকাউন্ট তৈরি হয়েছে! ইমেইল যাচাই করতে নিচের "ভেরিফিকেশন ইমেইল পাঠান" বাটনে ক্লিক করুন।',
+      });
+    } catch (err) {
+      setAuthNotice({
+        type: 'err',
+        text: formatFirebaseAuthError(err, lang),
+      });
+    } finally {
+      setSignupBusy(false);
+    }
+  };
+
+  const handleForgotPassword = async () => {
+    setAuthNotice(null);
+    if (!loginEmail.trim()) {
+      setAuthNotice({
+        type: 'err',
+        text:
+          lang === 'en'
+            ? 'Enter your email address in the Email box first, then click Forgot Password.'
+            : 'প্রথমে উপরের ইমেইল ঘরে আপনার ইমেইল লিখুন, তারপর পাসওয়ার্ড রিসেটে ক্লিক করুন।',
+      });
+      return;
+    }
+    setResetBusy(true);
+    try {
+      await sendPasswordReset(loginEmail);
+      setAuthNotice({
+        type: 'ok',
+        text:
+          lang === 'en'
+            ? `Password reset link sent to ${loginEmail.trim()}. Check your inbox or spam folder.`
+            : `${loginEmail.trim()} ঠিকানায় পাসওয়ার্ড রিসেট লিংক পাঠানো হয়েছে। ইনবক্স বা স্প্যাম ফোল্ডার চেক করুন।`,
+      });
+    } catch (err) {
+      setAuthNotice({
+        type: 'err',
+        text: formatFirebaseAuthError(err, lang),
+      });
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  const handleCheckEmailVerified = async () => {
+    setAuthNotice(null);
+    setVerifyingEmailBusy(true);
+    try {
+      const res = await refreshCurrentAuthUser();
+      if (res.emailVerified) {
+        setAuthNotice({
+          type: 'ok',
+          text:
+            lang === 'en'
+              ? 'Email verified! Sending your approval request to Admin...'
+              : 'ইমেইল ভেরিফিকেশন সম্পন্ন হয়েছে! আপনার রিকোয়েস্ট অ্যাডমিনের কাছে পাঠানো হচ্ছে...',
+        });
+        onRefreshStatus();
+      } else {
+        setAuthNotice({
+          type: 'err',
+          text:
+            lang === 'en'
+              ? 'Email is not verified yet. Please open your email inbox/spam folder, click the verification link, and try again.'
+              : 'ইমেইল এখনো ভেরিফাই হয়নি। অনুগ্রহ করে ইমেইলের ইনবক্স/স্প্যাম ফোল্ডারে গিয়ে ভেরিফিকেশন লিংকে ক্লিক করে আবার চেক করুন।',
+        });
+      }
+    } catch (err) {
+      setAuthNotice({
+        type: 'err',
+        text: formatFirebaseAuthError(err, lang),
+      });
+    } finally {
+      setVerifyingEmailBusy(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    setAuthNotice(null);
+    setResendingEmailBusy(true);
+    try {
+      await resendVerificationEmail();
+      setAuthNotice({
+        type: 'ok',
+        text:
+          lang === 'en'
+            ? `Verification link resent to ${user?.email || 'your email'}. Check inbox and spam folder.`
+            : `${user?.email || 'আপনার ইমেইলে'} নতুন ভেরিফিকেশন লিংক পাঠানো হয়েছে। ইনবক্স ও স্প্যাম ফোল্ডার চেক করুন।`,
+      });
+    } catch (err) {
+      setAuthNotice({
+        type: 'err',
+        text: formatFirebaseAuthError(err, lang),
+      });
+    } finally {
+      setResendingEmailBusy(false);
     }
   };
 
@@ -515,7 +729,7 @@ export function SubscriptionGate({
                 <Moon className="h-3.5 w-3.5 text-slate-600" />
               )}
             </button>
-            {user && !isExtensionMode && (
+            {user && (
               <button
                 type="button"
                 onClick={() => void signOutUser()}
@@ -556,23 +770,33 @@ export function SubscriptionGate({
                 className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl ${
                   isSuspended
                     ? 'bg-rose-500/15 text-rose-500'
-                    : isExpired
+                    : needsEmailVerification || isExpired
                     ? 'bg-amber-500/15 text-amber-500'
                     : 'bg-emerald-500/15 text-emerald-500'
                 }`}
               >
-                {isSuspended ? <ShieldAlert className="h-6 w-6" /> : <Lock className="h-6 w-6" />}
+                {isSuspended ? (
+                  <ShieldAlert className="h-6 w-6" />
+                ) : needsEmailVerification ? (
+                  <Mail className="h-6 w-6" />
+                ) : (
+                  <Lock className="h-6 w-6" />
+                )}
               </div>
               <div className="space-y-1">
                 <h1 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-                  {isExtensionMode
-                    ? lang === 'en'
-                      ? 'Chrome Extension Subscription Required'
-                      : 'এক্সটেনশন ব্যবহারের জন্য সাবস্ক্রিপশন প্রয়োজন'
-                    : !user
-                    ? lang === 'en'
+                  {!user
+                    ? isExtensionMode
+                      ? lang === 'en'
+                        ? 'Extension Login & New Account'
+                        : 'এক্সটেনশন লগইন ও নতুন ইউজার অ্যাকাউন্ট'
+                      : lang === 'en'
                       ? 'Sign In to Access Slot Master Pro'
                       : 'Slot Master Pro ব্যবহার করতে লগইন করুন'
+                    : needsEmailVerification
+                    ? lang === 'en'
+                      ? 'Verify Your Email Address'
+                      : 'আপনার ইমেইল ভেরিফাই করুন'
                     : isSuspended
                     ? lang === 'en'
                       ? 'Subscription Suspended'
@@ -590,14 +814,18 @@ export function SubscriptionGate({
                     : 'অ্যাডমিন অনুমোদনের অপেক্ষায়'}
                 </h1>
                 <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed max-w-2xl">
-                  {isExtensionMode
+                  {!user
+                    ? isExtensionMode
+                      ? lang === 'en'
+                        ? 'Create a new account or log in directly from the extension with your email & password (or unlock with an Extension Access Pass). After verification, your request goes directly to Admin.'
+                        : 'এক্সটেনশন থেকেই সরাসরি নতুন ইউজার অ্যাকাউন্ট তৈরি করুন অথবা ইমেইল ও পাসওয়ার্ড দিয়ে লগইন করুন (অথবা Extension Access Pass দিয়ে আনলক করুন)। ভেরিফিকেশনের পর রিকোয়েস্ট সরাসরি অ্যাডমিনে চলে যাবে।'
+                      : lang === 'en'
+                      ? `Access to ${liveBrand} strictly requires Admin approval or an active subscription/trial (1 PC · 1 Browser · 1 Tab default). Sign in with Google or Email & Password below.`
+                      : `${liveBrand} ব্যবহার করতে অবশ্যই অ্যাডমিনের অনুমোদন, পরীক্ষামূলক ট্রায়াল বা সাবস্ক্রিপশন লাগবে। নিচে থেকে Google অথবা ইমেইল ও পাসওয়ার্ড দিয়ে লগইন/নতুন অ্যাকাউন্ট তৈরি করুন।`
+                    : needsEmailVerification
                     ? lang === 'en'
-                      ? 'Each extension license works on 1 PC, 1 Browser, and 1 Tab by default (Multi-Browser & Multi-Tab require Admin permission). Sign in on the Web Portal and paste your Extension Access Pass below.'
-                      : 'সাধারণ সাবস্ক্রিপশনে ১ পিসিতে ১ ব্রাউজারে ১ ট্যাবে কাজ করবে (একাধিক ব্রাউজার ও ট্যাবের জন্য অ্যাডমিনের পারমিশন লাগবে)। ওয়েব পোর্টালে লগইন করে পাওয়া Extension Access Pass নিচে দিয়ে আনলক করুন।'
-                    : !user
-                    ? lang === 'en'
-                      ? `Access to ${liveBrand} strictly requires Admin approval or an active subscription/trial (1 PC · 1 Browser · 1 Tab default). Sign in with Google to send an approval request.`
-                      : `${liveBrand} ব্যবহার করতে অবশ্যই অ্যাডমিনের অনুমোদন, পরীক্ষামূলক ট্রায়াল বা সাবস্ক্রিপশন লাগবে। অ্যাডমিনের কাছে রিকোয়েস্ট পাঠাতে Google দিয়ে লগইন করুন।`
+                      ? `Signed in as ${user.email}. To protect your account and send your approval request to Admin, please click the verification link sent to your email inbox (or spam folder).`
+                      : `${user.email} হিসেবে অ্যাকাউন্ট তৈরি/লগইন হয়েছে। নিরাপত্তার জন্য আপনার ইমেইলের ইনবক্স (বা স্প্যাম ফোল্ডার) থেকে ভেরিফিকেশন লিংকে ক্লিক করুন — এরপর স্বয়ংক্রিয়ভাবে অ্যাডমিনে অনুমোদনের রিকোয়েস্ট চলে যাবে।`
                     : isSuspended
                     ? lang === 'en'
                       ? `Account (${user.email}) has been suspended by the administrator. Contact মোঃ মনিরুজ্জামান রাসেল on WhatsApp for assistance.`
@@ -642,7 +870,7 @@ export function SubscriptionGate({
                   </span>
                 </button>
               )}
-              {user && !isExtensionMode && (
+              {isVerifiedUser && user && (
                 <button
                   type="button"
                   onClick={() => {
@@ -658,8 +886,80 @@ export function SubscriptionGate({
             </div>
           </div>
 
-          {/* Pending Status Strip for signed-in unapproved users */}
-          {!isExtensionMode && user && !isSuspended && (
+          {/* Email Verification Required Card (for newly signed-up Email/Password users on Extension or Web) */}
+          {needsEmailVerification && user && (
+            <div className="mt-5 pt-5 border-t border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/[0.08] p-4 space-y-3">
+                <div className="flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+                  <Mail className="h-4 w-4 shrink-0 text-amber-500 mt-0.5" />
+                  <div className="space-y-1">
+                    <div className="font-bold">
+                      {lang === 'en'
+                        ? `Verification pending for: ${user.email}`
+                        : `ইমেইল ভেরিফিকেশন বাকি আছে: ${user.email}`}
+                    </div>
+                    <p className="text-[11px] opacity-90 leading-relaxed">
+                      {lang === 'en'
+                        ? '1) Open your email inbox (or Spam folder) and click the verification link. 2) Come back here and click "I\'ve Verified — Check Now".'
+                        : '১) আপনার ইমেইলের ইনবক্স (অথবা স্প্যাম ফোল্ডার) খুলে ভেরিফিকেশন লিংকে ক্লিক করুন। ২) এরপর এখানে এসে "ভেরিফিকেশন চেক করুন" বাটনে ক্লিক করুন।'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={verifyingEmailBusy}
+                    onClick={() => void handleCheckEmailVerified()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2 text-xs font-bold text-white cursor-pointer"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>
+                      {verifyingEmailBusy
+                        ? lang === 'en'
+                          ? 'Checking...'
+                          : 'চেক করা হচ্ছে...'
+                        : lang === 'en'
+                        ? "I've Verified — Check Now"
+                        : 'ভেরিফিকেশন চেক করুন'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resendingEmailBusy}
+                    onClick={() => void handleResendVerification()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/45 bg-white dark:bg-[#08101C] hover:bg-amber-500/10 disabled:opacity-50 px-3.5 py-2 text-xs font-bold text-amber-800 dark:text-amber-200 cursor-pointer"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    <span>
+                      {resendingEmailBusy
+                        ? lang === 'en'
+                          ? 'Sending...'
+                          : 'পাঠানো হচ্ছে...'
+                        : lang === 'en'
+                        ? 'Resend Verification Email'
+                        : 'ভেরিফিকেশন ইমেইল আবার পাঠান'}
+                    </span>
+                  </button>
+                </div>
+
+                {authNotice && (
+                  <div
+                    className={`rounded-lg px-3 py-2 text-xs font-semibold ${
+                      authNotice.type === 'ok'
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30'
+                    }`}
+                  >
+                    {authNotice.text}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Pending Status Strip for signed-in & verified unapproved users (Web AND Extension) */}
+          {isVerifiedUser && user && !isSuspended && (
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-3.5 py-2.5 text-xs">
               <div className="flex items-center gap-2 text-amber-800 dark:text-amber-200 font-semibold">
                 <Clock className="h-4 w-4 shrink-0 text-amber-500" />
@@ -695,119 +995,442 @@ export function SubscriptionGate({
             </div>
           )}
 
-          {/* Chrome Extension Access Pass Unlock Form */}
-          {isExtensionMode && (
+          {/* Unauthenticated Auth Forms: Login, New User Registration & (in Extension) Extension Access Pass */}
+          {!user && (
             <div className="mt-5 pt-5 border-t border-slate-200 dark:border-slate-800 space-y-4">
-              <form onSubmit={handleVerifyExtPass} className="space-y-3">
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-200">
-                  {lang === 'en'
-                    ? 'Paste Extension Access Pass (from Web Portal → Settings → Subscription)'
-                    : 'Extension Access Pass বসান (ওয়েব পোর্টাল → Settings → Subscription থেকে কপি করুন)'}
-                </label>
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    type="text"
-                    value={extPassInput}
-                    onChange={(e) => setExtPassInput(e.target.value)}
-                    placeholder="SMPPASS.eyJ..."
-                    className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] px-3 py-2.5 text-xs font-mono text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    disabled={verifyingExtPass || !extPassInput.trim()}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2.5 text-xs font-bold text-white cursor-pointer whitespace-nowrap"
-                  >
-                    <ShieldCheck className="h-4 w-4" />
-                    <span>
-                      {verifyingExtPass
-                        ? lang === 'en'
-                          ? 'Verifying...'
-                          : 'যাচাই হচ্ছে...'
-                        : lang === 'en'
-                        ? 'Unlock Extension'
-                        : 'এক্সটেনশন আনলক করুন'}
-                    </span>
-                  </button>
-                </div>
-                {extPassError && (
-                  <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">
-                    {extPassError}
-                  </p>
-                )}
-              </form>
+              {/* Web-only Google Sign-In CTA at top */}
+              {!isExtensionMode && (
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
+                  <div className="space-y-1">
+                    <button
+                      type="button"
+                      onClick={handleGoogleLogin}
+                      disabled={signingIn}
+                      className="inline-flex items-center justify-center gap-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 disabled:opacity-60 px-5 py-3 text-sm font-bold text-white dark:text-slate-950 shadow-md shadow-emerald-600/20 cursor-pointer"
+                    >
+                      <LogIn className="h-4 w-4" />
+                      <span>
+                        {signingIn
+                          ? lang === 'en'
+                            ? 'Signing in with Google...'
+                            : 'Google লগইন হচ্ছে...'
+                          : lang === 'en'
+                          ? 'Continue with Google'
+                          : 'Google দিয়ে লগইন করুন'}
+                      </span>
+                    </button>
+                    {authError && (
+                      <p className="text-xs font-semibold text-rose-600 dark:text-rose-400 mt-1.5">
+                        {authError}
+                      </p>
+                    )}
+                  </div>
 
-              <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                <a
-                  href={portalUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 px-3.5 py-2 text-xs font-bold text-white"
+                  <a
+                    href={`https://wa.me/${waIntl}?text=${waMessage}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-4 py-2.5 text-xs font-bold text-emerald-700 dark:text-emerald-300"
+                  >
+                    <MessageCircle className="h-4 w-4" />
+                    <span>
+                      {lang === 'en'
+                        ? `Contact Admin (${config.whatsappNumber})`
+                        : `অ্যাডমিন হোয়াটসঅ্যাপ (${config.whatsappNumber})`}
+                    </span>
+                  </a>
+                </div>
+              )}
+
+              {/* Auth Mode Tabs: Login | Create New User | (Extension Access Pass in Extension Mode) */}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthPanelTab('login');
+                    setAuthNotice(null);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer transition-colors ${
+                    authPanelTab === 'login'
+                      ? 'border-emerald-500 bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950 shadow-sm'
+                      : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] text-slate-700 dark:text-slate-200 hover:border-emerald-500/50'
+                  }`}
                 >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  <span>
-                    {lang === 'en'
-                      ? 'Open Web Portal to Sign In / Subscribe'
-                      : 'লগইন / সাবস্ক্রাইব করতে ওয়েব পোর্টাল খুলুন'}
-                  </span>
-                </a>
-                <a
-                  href={`https://wa.me/${waIntl}?text=${waMessage}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3.5 py-2 text-xs font-bold text-emerald-700 dark:text-emerald-300"
+                  <LogIn className="h-3.5 w-3.5" />
+                  <span>{lang === 'en' ? 'User Login' : 'ইউজার লগইন'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthPanelTab('signup');
+                    setAuthNotice(null);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer transition-colors ${
+                    authPanelTab === 'signup'
+                      ? 'border-sky-500 bg-sky-600 text-white shadow-sm'
+                      : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] text-slate-700 dark:text-slate-200 hover:border-sky-500/50'
+                  }`}
                 >
-                  <MessageCircle className="h-3.5 w-3.5" />
-                  <span>
-                    {lang === 'en'
-                      ? `WhatsApp: ${config.whatsappNumber}`
-                      : `হোয়াটসঅ্যাপ: ${config.whatsappNumber}`}
-                  </span>
-                </a>
+                  <UserPlus className="h-3.5 w-3.5" />
+                  <span>{lang === 'en' ? 'Create New User' : 'নতুন ইউজার তৈরি করুন'}</span>
+                </button>
+                {isExtensionMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthPanelTab('extpass');
+                      setExtPassError(null);
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer transition-colors ${
+                      authPanelTab === 'extpass'
+                        ? 'border-amber-500 bg-amber-500 text-slate-950 shadow-sm'
+                        : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] text-slate-700 dark:text-slate-200 hover:border-amber-500/50'
+                    }`}
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    <span>{lang === 'en' ? 'Extension Pass' : 'এক্সটেনশন পাস'}</span>
+                  </button>
+                )}
               </div>
+
+              {/* TAB 1: Email & Password Login Form */}
+              {authPanelTab === 'login' && (
+                <form
+                  onSubmit={handleEmailLogin}
+                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#08101C] p-4 space-y-3"
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        {lang === 'en' ? 'Email Address' : 'ইমেইল ঠিকানা'}
+                      </label>
+                      <input
+                        type="email"
+                        required
+                        autoComplete="email"
+                        value={loginEmail}
+                        onChange={(e) => setLoginEmail(e.target.value)}
+                        placeholder="example@gmail.com"
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-3 py-2.5 text-xs text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        {lang === 'en' ? 'Password' : 'পাসওয়ার্ড'}
+                      </label>
+                      <div className="relative">
+                        <input
+                          type={showLoginPassword ? 'text' : 'password'}
+                          required
+                          autoComplete="current-password"
+                          value={loginPassword}
+                          onChange={(e) => setLoginPassword(e.target.value)}
+                          placeholder="••••••••"
+                          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-3 py-2.5 pr-9 text-xs text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowLoginPassword((prev) => !prev)}
+                          aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                        >
+                          {showLoginPassword ? (
+                            <EyeOff className="h-4 w-4" />
+                          ) : (
+                            <Eye className="h-4 w-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <button
+                      type="submit"
+                      disabled={loginBusy}
+                      className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-5 py-2.5 text-xs font-bold text-white cursor-pointer"
+                    >
+                      <LogIn className="h-3.5 w-3.5" />
+                      <span>
+                        {loginBusy
+                          ? lang === 'en'
+                            ? 'Logging in...'
+                            : 'লগইন হচ্ছে...'
+                          : lang === 'en'
+                          ? 'Login with Email'
+                          : 'ইমেইল দিয়ে লগইন করুন'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={resetBusy}
+                      onClick={() => void handleForgotPassword()}
+                      className="text-xs font-semibold text-sky-600 dark:text-sky-400 hover:underline disabled:opacity-50 cursor-pointer"
+                    >
+                      {resetBusy
+                        ? lang === 'en'
+                          ? 'Sending reset link...'
+                          : 'রিসেট লিংক পাঠানো হচ্ছে...'
+                        : lang === 'en'
+                        ? 'Forgot Password?'
+                        : 'পাসওয়ার্ড ভুলে গেছেন?'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {/* TAB 2: New User Registration (Sign Up) Form */}
+              {authPanelTab === 'signup' && (
+                <form
+                  onSubmit={handleEmailSignUp}
+                  className="rounded-xl border border-sky-500/35 bg-sky-500/[0.05] dark:bg-[#08101C] p-4 space-y-3"
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        {lang === 'en' ? 'Full Name *' : 'আপনার পূর্ণ নাম *'}
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        maxLength={80}
+                        autoComplete="name"
+                        value={signupName}
+                        onChange={(e) => setSignupName(e.target.value)}
+                        placeholder={lang === 'en' ? 'e.g. Md. Rahim Uddin' : 'যেমন: মোঃ রহিম উদ্দিন'}
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-3 py-2.5 text-xs text-slate-900 dark:text-slate-100 focus:border-sky-500 focus:outline-none"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        {lang === 'en' ? 'Email Address *' : 'ইমেইল ঠিকানা *'}
+                      </label>
+                      <input
+                        type="email"
+                        required
+                        maxLength={160}
+                        autoComplete="email"
+                        value={signupEmail}
+                        onChange={(e) => setSignupEmail(e.target.value)}
+                        placeholder="example@gmail.com"
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-3 py-2.5 text-xs text-slate-900 dark:text-slate-100 focus:border-sky-500 focus:outline-none"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        {lang === 'en' ? 'Password (min 8 chars) *' : 'পাসওয়ার্ড (কমপক্ষে ৮ অক্ষর) *'}
+                      </label>
+                      <div className="relative">
+                        <input
+                          type={showSignupPassword ? 'text' : 'password'}
+                          required
+                          minLength={8}
+                          autoComplete="new-password"
+                          value={signupPassword}
+                          onChange={(e) => setSignupPassword(e.target.value)}
+                          placeholder="••••••••"
+                          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-3 py-2.5 pr-9 text-xs text-slate-900 dark:text-slate-100 focus:border-sky-500 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowSignupPassword((prev) => !prev)}
+                          aria-label={showSignupPassword ? 'Hide password' : 'Show password'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                        >
+                          {showSignupPassword ? (
+                            <EyeOff className="h-4 w-4" />
+                          ) : (
+                            <Eye className="h-4 w-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        {lang === 'en' ? 'Confirm Password *' : 'পাসওয়ার্ড নিশ্চিত করুন *'}
+                      </label>
+                      <input
+                        type={showSignupPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        autoComplete="new-password"
+                        value={signupConfirmPassword}
+                        onChange={(e) => setSignupConfirmPassword(e.target.value)}
+                        placeholder="••••••••"
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-3 py-2.5 text-xs text-slate-900 dark:text-slate-100 focus:border-sky-500 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <button
+                      type="submit"
+                      disabled={signupBusy}
+                      className="inline-flex items-center justify-center gap-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 px-5 py-2.5 text-xs font-bold text-white cursor-pointer"
+                    >
+                      <UserPlus className="h-3.5 w-3.5" />
+                      <span>
+                        {signupBusy
+                          ? lang === 'en'
+                            ? 'Creating Account...'
+                            : 'অ্যাকাউন্ট তৈরি হচ্ছে...'
+                          : lang === 'en'
+                          ? 'Create New Account'
+                          : 'নতুন অ্যাকাউন্ট তৈরি করুন'}
+                      </span>
+                    </button>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {lang === 'en'
+                        ? 'A verification link will be sent to your email.'
+                        : 'অ্যাকাউন্ট তৈরির পর ইমেইলে ভেরিফিকেশন লিংক যাবে।'}
+                    </span>
+                  </div>
+                </form>
+              )}
+
+              {/* TAB 3: Chrome Extension Access Pass Unlock Form */}
+              {isExtensionMode && authPanelTab === 'extpass' && (
+                <form
+                  onSubmit={handleVerifyExtPass}
+                  className="rounded-xl border border-amber-500/35 bg-amber-500/[0.05] dark:bg-[#08101C] p-4 space-y-3"
+                >
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-200">
+                    {lang === 'en'
+                      ? 'Paste Extension Access Pass (from Web Portal → Settings → Subscription)'
+                      : 'Extension Access Pass বসান (ওয়েব পোর্টাল → Settings → Subscription থেকে কপি করুন)'}
+                  </label>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={extPassInput}
+                      onChange={(e) => setExtPassInput(e.target.value)}
+                      placeholder="SMPPASS.eyJ..."
+                      className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-3 py-2.5 text-xs font-mono text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={verifyingExtPass || !extPassInput.trim()}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2.5 text-xs font-bold text-white cursor-pointer whitespace-nowrap"
+                    >
+                      <ShieldCheck className="h-4 w-4" />
+                      <span>
+                        {verifyingExtPass
+                          ? lang === 'en'
+                            ? 'Verifying...'
+                            : 'যাচাই হচ্ছে...'
+                          : lang === 'en'
+                          ? 'Unlock Extension'
+                          : 'এক্সটেনশন আনলক করুন'}
+                      </span>
+                    </button>
+                  </div>
+                  {extPassError && (
+                    <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                      {extPassError}
+                    </p>
+                  )}
+                </form>
+              )}
+
+              {authNotice && (
+                <div
+                  className={`rounded-lg px-3.5 py-2.5 text-xs font-semibold ${
+                    authNotice.type === 'ok'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                      : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30'
+                  }`}
+                >
+                  {authNotice.text}
+                </div>
+              )}
+
+              {isExtensionMode && (
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <a
+                    href={portalUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 px-3.5 py-2 text-xs font-bold text-white"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>
+                      {lang === 'en'
+                        ? 'Open Web Portal (Google Sign-In)'
+                        : 'ওয়েব পোর্টাল খুলুন (Google লগইন)'}
+                    </span>
+                  </a>
+                  <a
+                    href={`https://wa.me/${waIntl}?text=${waMessage}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3.5 py-2 text-xs font-bold text-emerald-700 dark:text-emerald-300"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" />
+                    <span>
+                      {lang === 'en'
+                        ? `WhatsApp: ${config.whatsappNumber}`
+                        : `হোয়াটসঅ্যাপ: ${config.whatsappNumber}`}
+                    </span>
+                  </a>
+                </div>
+              )}
             </div>
           )}
 
-          {/* Web App Google Sign-In CTA when not logged in */}
-          {!isExtensionMode && !user && (
-            <div className="mt-5 pt-5 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div className="space-y-1">
-                <button
-                  type="button"
-                  onClick={handleGoogleLogin}
-                  disabled={signingIn}
-                  className="inline-flex items-center justify-center gap-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 disabled:opacity-60 px-5 py-3 text-sm font-bold text-white dark:text-slate-950 shadow-md shadow-emerald-600/20 cursor-pointer"
-                >
-                  <LogIn className="h-4 w-4" />
-                  <span>
-                    {signingIn
-                      ? lang === 'en'
-                        ? 'Signing in with Google...'
-                        : 'Google লগইন হচ্ছে...'
-                      : lang === 'en'
-                      ? 'Continue with Google'
-                      : 'Google দিয়ে লগইন করুন'}
-                  </span>
-                </button>
-                {authError && (
-                  <p className="text-xs font-semibold text-rose-600 dark:text-rose-400 mt-1.5">
-                    {authError}
-                  </p>
-                )}
-              </div>
-
-              <a
-                href={`https://wa.me/${waIntl}?text=${waMessage}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-4 py-2.5 text-xs font-bold text-emerald-700 dark:text-emerald-300"
+          {/* Signed-in Extension user optional Access Pass shortcut */}
+          {isExtensionMode && user && (
+            <div className="mt-4 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+              <button
+                type="button"
+                onClick={() => setShowExtPassInline((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
               >
-                <MessageCircle className="h-4 w-4" />
+                <KeyRound className="h-3.5 w-3.5" />
                 <span>
-                  {lang === 'en'
-                    ? `Contact Admin (${config.whatsappNumber})`
-                    : `অ্যাডমিন হোয়াটসঅ্যাপ (${config.whatsappNumber})`}
+                  {showExtPassInline
+                    ? lang === 'en'
+                      ? 'Hide Extension Access Pass box'
+                      : 'এক্সটেনশন পাস বক্স লুকান'
+                    : lang === 'en'
+                    ? 'Already have an Extension Access Pass? Unlock instantly'
+                    : 'আগে থেকে Extension Access Pass আছে? এখানে আনলক করুন'}
                 </span>
-              </a>
+              </button>
+              {showExtPassInline && (
+                <form onSubmit={handleVerifyExtPass} className="space-y-2">
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={extPassInput}
+                      onChange={(e) => setExtPassInput(e.target.value)}
+                      placeholder="SMPPASS.eyJ..."
+                      className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={verifyingExtPass || !extPassInput.trim()}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2 text-xs font-bold text-white cursor-pointer whitespace-nowrap"
+                    >
+                      <ShieldCheck className="h-4 w-4" />
+                      <span>
+                        {verifyingExtPass
+                          ? lang === 'en'
+                            ? 'Verifying...'
+                            : 'যাচাই হচ্ছে...'
+                          : lang === 'en'
+                          ? 'Unlock Extension'
+                          : 'আনলক করুন'}
+                      </span>
+                    </button>
+                  </div>
+                  {extPassError && (
+                    <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                      {extPassError}
+                    </p>
+                  )}
+                </form>
+              )}
             </div>
           )}
         </section>
@@ -861,7 +1484,7 @@ export function SubscriptionGate({
         ) : (
           <>
         {/* Experimental Trial Access Card (Self-Claim when enabled by Admin, OR Request Trial from Admin) */}
-        {!isExtensionMode && user && !isSuspended && (
+        {isVerifiedUser && user && !isSuspended && (
           <section className="rounded-2xl border border-indigo-500/30 bg-indigo-500/[0.06] dark:bg-indigo-500/[0.08] p-5 space-y-3.5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-start gap-3">
@@ -1037,8 +1660,8 @@ export function SubscriptionGate({
           </div>
         </section>
 
-        {/* Signed-in Web User Activation Panel (Payment Request OR Redeem License Key) */}
-        {!isExtensionMode && user && !isSuspended && selectedPkg && (
+        {/* Signed-in & Verified User Activation Panel (Payment Request OR Redeem License Key — Web & Extension) */}
+        {isVerifiedUser && user && !isSuspended && selectedPkg && (
           <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 sm:p-6 space-y-5">
             {/* Switch between Payment Request & License Key */}
             <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-4">

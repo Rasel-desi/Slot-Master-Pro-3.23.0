@@ -232,7 +232,7 @@ export function SubscriptionAdminPanel({
   }, []);
 
   const loadAdminData = useCallback(async () => {
-    if (!isAdmin || isExtensionMode || !user) return;
+    if (!isAdmin || !user || !user.emailVerified) return;
     setLoadingAdmin(true);
     try {
       const [reqs, subs, keys] = await Promise.all([
@@ -252,11 +252,11 @@ export function SubscriptionAdminPanel({
     } finally {
       setLoadingAdmin(false);
     }
-  }, [isAdmin, isExtensionMode, user, syncPermDraftsFromSubs]);
+  }, [isAdmin, user, syncPermDraftsFromSubs]);
 
   // Real-time Firestore listeners so Admin receives new login, trial, and payment requests instantly
   useEffect(() => {
-    if (!isAdmin || isExtensionMode || !user) return;
+    if (!isAdmin || !user || !user.emailVerified) return;
     setLoadingAdmin(true);
     let settled = 0;
     const markSettled = () => {
@@ -1307,7 +1307,7 @@ export function SubscriptionAdminPanel({
         )}
 
         {/* Regular Subscriber Key Renewal Box */}
-        {!isAdmin && !isExtensionMode && user && (
+        {!isAdmin && user && user.emailVerified && (
           <form
             onSubmit={handleRedeemRenewalKey}
             className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
@@ -1356,22 +1356,22 @@ export function SubscriptionAdminPanel({
         )}
       </section>
 
-      {/* Admin Extension Mode Shortcut Card */}
-      {isAdmin && isExtensionMode && (
+      {/* Admin Extension Mode Shortcut Card (only when unlocked via Extension Pass without Firebase Auth) */}
+      {isAdmin && isExtensionMode && !user && (
         <section className="rounded-2xl border border-amber-500/35 bg-amber-500/[0.07] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
             <h3 className="text-sm font-bold text-amber-800 dark:text-amber-200 flex items-center gap-2">
               <LayoutDashboard className="h-4 w-4" />
               <span>
                 {lang === 'en'
-                  ? 'Full Admin Dashboard Runs on the Web Console'
-                  : 'সম্পূর্ণ অ্যাডমিন ড্যাশবোর্ড ওয়েব অ্যাপে পরিচালিত হয়'}
+                  ? 'Full Admin Dashboard Runs on the Web Console (or Sign In with Email)'
+                  : 'সম্পূর্ণ অ্যাডমিন ড্যাশবোর্ড ওয়েব অ্যাপে (অথবা ইমেইল লগইনে) পরিচালিত হয়'}
               </span>
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
               {lang === 'en'
-                ? 'To approve requests, generate license keys, edit packages, or grant Multi-Browser / Multi-Tab permissions, open the Web Admin Dashboard and sign in with your Admin Google account.'
-                : 'পেমেন্ট রিকোয়েস্ট অ্যাপ্রুভ, লাইসেন্স কী তৈরি, প্যাকেজ পরিবর্তন এবং মাল্টি-ব্রাউজার/মাল্টি-ট্যাব পারমিশন দিতে ওয়েব অ্যাডমিন ড্যাশবোর্ড খুলুন।'}
+                ? 'To approve requests, generate license keys, edit packages, or grant Multi-Browser / Multi-Tab permissions, open the Web Admin Dashboard or sign into the extension with your verified Admin email.'
+                : 'পেমেন্ট রিকোয়েস্ট অ্যাপ্রুভ, লাইসেন্স কী তৈরি, প্যাকেজ পরিবর্তন এবং মাল্টি-ব্রাউজার/মাল্টি-ট্যাব পারমিশন দিতে ওয়েব অ্যাডমিন ড্যাশবোর্ড খুলুন অথবা আপনার ভেরিফাইড অ্যাডমিন ইমেইল দিয়ে লগইন করুন।'}
             </p>
           </div>
           <a
@@ -1387,7 +1387,7 @@ export function SubscriptionAdminPanel({
       )}
 
       {/* Admin Full Management Workspace */}
-      {isAdmin && !isExtensionMode && user && (
+      {isAdmin && user && user.emailVerified && (
         <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1320] overflow-hidden shadow-xs">
           {/* Modern Executive Workspace Header & Segmented Navigation */}
           <div className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#09101C] px-5 pt-5 pb-4 space-y-4">
@@ -1962,6 +1962,91 @@ export function SubscriptionAdminPanel({
                         ))}
                     </div>
                   </div>
+                </div>
+              </div>
+
+              {/* Admin Complete Operations Guide Card */}
+              <div className="rounded-xl border border-slate-300/85 dark:border-slate-700/80 bg-slate-50/70 dark:bg-[#08101C] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-2.5">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                    <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                      {lang === 'en'
+                        ? 'Admin Complete Operations Guide (5-Step Control)'
+                        : 'অ্যাডমিন সম্পূর্ণ পরিচালনা গাইড (৫ ধাপে নিয়ন্ত্রণ)'}
+                    </h4>
+                  </div>
+                  <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    {lang === 'en'
+                      ? 'Applies live to Web & Chrome Extension users'
+                      : 'ওয়েব ও ক্রোম এক্সটেনশন — উভয় ইউজারের জন্য লাইভ কাজ করে'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-2.5 text-[11px]">
+                  {[
+                    {
+                      step: '১',
+                      tab: 'requests' as const,
+                      title: lang === 'en' ? 'Approve Requests' : 'রিকোয়েস্ট অনুমোদন',
+                      desc:
+                        lang === 'en'
+                          ? 'New web/extension signups, trials & payments arrive live. Approve in 1 click (sends email) or set custom minutes/hours/days trial.'
+                          : 'ওয়েব বা এক্সটেনশন থেকে নতুন লগইন, ট্রায়াল ও পেমেন্ট রিকোয়েস্ট লাইভ আসে। ১ ক্লিকে অনুমোদন (ইমেইলসহ) বা মিনিট/ঘণ্টা/দিনের ট্রায়াল দিন।',
+                    },
+                    {
+                      step: '২',
+                      tab: 'subscribers' as const,
+                      title: lang === 'en' ? 'Users & Limits' : 'ইউজার ও সীমা',
+                      desc:
+                        lang === 'en'
+                          ? 'Extend days, allow Multi-Browser / Multi-Tab quotas, reset PC binding, suspend, or delete any user.'
+                          : 'মেয়াদ বাড়ান, মাল্টি-ব্রাউজার ও মাল্টি-ট্যাব পারমিশন দিন, পিসি লক রিসেট করুন, স্থগিত বা ডিলিট করুন।',
+                    },
+                    {
+                      step: '৩',
+                      tab: 'keys' as const,
+                      title: lang === 'en' ? 'License Keys' : 'লাইসেন্স কী',
+                      desc:
+                        lang === 'en'
+                          ? 'Generate custom keys (paid or trial, optional email lock, browser/tab limits) and revoke unused keys anytime.'
+                          : 'কাস্টম মেয়াদ, ট্রায়াল বা ব্রাউজার/ট্যাব লিমিটসহ কী বানিয়ে কপি করে দিন অথবা বাতিল করুন।',
+                    },
+                    {
+                      step: '৪',
+                      tab: 'config' as const,
+                      title: lang === 'en' ? 'Packages & Banks' : 'প্যাকেজ ও ব্যাংক',
+                      desc:
+                        lang === 'en'
+                          ? 'Add/edit packages, update bKash/Nagad & multiple Bank accounts, and set WhatsApp & Android APK link.'
+                          : 'প্যাকেজ তৈরি/পরিবর্তন, বিকাশ/নগদ ও একাধিক ব্যাংক অ্যাকাউন্ট এড/ডিলিট এবং APK লিংক সেট করুন।',
+                    },
+                    {
+                      step: '৫',
+                      tab: 'config' as const,
+                      title: lang === 'en' ? 'Version Updates' : 'ভার্সন আপডেট',
+                      desc:
+                        lang === 'en'
+                          ? 'Publish +1 sequential version updates (0→1→2→3) to notify every panel and update version labels automatically.'
+                          : 'এক ক্লিকে পরবর্তী ভার্সন (+১) প্রকাশ করুন — প্রতিটি প্যানেলে নোটিফিকেশন যাবে ও ভার্সন বদলে যাবে।',
+                    },
+                  ].map((item) => (
+                    <button
+                      key={item.step}
+                      type="button"
+                      onClick={() => setAdminTab(item.tab)}
+                      className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] hover:border-emerald-500/50 p-3 text-left transition-colors cursor-pointer space-y-1"
+                    >
+                      <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-slate-100">
+                        <span className="inline-flex h-4 w-4 items-center justify-center rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[10px] font-extrabold">
+                          {item.step}
+                        </span>
+                        <span className="truncate">{item.title}</span>
+                      </div>
+                      <p className="text-[10.5px] leading-relaxed text-slate-600 dark:text-slate-400">
+                        {item.desc}
+                      </p>
+                    </button>
+                  ))}
                 </div>
               </div>
             </div>

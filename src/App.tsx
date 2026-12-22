@@ -305,7 +305,7 @@ export default function App() {
   const isExtMode = useMemo(() => isChromeExtension(), []);
   const [authReady, setAuthReady] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
-  const [isAdminUser, setIsAdminUser] = useState(false);
+  const [isFirebaseAdmin, setIsFirebaseAdmin] = useState(false);
   const [userSubscription, setUserSubscription] = useState<UserSubscriptionRecord | null>(null);
   const [subConfig, setSubConfig] = useState<SubscriptionAppConfig>(DEFAULT_SUBSCRIPTION_CONFIG);
   const [extPassInfo, setExtPassInfo] = useState<VerifiedExtPassInfo | null>(() =>
@@ -318,6 +318,10 @@ export default function App() {
   const browserDeviceId = useMemo(() => getOrCreateBrowserDeviceId(), []);
   const browserDeviceLabel = useMemo(() => getBrowserDeviceLabel(), []);
   const tabSessionId = useMemo(() => getOrCreateTabSessionId(), []);
+  const [accessClockMs, setAccessClockMs] = useState<number>(() => Date.now());
+  const isAdminUser =
+    isFirebaseAdmin ||
+    Boolean(isExtMode && extPassInfo?.role === 'admin' && extPassInfo.expiresAtMs > accessClockMs);
   const effectiveQuotas = useMemo(
     () => getEffectiveQuotas(userSubscription, isAdminUser, extPassInfo),
     [userSubscription, isAdminUser, extPassInfo]
@@ -328,7 +332,6 @@ export default function App() {
   isAdminUserRef.current = isAdminUser;
   const initialAdminRoutedRef = useRef(false);
   const autoRequestedUidRef = useRef<string | null>(null);
-  const [accessClockMs, setAccessClockMs] = useState<number>(() => Date.now());
   const [adminPendingRequestCount, setAdminPendingRequestCount] = useState(0);
 
   const initialExtUi = useMemo(() => loadExtUiState(), []);
@@ -3167,29 +3170,24 @@ export default function App() {
     </div>
   );
 
-  // ---- Subscription Access & Firebase Auth Lifecycle ----
+  // ---- Subscription Access & Firebase Auth Lifecycle (Unified for Web & Chrome Extension) ----
   useEffect(() => {
     if (isExtMode) {
       const stored = loadStoredExtPass();
       setExtPassInfo(stored);
-      setIsAdminUser(stored?.role === 'admin');
-      setAuthReady(true);
       if (stored?.token) {
         void verifyExtensionAccessPass(stored.token)
           .then((verified) => {
             setExtPassInfo(verified);
-            setIsAdminUser(verified.role === 'admin');
           })
           .catch((err) => {
             const msg = err instanceof Error ? err.message : '';
             if (msg.includes('invalid') || msg.includes('expired') || msg.includes('revoked')) {
               clearStoredExtPass();
               setExtPassInfo(null);
-              setIsAdminUser(false);
             }
           });
       }
-      return;
     }
 
     let unsubSubDoc: (() => void) | null = null;
@@ -3210,7 +3208,7 @@ export default function App() {
       }
       setAuthUser(nextUser);
       if (!nextUser) {
-        setIsAdminUser(false);
+        setIsFirebaseAdmin(false);
         setUserSubscription(null);
         setAdminPendingRequestCount(0);
         initialAdminRoutedRef.current = false;
@@ -3219,10 +3217,19 @@ export default function App() {
         return;
       }
 
+      // Firestore rules strictly require verified email; pause Firestore reads until user verifies email
+      if (!nextUser.emailVerified) {
+        setIsFirebaseAdmin(false);
+        setUserSubscription(null);
+        setAdminPendingRequestCount(0);
+        setAuthReady(true);
+        return;
+      }
+
       setAuthReady(false);
       void Promise.all([checkIsAdminUser(nextUser), fetchSubscriptionConfig()])
         .then(([adminFlag, cfg]) => {
-          setIsAdminUser(adminFlag);
+          setIsFirebaseAdmin(adminFlag);
           setSubConfig(cfg);
           unsubCfgDoc = subscribeSubscriptionConfig((liveCfg) => {
             setSubConfig(liveCfg);
@@ -3231,7 +3238,7 @@ export default function App() {
             typeof window !== 'undefined' &&
             new URLSearchParams(window.location.search).get('action') === 'update';
           if (adminFlag) {
-            if (!initialAdminRoutedRef.current && !isUpdateParam) {
+            if (!initialAdminRoutedRef.current && !isUpdateParam && !isExtMode) {
               initialAdminRoutedRef.current = true;
               setActiveTab('subscription');
             }
@@ -3271,10 +3278,15 @@ export default function App() {
     };
   }, [isExtMode, subRefreshNonce]);
 
+  const hasVerifiedAuthUser = Boolean(authUser && authUser.emailVerified);
+  const hasValidExtPass = Boolean(isExtMode && extPassInfo && extPassInfo.expiresAtMs > accessClockMs);
+
   // Live expiry ticker so timed trials (minutes/hours/days) automatically lock the exact second they expire
   useEffect(() => {
     if (isAdminUser) return;
-    const expiryMs = isExtMode ? extPassInfo?.expiresAtMs || 0 : userSubscription?.expiresAtMs || 0;
+    const expiryMs = hasVerifiedAuthUser
+      ? userSubscription?.expiresAtMs || extPassInfo?.expiresAtMs || 0
+      : extPassInfo?.expiresAtMs || 0;
     if (!expiryMs) return;
     const remaining = expiryMs - Date.now();
     if (remaining <= 0) {
@@ -3286,11 +3298,11 @@ export default function App() {
       setAccessClockMs(Date.now());
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [isAdminUser, isExtMode, extPassInfo?.expiresAtMs, userSubscription?.expiresAtMs]);
+  }, [isAdminUser, hasVerifiedAuthUser, extPassInfo?.expiresAtMs, userSubscription?.expiresAtMs]);
 
-  // Automatically register a pending Admin approval request whenever a non-admin user signs in without active access
+  // Automatically register a pending Admin approval request whenever a verified non-admin user signs in (Web OR Extension) without active access
   useEffect(() => {
-    if (isExtMode || !authReady || !authUser || isAdminUser) return;
+    if (!authReady || !authUser || !authUser.emailVerified || isAdminUser || hasValidExtPass) return;
     if (isSubscriptionCurrentlyActive(userSubscription, accessClockMs)) return;
     if (userSubscription?.status === 'suspended') return;
     if (autoRequestedUidRef.current === authUser.uid) return;
@@ -3301,32 +3313,35 @@ export default function App() {
         autoRequestedUidRef.current = null;
       }
     });
-  }, [isExtMode, authReady, authUser, isAdminUser, userSubscription, accessClockMs]);
+  }, [authReady, authUser, isAdminUser, hasValidExtPass, userSubscription, accessClockMs]);
 
   const hasSubscriptionAccess = useMemo(() => {
-    if (isExtMode) {
-      return Boolean(extPassInfo && extPassInfo.expiresAtMs > accessClockMs);
-    }
-    if (!authUser) return false;
+    if (hasValidExtPass) return true;
+    if (!hasVerifiedAuthUser) return false;
     if (isAdminUser) return true;
     // STRICT: Every non-admin account MUST have an active Admin-approved subscription or active Trial
     return isSubscriptionCurrentlyActive(userSubscription, accessClockMs);
-  }, [isExtMode, extPassInfo, authUser, isAdminUser, userSubscription, accessClockMs]);
+  }, [hasValidExtPass, hasVerifiedAuthUser, isAdminUser, userSubscription, accessClockMs]);
+
+  const activeIdentityUid = hasVerifiedAuthUser ? authUser!.uid : extPassInfo?.uid || '';
+  const activeIdentityEmail = hasVerifiedAuthUser
+    ? authUser!.email || userSubscription?.email || ''
+    : extPassInfo?.email || '';
 
   const handleGlobalSignOut = useCallback(() => {
-    const activeUid = isExtMode ? extPassInfo?.uid || '' : authUser?.uid || '';
-    if (activeUid) {
-      releaseActiveSessionLease(activeUid, tabSessionId);
+    if (activeIdentityUid) {
+      releaseActiveSessionLease(activeIdentityUid, tabSessionId);
     }
     setSessionBlock(null);
     if (isExtMode) {
       clearStoredExtPass();
       setExtPassInfo(null);
-      setIsAdminUser(false);
-    } else {
+    }
+    if (auth.currentUser) {
       void signOutUser();
     }
-  }, [isExtMode, extPassInfo?.uid, authUser?.uid, tabSessionId]);
+    setIsFirebaseAdmin(false);
+  }, [activeIdentityUid, isExtMode, tabSessionId]);
 
   // ---- 1-PC / 1-Browser / 1-Tab Session Enforcement (Non-Admin Subscribers) ----
   useEffect(() => {
@@ -3337,14 +3352,14 @@ export default function App() {
       return;
     }
 
-    const sessionUid = isExtMode ? extPassInfo?.uid || '' : authUser?.uid || '';
+    const sessionUid = activeIdentityUid;
     if (!sessionUid) return;
 
     let cancelled = false;
     let localTabBlocked = false;
 
-    // 1. Web Firestore one-time device binding & immediate cross-PC/browser check
-    if (!isExtMode && authUser && userSubscription && !effectiveQuotas.allowMultiBrowser) {
+    // 1. Firestore one-time device binding & immediate cross-PC/browser check (when signed in with Firebase Auth)
+    if (hasVerifiedAuthUser && authUser && userSubscription && !effectiveQuotas.allowMultiBrowser) {
       if (!userSubscription.boundDeviceId) {
         void bindFirstDeviceToSubscription(authUser.uid, browserDeviceId, browserDeviceLabel);
       } else if (userSubscription.boundDeviceId !== browserDeviceId) {
@@ -3390,8 +3405,8 @@ export default function App() {
     const runServerClaim = async () => {
       try {
         const res = await claimActiveSessionLease({
-          user: isExtMode ? null : authUser,
-          passToken: isExtMode ? extPassInfo?.token || null : null,
+          user: hasVerifiedAuthUser ? authUser : null,
+          passToken: !hasVerifiedAuthUser && isExtMode ? extPassInfo?.token || null : null,
           deviceId: browserDeviceId,
           deviceLabel: browserDeviceLabel,
           tabSessionId,
@@ -3412,10 +3427,9 @@ export default function App() {
               activeTabs: res.activeTabs,
               maxTabs: res.maxTabs ?? effectiveQuotas.maxTabs,
             });
-          } else if (res.code === 'PASS_INVALID' && isExtMode) {
+          } else if (res.code === 'PASS_INVALID' && isExtMode && !hasVerifiedAuthUser) {
             clearStoredExtPass();
             setExtPassInfo(null);
-            setIsAdminUser(false);
           }
           return;
         }
@@ -3423,6 +3437,7 @@ export default function App() {
         // Sync live Admin quota overrides back to Extension Pass state if changed
         if (
           isExtMode &&
+          !hasVerifiedAuthUser &&
           extPassInfo &&
           (res.maxBrowsers !== undefined || res.maxTabs !== undefined)
         ) {
@@ -3453,7 +3468,7 @@ export default function App() {
         if (!localTabBlocked) {
           // Only clear if Firestore device binding also allows this browser
           const blockedByFirestoreBind =
-            !isExtMode &&
+            hasVerifiedAuthUser &&
             Boolean(userSubscription?.boundDeviceId) &&
             userSubscription?.boundDeviceId !== browserDeviceId &&
             !effectiveQuotas.allowMultiBrowser;
@@ -3490,6 +3505,7 @@ export default function App() {
       releaseActiveSessionLease(sessionUid, tabSessionId);
     };
   }, [
+    activeIdentityUid,
     authUser,
     browserDeviceId,
     browserDeviceLabel,
@@ -3499,6 +3515,7 @@ export default function App() {
     extPassInfo?.token,
     extPassInfo?.uid,
     hasSubscriptionAccess,
+    hasVerifiedAuthUser,
     isAdminUser,
     isExtMode,
     mobileSenderMode,
@@ -3613,7 +3630,6 @@ export default function App() {
           onRefreshStatus={() => setSubRefreshNonce((n) => n + 1)}
           onExtPassVerified={(verified) => {
             setExtPassInfo(verified);
-            setIsAdminUser(verified.role === 'admin');
           }}
         />
       </Suspense>
@@ -3621,22 +3637,18 @@ export default function App() {
   }
 
   if (sessionBlock && !isAdminUser) {
-    const activeUid = isExtMode ? extPassInfo?.uid || '' : authUser?.uid || '';
-    const activeEmail = isExtMode
-      ? extPassInfo?.email || ''
-      : authUser?.email || userSubscription?.email || '';
     return (
       <SessionLimitOverlay
         lang={lang}
         appVersion={activeAppVersion}
         block={sessionBlock}
-        userEmail={activeEmail}
+        userEmail={activeIdentityEmail}
         whatsappNumber={subConfig.whatsappNumber}
         onTakeOverTab={() => {
           localTabGuardRef.current?.claimTakeover();
           void claimActiveSessionLease({
-            user: isExtMode ? null : authUser,
-            passToken: isExtMode ? extPassInfo?.token || null : null,
+            user: hasVerifiedAuthUser ? authUser : null,
+            passToken: !hasVerifiedAuthUser && isExtMode ? extPassInfo?.token || null : null,
             deviceId: browserDeviceId,
             deviceLabel: browserDeviceLabel,
             tabSessionId,
@@ -3669,19 +3681,7 @@ export default function App() {
           setSubRefreshNonce((n) => n + 1);
           setSessionCheckNonce((n) => n + 1);
         }}
-        onSignOut={() => {
-          if (activeUid) {
-            releaseActiveSessionLease(activeUid, tabSessionId);
-          }
-          setSessionBlock(null);
-          if (isExtMode) {
-            clearStoredExtPass();
-            setExtPassInfo(null);
-            setIsAdminUser(false);
-          } else {
-            void signOutUser();
-          }
-        }}
+        onSignOut={handleGlobalSignOut}
       />
     );
   }
@@ -3705,7 +3705,7 @@ export default function App() {
         isAdmin={isAdminUser}
         isExtensionMode={isExtMode}
         pendingRequestCount={adminPendingRequestCount}
-        userEmail={isExtMode ? extPassInfo?.email || '' : authUser?.email || ''}
+        userEmail={activeIdentityEmail}
         onSignOut={handleGlobalSignOut}
         onOpenExtensionUpdater={() => {
           setActiveTab('settings');
@@ -3823,7 +3823,6 @@ export default function App() {
               onRefreshStatus={() => setSubRefreshNonce((n) => n + 1)}
               onClearExtPass={() => {
                 setExtPassInfo(null);
-                setIsAdminUser(false);
               }}
               onLog={(level, en, bn) => addLog(level, en, bn)}
             />
@@ -4195,7 +4194,6 @@ export default function App() {
                   onRefreshStatus={() => setSubRefreshNonce((n) => n + 1)}
                   onClearExtPass={() => {
                     setExtPassInfo(null);
-                    setIsAdminUser(false);
                   }}
                   onLog={(level, en, bn) => addLog(level, en, bn)}
                 />
