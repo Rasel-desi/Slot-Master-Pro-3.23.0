@@ -72,16 +72,8 @@ const EncryptedBackupModal = lazy(() =>
 const SettingsPanel = lazy(() =>
   import('./components/SettingsPanel').then((m) => ({default: m.SettingsPanel}))
 );
-const SubscriptionAdminPanel = lazy(() =>
-  import('./components/SubscriptionAdminPanel').then((m) => ({
-    default: m.SubscriptionAdminPanel,
-  }))
-);
-const SubscriptionGate = lazy(() =>
-  import('./components/SubscriptionGate').then((m) => ({
-    default: m.SubscriptionGate,
-  }))
-);
+import {SubscriptionAdminPanel} from './components/SubscriptionAdminPanel';
+import {SubscriptionGate} from './components/SubscriptionGate';
 import {COPY} from './data/i18n';
 import {
   createDefaultProfile,
