@@ -1,6 +1,6 @@
 import {AlertTriangle, Cloud, CloudOff, CloudUpload, Copy, Crop, Download, Eye, EyeOff, FileText, FileUp, FolderUp, Loader2, LogIn, Pencil, Plus, Printer, RefreshCw, Search, Send, Share2, ShieldCheck, Smartphone, Tag, Trash2, CheckCircle2, AlertCircle, CalendarDays, Upload, User, Wallet, X, Zap} from 'lucide-react';
 import {COPY} from '../data/i18n';
-import {createDefaultProfile, DEFAULT_AVAILABLE_DATES, DEMO_PROFILE_ID, INDIAN_VISA_PRESETS, IVAC_MISSIONS, PAYMENT_PROVIDERS, VISA_CATEGORIES} from '../data/ivacCatalog';
+import {createDefaultProfile, DEFAULT_AVAILABLE_DATES, DEMO_PROFILE_ID, IVAC_MISSIONS, PAYMENT_PROVIDERS, VISA_CATEGORIES} from '../data/ivacCatalog';
 import type {Language, LiveOtpTimerState, PaymentProvider, ProfilePriorityTag, ProfileSettings, RoundRobinState, VaultCredential, WebfileSlot} from '../types';
 import {formatBytes, savePdfFile, getPdfFile, deletePdfFile} from '../utils/pdfStore';
 import {computeBlobSha256, extractApplicantFromPdf, matchProfileFieldsFromApplicant, normalizeDateToIso, normalizeEmailForMatch, normalizeMobileForMatch, prewarmPdfWorker, validateAdditionalPdfContactMatch} from '../utils/pdfExtractor';
@@ -134,8 +134,6 @@ export function ProfilesManager({
   const [extractingBySlot, setExtractingBySlot] = useState<Record<string, boolean>>({});
   const [extractErrorBySlot, setExtractErrorBySlot] = useState<Record<string, string | null>>({});
   const [pdfNotice, setPdfNotice] = useState<{kind: 'warn' | 'error' | 'info'; text: string} | null>(null);
-  const [selectedPresetId, setSelectedPresetId] = useState<string>(INDIAN_VISA_PRESETS[0]?.id || '');
-  const [presetFeedback, setPresetFeedback] = useState<string | null>(null);
   const [previewPdf, setPreviewPdf] = useState<{
     fileId: string;
     fileName: string;
@@ -167,13 +165,18 @@ export function ProfilesManager({
     () => profiles.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID),
     [profiles]
   );
-  const firstRealProfile = realProfiles[0] || profiles[0];
   const isDemoActive = Boolean(activeProfile.isDemo || activeProfile.id === DEMO_PROFILE_ID);
 
+  useEffect(() => {
+    if (realProfiles.length > 0 && isDemoActive) {
+      onSelectProfile(realProfiles[0].id);
+    }
+  }, [realProfiles, isDemoActive, onSelectProfile]);
+
   const activeDuplicateConflicts = useMemo(() => {
-    const map = findDuplicateProfileIdentifiers(profiles);
+    const map = findDuplicateProfileIdentifiers(realProfiles);
     return map[activeProfile.id] || [];
-  }, [profiles, activeProfile.id]);
+  }, [realProfiles, activeProfile.id]);
 
   const activeIdentityMismatches = useMemo(
     () => (isDemoActive ? [] : findProfileIdentityMismatches(activeProfile)),
@@ -182,23 +185,23 @@ export function ProfilesManager({
 
   const tagCounts = useMemo(() => {
     const counts: Record<'all' | ProfilePriorityTag, number> = {
-      all: profiles.length,
+      all: realProfiles.length,
       urgent: 0,
       medical: 0,
       family: 0,
       tourist: 0,
       normal: 0,
     };
-    for (const p of profiles) {
+    for (const p of realProfiles) {
       const tag = resolveProfilePriorityTag(p);
       counts[tag] += 1;
     }
     return counts;
-  }, [profiles]);
+  }, [realProfiles]);
 
   const filteredProfiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const list = profiles.filter((p) => {
+    const list = realProfiles.filter((p) => {
       if (tagFilter !== 'all' && resolveProfilePriorityTag(p) !== tagFilter) {
         return false;
       }
@@ -224,14 +227,11 @@ export function ProfilesManager({
 
     if (!sortUrgentFirst) return list;
     return [...list].sort((a, b) => {
-      const aDemo = a.isDemo || a.id === DEMO_PROFILE_ID ? 1 : 0;
-      const bDemo = b.isDemo || b.id === DEMO_PROFILE_ID ? 1 : 0;
-      if (aDemo !== bDemo) return aDemo - bDemo;
       const aOrd = PRIORITY_TAG_META[resolveProfilePriorityTag(a)].order;
       const bOrd = PRIORITY_TAG_META[resolveProfilePriorityTag(b)].order;
       return aOrd - bOrd;
     });
-  }, [profiles, searchQuery, tagFilter, sortUrgentFirst]);
+  }, [realProfiles, searchQuery, tagFilter, sortUrgentFirst]);
 
   const selectedMission =
     IVAC_MISSIONS.find((m) => m.id === activeProfile.missionId) || IVAC_MISSIONS[0];
@@ -252,73 +252,6 @@ export function ProfilesManager({
       'info',
       `Mission set to ${mission.nameEn} (${mission.centers[0]?.nameEn}).`,
       `মিশন সেট করা হয়েছে: ${mission.nameBn} (${mission.centers[0]?.nameBn})।`
-    );
-  };
-
-  const activeHasUploadedPdf = useMemo(
-    () => activeProfile.webfiles.some((w) => Boolean(w.fileName || w.fileId)),
-    [activeProfile.webfiles]
-  );
-
-  const demoSandboxProfile = useMemo(
-    () => profiles.find((p) => p.isDemo || p.id === DEMO_PROFILE_ID) || null,
-    [profiles]
-  );
-
-  const handleApplyVisaPreset = (presetId: string, targetDemo = false) => {
-    const preset = INDIAN_VISA_PRESETS.find((item) => item.id === presetId);
-    if (!preset) return;
-    const target = targetDemo && demoSandboxProfile ? demoSandboxProfile : activeProfile;
-    const isTargetDemo = Boolean(target.isDemo || target.id === DEMO_PROFILE_ID);
-    const mission = IVAC_MISSIONS.find((m) => m.id === preset.missionId);
-    const center = mission?.centers.find((c) => c.id === preset.centerId);
-    const visa = VISA_CATEGORIES.find((v) => v.id === preset.visaCategory);
-
-    const updatedBase: ProfileSettings = {
-      ...target,
-      applicantName: preset.applicantName,
-      dateOfBirth: preset.dateOfBirth,
-      email: preset.email,
-      phone: preset.phone,
-      portalUserNote: `BGDR: ${preset.bgdrNo} | Passport: ${preset.passportNo}`,
-      missionId: preset.missionId,
-      centerId: preset.centerId,
-      visaCategory: preset.visaCategory,
-      paymentProvider: preset.paymentProvider,
-      preferredDates: [...preset.preferredDates],
-      retryIntervalSec: preset.retryIntervalSec,
-      extractedApplicant: {
-        sourceSlotIndex: 0,
-        sourceFileName: `${preset.bgdrNo}.pdf (Preset)`,
-        fullName: preset.applicantName,
-        bgdrNo: preset.bgdrNo,
-        mobileNo: preset.phone,
-        email: preset.email,
-        passportNo: preset.passportNo,
-        dateOfBirth: preset.dateOfBirth,
-        missionName: mission?.nameEn || preset.missionId,
-        centerName: center?.nameEn || preset.centerId,
-        visaCategory: visa?.nameEn || preset.visaCategory,
-        photoDataUrl: target.extractedApplicant?.photoDataUrl || null,
-        extractedAt: new Date().toISOString(),
-      },
-    };
-
-    const finalProfile = isTargetDemo ? updatedBase : syncProfileLabel(updatedBase);
-    onUpdateProfile(finalProfile);
-    if (targetDemo && demoSandboxProfile) {
-      onSelectProfile(demoSandboxProfile.id);
-    }
-
-    const feedbackText =
-      lang === 'en'
-        ? `Loaded preset "${preset.nameEn}" (${preset.applicantName}) into ${isTargetDemo ? 'Demo Sandbox' : finalProfile.label}.`
-        : `"${preset.nameBn}" (${preset.applicantName}) প্রিসেট ${isTargetDemo ? 'ডেমো স্যান্ডবক্সে' : finalProfile.label + '-এ'} লোড হয়েছে।`;
-    setPresetFeedback(feedbackText);
-    onLog(
-      'success',
-      `Quick-fill preset applied: ${preset.nameEn} (${preset.bgdrNo}).`,
-      `কুইক-ফিল প্রিসেট লোড হয়েছে: ${preset.nameBn} (${preset.bgdrNo})।`
     );
   };
 
@@ -1165,7 +1098,42 @@ export function ProfilesManager({
 
       {cloudSync && <CloudProfileSyncBar lang={lang} sync={cloudSync} />}
 
-      {/* Main Split: Profile List + Editor */}
+      {/* Main Split: Profile List + Editor (or Empty State when no real profiles exist) */}
+      {realProfiles.length === 0 ? (
+        <section className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-6 py-12 text-center space-y-4">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl border border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+            <User className="h-6 w-6" />
+          </div>
+          <div className="space-y-1.5 max-w-md mx-auto">
+            <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+              {lang === 'en' ? 'No applicant profiles yet' : 'এখনো কোনো প্রোফাইল যোগ করা হয়নি'}
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              {lang === 'en'
+                ? 'Start clean by creating a real applicant profile or dropping IVAC webfile PDFs in bulk. For testing, use the dedicated Demo Test menu.'
+                : 'আসল আবেদনকারীর প্রোফাইল তৈরি করুন অথবা একসাথে অনেকগুলো IVAC PDF ড্রপ করে শুরু করুন। টেস্টিংয়ের জন্য আলাদা "ডেমো টেস্ট" মেনু ব্যবহার করুন।'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={onAddProfile}
+              className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-4 py-2 text-xs font-bold text-white dark:text-slate-950 shadow-xs transition-colors cursor-pointer"
+            >
+              <Plus className="h-4 w-4" />
+              <span>{t.addProfile}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setBulkPdfOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/45 bg-cyan-500/12 hover:bg-cyan-500/20 px-4 py-2 text-xs font-bold text-cyan-800 dark:text-cyan-200 transition-colors cursor-pointer"
+            >
+              <FolderUp className="h-4 w-4" />
+              <span>{lang === 'en' ? 'Bulk Drop PDFs' : 'বাল্ক PDF ড্রপ'}</span>
+            </button>
+          </div>
+        </section>
+      ) : (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left: Searchable Unlimited Profiles List */}
         <aside className="lg:col-span-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] overflow-hidden">
@@ -1225,7 +1193,7 @@ export function ProfilesManager({
             </div>
             <div className="mt-1.5 flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-slate-400 px-0.5">
               <span>
-                {filteredProfiles.length}/{profiles.length}{' '}
+                {filteredProfiles.length}/{realProfiles.length}{' '}
                 {lang === 'en' ? 'profiles' : 'টি প্রোফাইল'}
               </span>
               <button
@@ -1630,13 +1598,7 @@ export function ProfilesManager({
               </div>
                 );
 
-                return isDemoRow ? (
-                  <div key={p.id} className="p-3 bg-violet-50/25 dark:bg-violet-950/10">
-                    {rowContent}
-                  </div>
-                ) : (
-                  <div key={p.id}>{rowContent}</div>
-                );
+                return <div key={p.id}>{rowContent}</div>;
               })
             )}
           </div>
@@ -1644,34 +1606,6 @@ export function ProfilesManager({
 
         {/* Right: Active Profile Settings + 4 PDFs */}
         <div className="lg:col-span-8 space-y-6">
-          {isDemoActive && (
-            <div className="rounded-xl border-2 border-violet-500/50 dark:border-violet-400/45 bg-violet-500/10 p-4 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-start gap-2.5 min-w-0">
-                <ShieldCheck className="h-5 w-5 text-violet-600 dark:text-violet-400 shrink-0 mt-0.5" />
-                <div className="text-xs text-violet-950 dark:text-violet-100 space-y-0.5">
-                  <div className="font-bold">
-                    {lang === 'en'
-                      ? 'Isolated Demo Test Profile (Sandbox)'
-                      : 'আলাদা ডেমো টেস্ট প্রোফাইল (স্যান্ডবক্স)'}
-                  </div>
-                  <p className="text-violet-800 dark:text-violet-300 leading-relaxed">
-                    {lang === 'en'
-                      ? 'All demo tests (Date Demo Check, Test OTP, Test Slot, Test Payment) run exclusively here so your real date-hit PDF profiles stay 100% unchanged. Upload real PDFs in your real profile instead.'
-                      : 'সব ধরনের ডেমো টেস্ট (ডেট ডেমো চেক, OTP টেস্ট, স্লট টেস্ট, পেমেন্ট টেস্ট) শুধুমাত্র এই ডেমো প্রোফাইলে চলবে। ডেট হিট করার জন্য আসল PDF আপনার আসল প্রোফাইলে আপলোড করুন।'}
-                  </p>
-                </div>
-              </div>
-              {firstRealProfile && firstRealProfile.id !== activeProfile.id && (
-                <button
-                  type="button"
-                  onClick={() => onSelectProfile(firstRealProfile.id)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-3.5 py-2 text-xs font-bold text-white dark:text-slate-950 cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <span>{lang === 'en' ? 'Switch to Real Profile' : 'আসল প্রোফাইলে যান'}</span>
-                </button>
-              )}
-            </div>
-          )}
 
           {/* Prominent Downloaded Payment Slip Bar on Active Profile */}
           {activeProfile.lastConfirmed && (
@@ -1750,92 +1684,6 @@ export function ProfilesManager({
                   <span className="truncate max-w-[260px]">{activeProfile.label || (lang === 'en' ? 'Untitled' : 'নামহীন')}</span>
                 </span>
               </div>
-            </div>
-
-            {/* Quick-Fill Indian Visa Application Preset Selector */}
-            <div className="rounded-xl border border-cyan-500/35 bg-cyan-50/55 dark:bg-cyan-950/20 p-3 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-cyan-900 dark:text-cyan-200">
-                  <Zap className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" />
-                  <span>
-                    {lang === 'en'
-                      ? 'Quick-Fill Indian Visa Preset (Fast Testing)'
-                      : 'কুইক-ফিল ইন্ডিয়ান ভিসা প্রিসেট (দ্রুত টেস্টিং)'}
-                  </span>
-                </div>
-                <span className="text-[10px] font-mono text-cyan-700 dark:text-cyan-300/80">
-                  {INDIAN_VISA_PRESETS.length} {lang === 'en' ? 'presets' : 'টি প্রিসেট'}
-                </span>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <select
-                  value={selectedPresetId}
-                  onChange={(e) => {
-                    setSelectedPresetId(e.target.value);
-                    setPresetFeedback(null);
-                  }}
-                  aria-label={lang === 'en' ? 'Select Indian Visa quick-fill preset' : 'ইন্ডিয়ান ভিসা প্রিসেট নির্বাচন করুন'}
-                  className="flex-1 min-w-[210px] rounded-lg border border-cyan-500/40 dark:border-cyan-500/35 bg-white dark:bg-[#070E17] px-3 py-1.5 text-xs font-medium text-slate-900 dark:text-slate-100 focus:border-cyan-500 focus:outline-none"
-                >
-                  {INDIAN_VISA_PRESETS.map((preset) => (
-                    <option key={preset.id} value={preset.id}>
-                      {lang === 'en'
-                        ? `${preset.nameEn} — ${preset.applicantName} (${preset.bgdrNo})`
-                        : `${preset.nameBn} — ${preset.applicantName} (${preset.bgdrNo})`}
-                    </option>
-                  ))}
-                </select>
-
-                <button
-                  type="button"
-                  onClick={() => handleApplyVisaPreset(selectedPresetId, false)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 dark:bg-cyan-500 dark:hover:bg-cyan-400 px-3 py-1.5 text-xs font-bold text-white dark:text-slate-950 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <Zap className="h-3.5 w-3.5 shrink-0" />
-                  <span>
-                    {lang === 'en' ? 'Quick Fill' : 'কুইক ফিল'}
-                  </span>
-                </button>
-
-                {!isDemoActive && activeHasUploadedPdf && demoSandboxProfile && (
-                  <button
-                    type="button"
-                    onClick={() => handleApplyVisaPreset(selectedPresetId, true)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/45 bg-violet-500/12 hover:bg-violet-500/20 px-2.5 py-1.5 text-xs font-semibold text-violet-700 dark:text-violet-300 transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-                    <span>
-                      {lang === 'en' ? 'Load in Demo Profile' : 'ডেমো প্রোফাইলে লোড'}
-                    </span>
-                  </button>
-                )}
-              </div>
-
-              {!isDemoActive && activeHasUploadedPdf && (
-                <p className="text-[11px] text-amber-700 dark:text-amber-300">
-                  {lang === 'en'
-                    ? 'Note: This profile already has uploaded PDFs. Use "Load in Demo Profile" to keep your date-hit profile untouched.'
-                    : 'নোট: এই প্রোফাইলে ইতিমধ্যেই PDF আপলোড করা আছে। আসল ডেট-হিট প্রোফাইল অপরিবর্তিত রাখতে "ডেমো প্রোফাইলে লোড" ব্যবহার করুন।'}
-                </p>
-              )}
-
-              {presetFeedback && (
-                <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800 dark:text-emerald-200">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                    <span className="truncate">{presetFeedback}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setPresetFeedback(null)}
-                    aria-label="Dismiss preset notice"
-                    className="p-0.5 hover:opacity-75 cursor-pointer shrink-0"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
-              )}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#070F1A]/80 px-3 py-2">
@@ -2994,6 +2842,7 @@ export function ProfilesManager({
           </section>
         </div>
       </div>
+      )}
 
       <PdfPreviewModal
         open={Boolean(previewPdf)}
@@ -3019,7 +2868,7 @@ export function ProfilesManager({
       <BulkPdfImportModal
         open={bulkPdfOpen}
         lang={lang}
-        existingProfiles={profiles}
+        existingProfiles={realProfiles}
         onClose={() => setBulkPdfOpen(false)}
         onCommitProfiles={onBulkCreateOrMergeProfiles}
         onLog={onLog}

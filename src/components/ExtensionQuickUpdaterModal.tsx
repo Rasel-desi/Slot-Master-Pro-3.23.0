@@ -15,6 +15,7 @@ import {
 import type {Language, ProfileSettings} from '../types';
 import {
   checkExtensionUpdate,
+  ExtensionUpdateFetchError,
   fetchLatestExtensionZipBlob,
   isDirectFolderUpdateSupported,
   loadRememberedExtensionDir,
@@ -24,8 +25,10 @@ import {
 } from '../utils/extUpdater';
 import {
   getInstalledExtensionBuildId,
+  getPublicOrigin,
   isChromeExtension,
   openChromeExtensionsPage,
+  openSafeExternalUrl,
   reloadChromeExtension,
   requestExtSyncLiveRules,
 } from '../utils/extRuntime';
@@ -62,6 +65,7 @@ export function ExtensionQuickUpdaterModal({
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [progress, setProgress] = useState<DirectUpdateProgress | null>(null);
   const [rememberedFolder, setRememberedFolder] = useState<string | null>(null);
+  const [needsPortalSession, setNeedsPortalSession] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{
     kind: 'success' | 'error' | 'info';
     text: string;
@@ -81,6 +85,7 @@ export function ExtensionQuickUpdaterModal({
     if (!open) return;
     let active = true;
     setStatusMsg(null);
+    setNeedsPortalSession(false);
     loadRememberedExtensionDir().then((h) => {
       if (active && h?.name) setRememberedFolder(h.name);
     });
@@ -89,6 +94,7 @@ export function ExtensionQuickUpdaterModal({
       .then((info) => {
         if (!active) return;
         setUpdateInfo(info);
+        setNeedsPortalSession(Boolean(info.authRequired));
         onUpdateInfoChange?.(info);
       })
       .finally(() => {
@@ -107,15 +113,19 @@ export function ExtensionQuickUpdaterModal({
     try {
       const info = await checkExtensionUpdate();
       setUpdateInfo(info);
+      setNeedsPortalSession(Boolean(info.authRequired));
       onUpdateInfoChange?.(info);
       if (!info.ok) {
         setStatusMsg({
           kind: 'error',
-          text:
-            info.error ||
-            (lang === 'en'
-              ? 'Could not reach update server. Check internet connection.'
-              : 'আপডেট সার্ভারের সাথে সংযোগ করা যায়নি। ইন্টারনেট সংযোগ যাচাই করুন।'),
+          text: info.authRequired
+            ? lang === 'en'
+              ? 'Chrome needs an active Web Portal session before fetching updates. Click "Open Web Portal" below, wait 2 seconds, then retry.'
+              : 'আপডেট আনতে Chrome-এ ওয়েব পোর্টাল সেশন চালু থাকা দরকার। নিচের "ওয়েব পোর্টাল খুলুন" বাটনে ক্লিক করে ২ সেকেন্ড পর আবার চেষ্টা করুন।'
+            : info.error ||
+              (lang === 'en'
+                ? 'Could not reach update server. Check internet connection.'
+                : 'আপডেট সার্ভারের সাথে সংযোগ করা যায়নি। ইন্টারনেট সংযোগ যাচাই করুন।'),
         });
       } else if (info.updateAvailable) {
         setStatusMsg({
@@ -202,6 +212,13 @@ export function ExtensionQuickUpdaterModal({
               : 'ফোল্ডার বাছাই বাতিল করা হয়েছে।',
         });
       } else {
+        const isAuthOrFetchErr =
+          (err instanceof ExtensionUpdateFetchError &&
+            (err.code === 'PREVIEW_AUTH_REQUIRED' || err.code === 'NETWORK_ERROR')) ||
+          (err instanceof Error && /failed to fetch/i.test(err.message));
+        if (isAuthOrFetchErr) {
+          setNeedsPortalSession(true);
+        }
         const msg =
           err instanceof Error
             ? err.message
@@ -221,7 +238,8 @@ export function ExtensionQuickUpdaterModal({
     setDownloadingZip(true);
     setStatusMsg(null);
     try {
-      const {blob, fileName, buildId} = await fetchLatestExtensionZipBlob(profiles, prefs);
+      const {blob, fileName, buildId} = await fetchLatestExtensionZipBlob(profiles, prefs, lang);
+      setNeedsPortalSession(false);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -238,6 +256,13 @@ export function ExtensionQuickUpdaterModal({
             : `${fileName} (${buildId}) ডাউনলোড হয়েছে। একই পুরোনো এক্সটেনশন ফোল্ডারে Extract (Replace All) করে chrome://extensions থেকে রিলোড (↻) চাপুন — রিমুভ করবেন না।`,
       });
     } catch (err) {
+      const isAuthOrFetchErr =
+        (err instanceof ExtensionUpdateFetchError &&
+          (err.code === 'PREVIEW_AUTH_REQUIRED' || err.code === 'NETWORK_ERROR')) ||
+        (err instanceof Error && /failed to fetch/i.test(err.message));
+      if (isAuthOrFetchErr) {
+        setNeedsPortalSession(true);
+      }
       setStatusMsg({
         kind: 'error',
         text:
@@ -250,6 +275,29 @@ export function ExtensionQuickUpdaterModal({
     } finally {
       setDownloadingZip(false);
     }
+  };
+
+  const handleOpenWebPortalSession = () => {
+    openSafeExternalUrl(getPublicOrigin());
+    setStatusMsg({
+      kind: 'info',
+      text:
+        lang === 'en'
+          ? 'Web Portal opened. Wait 2 seconds for it to load, then click "Direct Folder Update & Auto-Reload" again (or update directly from the Web Portal).'
+          : 'ওয়েব পোর্টাল খোলা হয়েছে। পেজটি ২ সেকেন্ড লোড হওয়ার পর আবার "ফোল্ডারে সরাসরি আপডেট" চাপুন (অথবা ওয়েব পোর্টাল থেকেই সরাসরি আপডেট করুন)।',
+    });
+  };
+
+  const handleBrowserDirectZipDownload = () => {
+    const base = getPublicOrigin();
+    openSafeExternalUrl(`${base}/api/extension/download-zip?t=${Date.now()}`);
+    setStatusMsg({
+      kind: 'info',
+      text:
+        lang === 'en'
+          ? 'Direct ZIP download started in Chrome tab. Extract & Replace All into your existing folder, then click Reload (↻) in chrome://extensions.'
+          : 'Chrome ট্যাবে সরাসরি ZIP ডাউনলোড শুরু হয়েছে। পুরোনো ফোল্ডারে Extract (Replace All) করে chrome://extensions থেকে রিলোড (↻) চাপুন।',
+    });
   };
 
   const handleSyncRules = () => {
@@ -402,6 +450,35 @@ export function ExtensionQuickUpdaterModal({
                 <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 shrink-0" />
               )}
               <span className="leading-relaxed">{statusMsg.text}</span>
+            </div>
+          )}
+
+          {/* 1-Click Session Refresh & Direct Browser Fallback (when preview proxy requires session cookie) */}
+          {needsPortalSession && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 space-y-2">
+              <div className="text-[11px] font-semibold text-amber-900 dark:text-amber-200">
+                {lang === 'en'
+                  ? 'Quick Fix for Preview Server Session:'
+                  : 'সার্ভার সেশন দ্রুত চালু করার উপায়:'}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={handleOpenWebPortalSession}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 px-2.5 py-2 text-[11px] font-bold text-white cursor-pointer"
+                >
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                  <span>{lang === 'en' ? 'Open Web Portal' : 'ওয়েব পোর্টাল খুলুন'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleBrowserDirectZipDownload}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/50 bg-white dark:bg-[#08101C] hover:bg-amber-50 dark:hover:bg-slate-800 px-2.5 py-2 text-[11px] font-bold text-amber-800 dark:text-amber-200 cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5 shrink-0" />
+                  <span>{lang === 'en' ? 'Browser ZIP Download' : 'ব্রাউজারে ZIP ডাউনলোড'}</span>
+                </button>
+              </div>
             </div>
           )}
 

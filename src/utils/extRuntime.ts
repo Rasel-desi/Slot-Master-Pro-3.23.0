@@ -1114,7 +1114,23 @@ export async function seedExtensionPresetsOnce(): Promise<void> {
           if (profRes.ok) {
             const seeded = await profRes.json();
             if (Array.isArray(seeded) && seeded.length > 0) {
-              localStorage.setItem(STORAGE_PROFILES_KEY, JSON.stringify(seeded));
+              const cleaned = seeded.filter((p: Record<string, unknown>) => {
+                if (!p || p.isDemo || p.id === 'profile-demo-sandbox') return false;
+                const email = String(p.email || '').trim().toLowerCase();
+                if (email.endsWith('@example.com') || email === 'demo.test@slotmaster.local') {
+                  return false;
+                }
+                const hasRealData = Boolean(
+                  String(p.applicantName || '').trim() ||
+                    String(p.phone || '').trim() ||
+                    email ||
+                    String(p.portalUserNote || '').trim()
+                );
+                return hasRealData;
+              });
+              if (cleaned.length > 0) {
+                localStorage.setItem(STORAGE_PROFILES_KEY, JSON.stringify(cleaned));
+              }
             }
           }
         }

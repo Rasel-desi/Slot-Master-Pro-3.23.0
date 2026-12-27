@@ -218,108 +218,69 @@ export interface VisaApplicationPreset {
   retryIntervalSec: number;
 }
 
-export const INDIAN_VISA_PRESETS: VisaApplicationPreset[] = [
-  {
-    id: 'dhaka-medical',
-    nameEn: 'Dhaka (JFP) · Medical Visa',
-    nameBn: 'ঢাকা (যমুনা ফিউচার পার্ক) · মেডিকেল ভিসা',
-    applicantName: 'MD TARIQUL ISLAM',
-    dateOfBirth: '1988-04-14',
-    email: 'tariqul.medical@example.com',
-    phone: '01711223344',
-    bgdrNo: 'BGDRD1048291',
-    passportNo: 'A08421931',
-    missionId: 'dhaka',
-    centerId: 'dhaka-jfp',
-    visaCategory: 'medical',
-    paymentProvider: 'bkash',
-    preferredDates: ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17'],
-    retryIntervalSec: 2,
-  },
-  {
-    id: 'dhaka-tourist',
-    nameEn: 'Dhaka (JFP) · Tourist Visa',
-    nameBn: 'ঢাকা (যমুনা ফিউচার পার্ক) · ট্যুরিস্ট ভিসা',
-    applicantName: 'FARHANA AKTER',
-    dateOfBirth: '1994-09-22',
-    email: 'farhana.travel@example.com',
-    phone: '01819334455',
-    bgdrNo: 'BGDRD2094182',
-    passportNo: 'E04918274',
-    missionId: 'dhaka',
-    centerId: 'dhaka-jfp',
-    visaCategory: 'tourist',
-    paymentProvider: 'nagad',
-    preferredDates: ['2026-12-15', '2026-12-16', '2026-12-20', '2026-12-21'],
-    retryIntervalSec: 2,
-  },
-  {
-    id: 'ctg-medical-attendant',
-    nameEn: 'Chattogram · Medical Attendant',
-    nameBn: 'চট্টগ্রাম · মেডিকেল অ্যাটেনডেন্ট',
-    applicantName: 'MD KAMRUL HASAN',
-    dateOfBirth: '1985-11-08',
-    email: 'kamrul.ctg@example.com',
-    phone: '01912445566',
-    bgdrNo: 'BGDRC3051948',
-    passportNo: 'B07319402',
-    missionId: 'chattogram',
-    centerId: 'ctg-zakir',
-    visaCategory: 'medical-attendant',
-    paymentProvider: 'bkash',
-    preferredDates: ['2026-12-16', '2026-12-17', '2026-12-20', '2026-12-22'],
-    retryIntervalSec: 2,
-  },
-  {
-    id: 'rajshahi-student',
-    nameEn: 'Rajshahi · Student Visa',
-    nameBn: 'রাজশাহী · স্টুডেন্ট ভিসা',
-    applicantName: 'TANVIR AHMED',
-    dateOfBirth: '2002-02-19',
-    email: 'tanvir.student@example.com',
-    phone: '01614556677',
-    bgdrNo: 'BGDRR4082716',
-    passportNo: 'A11294850',
-    missionId: 'rajshahi',
-    centerId: 'raj-main',
-    visaCategory: 'student',
-    paymentProvider: 'rocket',
-    preferredDates: ['2026-12-17', '2026-12-20', '2026-12-21', '2026-12-23'],
-    retryIntervalSec: 2,
-  },
-  {
-    id: 'sylhet-business',
-    nameEn: 'Sylhet · Business Visa',
-    nameBn: 'সিলেট · বিজনেস ভিসা',
-    applicantName: 'MAHMODUL HAQUE CHOWDHURY',
-    dateOfBirth: '1981-07-03',
-    email: 'mahmodul.biz@example.com',
-    phone: '01715667788',
-    bgdrNo: 'BGDRS5019384',
-    passportNo: 'E06281945',
-    missionId: 'sylhet',
-    centerId: 'sylhet-main',
-    visaCategory: 'business',
-    paymentProvider: 'card',
-    preferredDates: ['2026-12-20', '2026-12-21', '2026-12-22', '2026-12-24'],
-    retryIntervalSec: 2,
-  },
-  {
-    id: 'khulna-double-entry',
-    nameEn: 'Khulna · Double Entry Visa',
-    nameBn: 'খুলনা · ডাবল এন্ট্রি ভিসা',
-    applicantName: 'NUSRAT JAHAN',
-    dateOfBirth: '1991-12-27',
-    email: 'nusrat.khulna@example.com',
-    phone: '01552778899',
-    bgdrNo: 'BGDRK6047291',
-    passportNo: 'A09512843',
-    missionId: 'khulna',
-    centerId: 'khulna-main',
-    visaCategory: 'double-entry',
-    paymentProvider: 'upay',
-    preferredDates: ['2026-12-14', '2026-12-17', '2026-12-21', '2026-12-24'],
-    retryIntervalSec: 2,
-  },
-];
+// Legacy demo/preset identifiers kept strictly for automatic cleanup of previously auto-seeded dummy profiles
+export const LEGACY_DEMO_PRESET_EMAILS = new Set<string>([
+  'applicant1@example.com',
+  'demo.test@slotmaster.local',
+  'tariqul.medical@example.com',
+  'farhana.travel@example.com',
+  'kamrul.ctg@example.com',
+  'tanvir.student@example.com',
+  'mahmodul.biz@example.com',
+  'nusrat.khulna@example.com',
+]);
+
+export const LEGACY_DEMO_PRESET_BGDRS = new Set<string>([
+  'BGDRD1048291',
+  'BGDRD2094182',
+  'BGDRC3051948',
+  'BGDRR4082716',
+  'BGDRS5019384',
+  'BGDRK6047291',
+]);
+
+export const LEGACY_DEMO_PRESET_NAMES = new Set<string>([
+  'MD RASEL HOSSAIN',
+  'DEMO TEST APPLICANT',
+  'MD TARIQUL ISLAM',
+  'FARHANA AKTER',
+  'MD KAMRUL HASAN',
+  'TANVIR AHMED',
+  'MAHMODUL HAQUE CHOWDHURY',
+  'NUSRAT JAHAN',
+]);
+
+export function isLegacyDemoOrPresetProfile(p: Partial<ProfileSettings>): boolean {
+  if (!p) return true;
+  if (p.isDemo || p.id === DEMO_PROFILE_ID) return false;
+  const hasRealPdf = Array.isArray(p.webfiles) && p.webfiles.some((w) => Boolean(w?.fileId || w?.fileName));
+  if (hasRealPdf) return false;
+
+  const email = String(p.email || p.extractedApplicant?.email || '').trim().toLowerCase();
+  const name = String(p.applicantName || p.extractedApplicant?.fullName || '').trim().toUpperCase();
+  const bgdr = String(p.extractedApplicant?.bgdrNo || '').trim().toUpperCase();
+  const note = String(p.portalUserNote || '').toUpperCase();
+  const srcFile = String(p.extractedApplicant?.sourceFileName || '').toLowerCase();
+
+  if (email && (LEGACY_DEMO_PRESET_EMAILS.has(email) || email.endsWith('@example.com'))) {
+    return true;
+  }
+  if (bgdr && LEGACY_DEMO_PRESET_BGDRS.has(bgdr)) {
+    return true;
+  }
+  if (srcFile.includes('(preset)')) {
+    return true;
+  }
+  for (const demoBgdr of LEGACY_DEMO_PRESET_BGDRS) {
+    if (note.includes(demoBgdr)) return true;
+  }
+  if (name && LEGACY_DEMO_PRESET_NAMES.has(name) && (!email || email.endsWith('@example.com'))) {
+    return true;
+  }
+  return false;
+}
+
+// All demo profiles removed from Quick-Fill Indian Visa Presets
+export const INDIAN_VISA_PRESETS: VisaApplicationPreset[] = [];
+
 

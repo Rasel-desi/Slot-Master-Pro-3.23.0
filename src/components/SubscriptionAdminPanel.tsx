@@ -12,7 +12,6 @@ import {
   ClipboardList,
   Copy,
   CreditCard,
-  Crown,
   Download,
   Eye,
   EyeOff,
@@ -46,6 +45,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {Language} from '../types';
+import {AdminBrandLogo} from './AdminBrandLogo';
 import {
   adminApproveRequest,
   adminApproveWithDuration,
@@ -1631,27 +1631,30 @@ export function SubscriptionAdminPanel({
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="flex items-start gap-3">
-            <div
-              className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl ${
-                isAdmin
-                  ? 'bg-amber-500/15 text-amber-500'
-                  : isUserTrial
-                  ? 'bg-indigo-500/15 text-indigo-500'
-                  : userHasActiveAccess
-                  ? 'bg-emerald-500/15 text-emerald-500'
-                  : 'bg-rose-500/15 text-rose-500'
-              }`}
-            >
-              {isAdmin ? (
-                <Crown className="h-6 w-6" />
-              ) : isUserTrial ? (
-                <FlaskConical className="h-6 w-6" />
-              ) : userHasActiveAccess ? (
-                <ShieldCheck className="h-6 w-6" />
-              ) : (
-                <Lock className="h-6 w-6" />
-              )}
-            </div>
+            {isAdmin ? (
+              <AdminBrandLogo
+                size="lg"
+                alt={lang === 'en' ? 'Slot Master Pro Admin Command Logo' : 'স্লট মাস্টার প্রো অ্যাডমিন লোগো'}
+              />
+            ) : (
+              <div
+                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl ${
+                  isUserTrial
+                    ? 'bg-indigo-500/15 text-indigo-500'
+                    : userHasActiveAccess
+                    ? 'bg-emerald-500/15 text-emerald-500'
+                    : 'bg-rose-500/15 text-rose-500'
+                }`}
+              >
+                {isUserTrial ? (
+                  <FlaskConical className="h-6 w-6" />
+                ) : userHasActiveAccess ? (
+                  <ShieldCheck className="h-6 w-6" />
+                ) : (
+                  <Lock className="h-6 w-6" />
+                )}
+              </div>
+            )}
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-lg font-bold text-slate-900 dark:text-slate-50">

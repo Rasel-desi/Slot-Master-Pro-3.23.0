@@ -57,7 +57,6 @@ import {matchProfileFieldsFromApplicant} from '../utils/pdfExtractor';
 import {isChromeExtension, type ExtLiveCaptchaAlert} from '../utils/extRuntime';
 import {AgencyFinanceDashboard} from './AgencyFinanceDashboard';
 import {BookingHistoryCard, printBookingReceiptIframe} from './BookingHistoryCard';
-import {DateDemoChecker} from './DateDemoChecker';
 import {PreDropReadinessBar, evaluateProfilesReadiness} from './PreDropReadinessBar';
 import {ProfileOtpTimerBar} from './ProfileOtpTimerBar';
 import {ProfileStatusMatrix} from './ProfileStatusMatrix';
@@ -453,9 +452,7 @@ export function RunConsole({
   };
 
   const realProfiles = useMemo(() => profiles.filter((p) => !p.isDemo), [profiles]);
-  const demoProfiles = useMemo(() => profiles.filter((p) => p.isDemo), [profiles]);
-  const firstRealProfile = realProfiles[0] || profiles[0];
-  const profile = activeProfile;
+  const profile = activeProfile.isDemo && realProfiles.length > 0 ? realProfiles[0] : activeProfile;
   const state = profileStates[profile.id] || {
     stage: 'idle' as AutomationStage,
     status: 'idle' as const,
@@ -477,19 +474,19 @@ export function RunConsole({
   };
 
   const runningCount = useMemo(
-    () => profiles.filter((p) => profileStates[p.id]?.status === 'running').length,
-    [profiles, profileStates]
+    () => realProfiles.filter((p) => profileStates[p.id]?.status === 'running').length,
+    [realProfiles, profileStates]
   );
 
   const confirmedCount = useMemo(
     () =>
-      profiles.filter(
+      realProfiles.filter(
         (p) =>
           profileStates[p.id]?.status === 'completed' ||
           profileStates[p.id]?.stage === 'confirmed' ||
           Boolean(p.lastConfirmed)
       ).length,
-    [profiles, profileStates]
+    [realProfiles, profileStates]
   );
 
   const {totalUploadedMainFiles, totalUploadedPdfs} = useMemo(() => {
@@ -2359,31 +2356,6 @@ export function RunConsole({
                   </AnimatePresence>
                 </div>
               )}
-
-              {demoProfiles.length > 0 && (
-                <div className="rounded-xl border-2 border-violet-500/55 dark:border-violet-400/50 bg-violet-50/45 dark:bg-violet-950/15 p-3.5 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-violet-500/25 dark:border-violet-400/20">
-                    <div className="flex items-center gap-2 text-xs font-bold text-violet-800 dark:text-violet-200">
-                      <ShieldCheck className="h-4 w-4 text-violet-600 dark:text-violet-400 shrink-0" />
-                      <span>
-                        {lang === 'en'
-                          ? 'Demo Test Card (Isolated Sandbox)'
-                          : 'ডেমো টেস্ট কার্ড (আলাদা স্যান্ডবক্স)'}
-                      </span>
-                    </div>
-                    <span className="text-[11px] font-medium text-violet-700/90 dark:text-violet-300/80">
-                      {lang === 'en'
-                        ? 'Separate from your real uploaded profiles'
-                        : 'আপনার আসল আপলোডকৃত প্রোফাইল থেকে সম্পূর্ণ আলাদা'}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
-                    <AnimatePresence mode="popLayout">
-                      {demoProfiles.map((p, idx) => renderProfileCard(p, idx))}
-                    </AnimatePresence>
-                  </div>
-                </div>
-              )}
             </div>
           );
         })()
@@ -2450,16 +2422,6 @@ export function RunConsole({
                   : lang === 'en'
                   ? `Full Report (${serverSync.reportHistory?.length || 1})`
                   : `সম্পূর্ণ রিপোর্ট (${serverSync.reportHistory?.length || 1})`}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={onSimulateServerUpdate}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 px-2.5 py-1.5 text-xs font-semibold text-cyan-800 dark:text-cyan-200 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>
-                {lang === 'en' ? 'Simulate Update (Demo)' : 'সার্ভার আপডেট টেস্ট (ডেমো)'}
               </span>
             </button>
           </div>
@@ -2579,40 +2541,9 @@ export function RunConsole({
       {/* Main Split: Active Profile Control Surface + Live Log */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         <div className={dropFocusMode ? 'xl:col-span-12 space-y-5' : 'xl:col-span-7 space-y-5'}>
-          {profile.isDemo && (
-            <div className="rounded-xl border border-violet-500/45 bg-violet-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 text-xs">
-              <div className="flex items-center gap-2 text-violet-900 dark:text-violet-200 min-w-0">
-                <ShieldCheck className="h-4 w-4 text-violet-600 dark:text-violet-400 shrink-0" />
-                <span className="font-semibold">
-                  {lang === 'en'
-                    ? 'Demo Sandbox Profile active — your real date-hit PDF profiles remain 100% untouched.'
-                    : 'ডেমো স্যান্ডবক্স প্রোফাইল চালু আছে — ডেট হিট করার জন্য প্রস্তুত আপনার আসল PDF প্রোফাইল সম্পূর্ণ নিরাপদ আছে।'}
-                </span>
-              </div>
-              {firstRealProfile && firstRealProfile.id !== profile.id && (
-                <button
-                  type="button"
-                  onClick={() => onSelectProfile(firstRealProfile.id)}
-                  className="rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-3 py-1.5 text-[11px] font-bold text-white dark:text-slate-950 cursor-pointer whitespace-nowrap"
-                >
-                  {lang === 'en' ? 'Back to Real Profile' : 'আসল প্রোফাইলে ফিরুন'}
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Date Booking Demo Test Checking Panel (strictly isolated to Demo Sandbox Profile) */}
-          <DateDemoChecker
-            lang={lang}
-            demoProfile={demoProfile}
-            onLog={onLog}
-            onOpenSlotForPayment={(date, timeSlot) => onTriggerSlotFound(date, timeSlot)}
-            onTriggerServerUpdate={onSimulateServerUpdate}
-          />
-
           {/* Slot Found & Payment Gateway Auto-OTP Panel */}
           <AnimatePresence>
-            {(state.foundDate || state.stage === 'payment' || state.stage === 'confirmed') && (
+            {!profile.isDemo && (state.foundDate || state.stage === 'payment' || state.stage === 'confirmed') && (
               <motion.section
                 id="slot-payment-panel"
                 key={`payment-${profile.id}`}
@@ -2874,48 +2805,9 @@ export function RunConsole({
           </AnimatePresence>
         </div>
 
-        {/* Right Column: Live Activity Log & Quick Sound/Workflow Triggers */}
+        {/* Right Column: Live Activity Log */}
         {!dropFocusMode && (
         <aside className="xl:col-span-5 space-y-5">
-          <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
-                <Volume2 className="h-4 w-4 text-emerald-500" />
-                <span>{t.quickTriggers}</span>
-              </div>
-              <span className="inline-flex items-center gap-1 rounded border border-violet-500/35 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
-                <ShieldCheck className="h-3 w-3 shrink-0" />
-                <span>{lang === 'en' ? 'Demo Profile Only' : 'শুধু ডেমো প্রোফাইল'}</span>
-              </span>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={onTriggerOtpAlert}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <Smartphone className="h-3.5 w-3.5 text-cyan-500 shrink-0" />
-                <span className="truncate">{t.testOtp}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onTriggerSlotFound()}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
-              >
-                <BellRing className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">{t.testSlot}</span>
-              </button>
-              <button
-                type="button"
-                onClick={onTestConfirmPayment}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-2 text-xs font-medium text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 cursor-pointer"
-              >
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">{t.testPayConfirm}</span>
-              </button>
-            </div>
-          </section>
-
           <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] flex flex-col h-[500px]">
             <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-3">
               <div className="flex items-center justify-between gap-2">

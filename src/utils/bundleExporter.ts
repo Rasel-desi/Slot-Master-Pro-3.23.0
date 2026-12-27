@@ -90,12 +90,22 @@ export async function exportChromeExtensionZip(
       prefsPayload = null;
     }
 
+    const slimProfiles = Array.isArray(profiles)
+      ? profiles.slice(0, 12).map((p) => {
+          const copy = {...(p as unknown as Record<string, unknown>)};
+          delete copy.photoDataUrl;
+          delete copy.paymentSlips;
+          delete copy.extractedRawText;
+          return copy;
+        })
+      : [];
     const res = await fetch(`/api/extension/build-zip?t=${Date.now()}`, {
       method: 'POST',
       cache: 'no-store',
-      headers: {'Content-Type': 'application/json'},
+      credentials: 'include',
+      headers: {'Content-Type': 'text/plain;charset=UTF-8'},
       body: JSON.stringify({
-        profiles,
+        profiles: slimProfiles,
         prefs: prefsPayload,
         relayOrigin,
         rawOrigin,
@@ -5454,6 +5464,104 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         );
       }
       return { ok: true, slip: slipEvt, autoDownloaded };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'BG_CHECK_EXTENSION_VERSION') {
+    return runMessageAsync(async () => {
+      const targetUrl = isSafeHttpsUrlBg(msg.url || '');
+      if (!targetUrl) return { ok: false, error: 'Invalid version check URL' };
+      const res = await fetch(targetUrl, {
+        method: 'GET',
+        cache: 'no-store',
+        credentials: 'include',
+      });
+      const ct = String(res.headers.get('content-type') || '').toLowerCase();
+      const finalUrl = String(res.url || '');
+      if (
+        finalUrl.includes('__cookie_check') ||
+        finalUrl.includes('accounts.google.com') ||
+        ct.includes('text/html')
+      ) {
+        return {
+          ok: false,
+          authRequired: true,
+          status: res.status,
+          error: 'Preview session cookie required',
+        };
+      }
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || !data.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          error: (data && data.error) || ('HTTP ' + res.status),
+        };
+      }
+      return { ok: true, data };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'BG_FETCH_EXTENSION_ZIP') {
+    return runMessageAsync(async () => {
+      const targetUrl = isSafeHttpsUrlBg(msg.url || '');
+      if (!targetUrl) return { ok: false, error: 'Invalid ZIP download URL' };
+      const method = msg.method === 'POST' ? 'POST' : 'GET';
+      const fetchOpts = {
+        method,
+        cache: 'no-store',
+        credentials: 'include',
+      };
+      if (method === 'POST' && typeof msg.body === 'string') {
+        fetchOpts.headers = { 'Content-Type': 'text/plain;charset=UTF-8' };
+        fetchOpts.body = msg.body;
+      }
+      const res = await fetch(targetUrl, fetchOpts);
+      const ct = String(res.headers.get('content-type') || '').toLowerCase();
+      const finalUrl = String(res.url || '');
+      if (
+        finalUrl.includes('__cookie_check') ||
+        finalUrl.includes('accounts.google.com') ||
+        ct.includes('text/html')
+      ) {
+        return {
+          ok: false,
+          authRequired: true,
+          status: res.status,
+          error: 'Preview session cookie required',
+        };
+      }
+      if (!res.ok) {
+        let errText = 'HTTP ' + res.status;
+        try {
+          const j = await res.json();
+          if (j && j.error) errText = String(j.error);
+        } catch (_e) {}
+        return { ok: false, status: res.status, error: errText };
+      }
+      const buf = await res.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+        return {
+          ok: false,
+          authRequired: true,
+          status: res.status,
+          error: 'Server returned non-ZIP response (session refresh required)',
+        };
+      }
+      const chunkSize = 0x8000;
+      const parts = [];
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        const sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+        parts.push(String.fromCharCode.apply(null, sub));
+      }
+      const base64 = btoa(parts.join(''));
+      return {
+        ok: true,
+        base64,
+        buildId: res.headers.get('X-Extension-Build-Id') || '',
+        byteLength: bytes.length,
+      };
     }, sendResponse);
   }
 

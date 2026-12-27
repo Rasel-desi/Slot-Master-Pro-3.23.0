@@ -10,12 +10,12 @@ import {
   ExternalLink,
   Radio,
   RefreshCw,
-  Crown,
   MessageCircle,
   Settings,
   ShieldCheck,
 } from 'lucide-react';
 import {useState} from 'react';
+import {AdminBrandLogo} from './AdminBrandLogo';
 import {COPY} from '../data/i18n';
 import {BUILD_APP_VERSION} from '../utils/appVersion';
 import type {AndroidDeviceHeartbeat, AndroidOtpEvent, Language, ProfileSettings} from '../types';
@@ -685,7 +685,7 @@ export function AndroidBridgePanel({
             <div className="rounded-xl border border-amber-500/35 bg-amber-500/[0.07] p-4 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-800 dark:text-amber-200">
-                  <Crown className="h-3.5 w-3.5" />
+                  <AdminBrandLogo size="xs" />
                   <span>
                     {lang === 'en'
                       ? 'Admin Only · APK Build & Distribution'

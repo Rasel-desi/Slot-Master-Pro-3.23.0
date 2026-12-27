@@ -4,6 +4,7 @@ export type ActiveTab =
   | 'subscription'
   | 'run'
   | 'profiles'
+  | 'demo'
   | 'vault'
   | 'android'
   | 'extension'

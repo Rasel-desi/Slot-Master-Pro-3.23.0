@@ -1,6 +1,7 @@
 import {Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Copy, CreditCard, Crown, ExternalLink, Power, Puzzle, Settings, ShieldCheck, Smartphone, X} from 'lucide-react';
+import {Copy, CreditCard, ExternalLink, Power, Puzzle, Settings, ShieldCheck, Smartphone, X} from 'lucide-react';
 import {onAuthStateChanged, type User} from 'firebase/auth';
+import {AdminBrandLogo} from './components/AdminBrandLogo';
 import {ExtensionHeader} from './components/ExtensionHeader';
 import {OtpReceiveLinkBar} from './components/OtpReceiveLinkBar';
 import {RunConsole} from './components/RunConsole';
@@ -93,6 +94,9 @@ const EncryptedBackupModal = lazy(() =>
 const SettingsPanel = lazy(() =>
   import('./components/SettingsPanel').then((m) => ({default: m.SettingsPanel}))
 );
+const DemoServicesPanel = lazy(() =>
+  import('./components/DemoServicesPanel').then((m) => ({default: m.DemoServicesPanel}))
+);
 import {SubscriptionAdminPanel} from './components/SubscriptionAdminPanel';
 import {SubscriptionGate} from './components/SubscriptionGate';
 import {ExtensionQuickUpdaterModal} from './components/ExtensionQuickUpdaterModal';
@@ -101,6 +105,7 @@ import {
   createDefaultProfile,
   createDemoSandboxProfile,
   DEMO_PROFILE_ID,
+  isLegacyDemoOrPresetProfile,
   IVAC_MISSIONS,
   TIME_SLOTS,
 } from './data/ivacCatalog';
@@ -208,19 +213,37 @@ import promoBannerUrl from './assets/images/ivac_promo_banner_1797159605260.jpg'
 
 const BANNER_URL = promoBannerUrl;
 const STORAGE_PROFILES_KEY = 'ivac_pro_profiles_v1';
+const STORAGE_DELETED_PROFILE_IDS_KEY = 'smp_deleted_profile_ids_v1';
 const STORAGE_PREFS_KEY = 'ivac_pro_prefs_v1';
 const STORAGE_BOOKING_HISTORY_KEY = 'smp_local_booking_history_v1';
 const STORAGE_SLOT_DROP_HISTORY_KEY = 'smp_slot_drop_history_v1';
 
+function loadDeletedProfileIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(STORAGE_DELETED_PROFILE_IDS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return new Set(parsed.filter((id): id is string => typeof id === 'string' && id.length > 0));
+      }
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  return new Set<string>();
+}
+
+function saveDeletedProfileIds(ids: ReadonlySet<string>): void {
+  try {
+    localStorage.setItem(STORAGE_DELETED_PROFILE_IDS_KEY, JSON.stringify(Array.from(ids).slice(-200)));
+  } catch {
+    // Ignore storage write error
+  }
+}
+
 function isUntouchedDummyProfile(p: ProfileSettings): boolean {
   if (p.isDemo || p.id === DEMO_PROFILE_ID) return false;
-  const hasAnyPdf = p.webfiles.some((w) => Boolean(w.fileName || w.fileId));
-  if (hasAnyPdf) return false;
-  const isLegacyDummy =
-    p.applicantName.trim() === 'MD Rasel Hossain' &&
-    p.email.trim().toLowerCase() === 'applicant1@example.com' &&
-    p.phone.trim() === '01700000000';
-  return isLegacyDummy;
+  return isLegacyDemoOrPresetProfile(p);
 }
 
 function isCompletelyEmptyRealProfile(p: ProfileSettings): boolean {
@@ -264,7 +287,15 @@ function loadInitialProfiles(): ProfileSettings[] {
     if (raw) {
       const parsed = JSON.parse(raw) as ProfileSettings[];
       if (Array.isArray(parsed) && parsed.length > 0) {
-        return ensureDemoSandboxProfile(parsed);
+        const deletedIds = loadDeletedProfileIds();
+        const cleaned = parsed.filter((item) => {
+          if (item.isDemo || item.id === DEMO_PROFILE_ID) return true;
+          if (deletedIds.has(item.id)) return false;
+          if (isUntouchedDummyProfile(item)) return false;
+          if (isCompletelyEmptyRealProfile(item)) return false;
+          return true;
+        });
+        return ensureDemoSandboxProfile(cleaned);
       }
     }
   } catch {
@@ -439,6 +470,7 @@ export default function App() {
   const [cloudLastDeviceLabel, setCloudLastDeviceLabel] = useState('');
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
   const cloudSyncedFingerprintsRef = useRef<Map<string, string>>(new Map());
+  const deletedProfileIdsRef = useRef<Set<string>>(loadDeletedProfileIds());
   const cloudInitializedUidRef = useRef<string | null>(null);
   const [cloudVaultMeta, setCloudVaultMeta] = useState<CloudVaultRecord | null>(null);
   const [cloudVaultBusy, setCloudVaultBusy] = useState(false);
@@ -1457,8 +1489,10 @@ export default function App() {
     if (activeProfileId === id && fallbackActive) {
       setActiveProfileId(fallbackActive.id);
     }
-    if (cloudAutoSync && authUser?.uid && authUser.emailVerified) {
-      cloudSyncedFingerprintsRef.current.delete(id);
+    deletedProfileIdsRef.current.add(id);
+    saveDeletedProfileIds(deletedProfileIdsRef.current);
+    cloudSyncedFingerprintsRef.current.delete(id);
+    if (authUser?.uid && authUser.emailVerified) {
       void deleteCloudProfileById(authUser.uid, id).catch(() => {});
     }
     addLog(
@@ -4661,7 +4695,11 @@ export default function App() {
         cloudInitializedUidRef.current = cloudSyncUid;
 
         if (!cloudAutoSync) return;
-        const merged = mergeCloudProfilesIntoLocal(profilesRef.current, docs);
+        const merged = mergeCloudProfilesIntoLocal(
+          profilesRef.current,
+          docs,
+          deletedProfileIdsRef.current
+        );
         if (merged.changed) {
           for (const p of merged.mergedProfiles) {
             if (!p.isDemo && p.id !== DEMO_PROFILE_ID) {
@@ -4697,12 +4735,18 @@ export default function App() {
     return () => unsub();
   }, [addLog, cloudAutoSync, cloudSyncUid, lang]);
 
-  // Debounced Auto-Push of dirty local profiles (skipping no-op writes to conserve Firestore quota)
+  // Debounced Auto-Push of dirty local profiles (skipping no-op, empty, and legacy demo writes to conserve Firestore quota)
   useEffect(() => {
     if (!cloudSyncUid || !cloudAutoSync) return;
     if (cloudInitializedUidRef.current !== cloudSyncUid) return;
 
-    const realLocal = profiles.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID);
+    const realLocal = profiles.filter(
+      (p) =>
+        !p.isDemo &&
+        p.id !== DEMO_PROFILE_ID &&
+        !isCompletelyEmptyRealProfile(p) &&
+        !isLegacyDemoOrPresetProfile(p)
+    );
     const dirty = realLocal.filter(
       (p) => cloudSyncedFingerprintsRef.current.get(p.id) !== computeCloudProfileFingerprint(p)
     );
@@ -4776,7 +4820,11 @@ export default function App() {
     try {
       const docs = await fetchUserCloudProfiles(cloudSyncUid);
       setCloudProfiles(docs);
-      const merged = mergeCloudProfilesIntoLocal(profilesRef.current, docs);
+      const merged = mergeCloudProfilesIntoLocal(
+        profilesRef.current,
+        docs,
+        deletedProfileIdsRef.current
+      );
       if (merged.changed) {
         for (const p of merged.mergedProfiles) {
           if (!p.isDemo && p.id !== DEMO_PROFILE_ID) {
@@ -5709,6 +5757,43 @@ export default function App() {
           </Suspense>
         )}
 
+        {activeTab === 'demo' && (
+          <Suspense fallback={tabFallback}>
+            <DemoServicesPanel
+              lang={lang}
+              demoProfile={demoProfile}
+              demoState={
+                profileStates[demoProfile.id] ||
+                createInitialRoundRobin(serverSync.schemaVersion, demoProfile.retryIntervalSec)
+              }
+              serverSync={serverSync}
+              logs={logs}
+              onUpdateDemoProfile={updateProfile}
+              onStartDemo={() => handleStartProfileById(demoProfile.id)}
+              onPauseResumeDemo={() => handlePauseResumeProfileById(demoProfile.id)}
+              onStopDemo={() => handleStopProfileById(demoProfile.id)}
+              onTriggerOtpAlert={() => triggerOtpAlert(undefined, 'login', demoProfile)}
+              onTriggerSlotFound={(dateOverride, timeSlotOverride) =>
+                triggerSlotFound(dateOverride, demoProfile, timeSlotOverride)
+              }
+              onTestConfirmPayment={() => handleConfirmPayment(demoProfile.id)}
+              onSimulateServerUpdate={handleSimulateServerUpdate}
+              onDownloadDemoSlip={handleDownloadSlip}
+              onPrintDemoSlip={handlePrintSlip}
+              onClearDemoLogs={() =>
+                setLogs((prev) =>
+                  prev.filter(
+                    (entry) =>
+                      entry.profileId !== demoProfile.id &&
+                      !(entry.profileLabel || '').toLowerCase().includes('demo')
+                  )
+                )
+              }
+              onLog={(level, en, bn) => addLog(level, en, bn, demoProfile)}
+            />
+          </Suspense>
+        )}
+
         {activeTab === 'vault' && (
           <Suspense fallback={tabFallback}>
             <VaultAndCookies
@@ -5800,7 +5885,7 @@ export default function App() {
                 }`}
               >
                 {isAdminUser ? (
-                  <Crown className="h-3.5 w-3.5 shrink-0" />
+                  <AdminBrandLogo size="xs" />
                 ) : (
                   <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
                 )}

@@ -1,6 +1,7 @@
 import {
   ArrowUpCircle,
   Crown,
+  FlaskConical,
   LogOut,
   Minus,
   Moon,
@@ -20,12 +21,14 @@ import {
 } from 'lucide-react';
 import {motion, useReducedMotion} from 'motion/react';
 import {COPY} from '../data/i18n';
+import {DEMO_PROFILE_ID} from '../data/ivacCatalog';
 import type {ActiveTab, AudioConfig, Language, ProfileSettings, ThemeMode} from '../types';
 import {usePWAInstall} from '../hooks/usePWAInstall';
 import {useEffect, useRef, useState} from 'react';
 import extensionIconUrl from '../assets/images/ivac_extension_icon_1797159605518.jpg';
 import {APP_BASE_NAME, BUILD_APP_VERSION, formatBrandTitle, sanitizeSemver} from '../utils/appVersion';
 import {playOtpSound, unlockAudioContext} from '../utils/audio';
+import {AdminBrandLogo} from './AdminBrandLogo';
 
 interface ExtensionHeaderProps {
   activeTab: ActiveTab;
@@ -187,6 +190,16 @@ export function ExtensionHeader({
       activeGlow: 'shadow-md shadow-cyan-600/25 dark:shadow-cyan-500/20',
     },
     {
+      id: 'demo',
+      label: t.navDemo,
+      compactLabel: lang === 'en' ? 'Demo' : 'ডেমো',
+      icon: FlaskConical,
+      idleIconColor: 'text-violet-600 dark:text-violet-400',
+      activeBg:
+        'bg-gradient-to-r from-violet-600 via-purple-600 to-indigo-600 dark:from-violet-400 dark:via-purple-400 dark:to-indigo-400',
+      activeGlow: 'shadow-md shadow-violet-600/25 dark:shadow-violet-500/20',
+    },
+    {
       id: 'vault',
       label: t.navVault,
       icon: ShieldCheck,
@@ -269,11 +282,18 @@ export function ExtensionHeader({
                       className={`absolute inset-0 rounded-[10px] ring-1 ring-inset ring-white/25 dark:ring-white/15 ${item.activeBg} ${item.activeGlow}`}
                     />
                   )}
-                  <Icon
-                    className={`relative z-10 h-4 w-4 shrink-0 transition-transform duration-150 group-hover:scale-105 ${
-                      active ? 'text-white dark:text-slate-950' : item.idleIconColor
-                    }`}
-                  />
+                  {item.id === 'subscription' && isAdmin ? (
+                    <AdminBrandLogo
+                      size="xs"
+                      className="relative z-10 transition-transform duration-150 group-hover:scale-105"
+                    />
+                  ) : (
+                    <Icon
+                      className={`relative z-10 h-4 w-4 shrink-0 transition-transform duration-150 group-hover:scale-105 ${
+                        active ? 'text-white dark:text-slate-950' : item.idleIconColor
+                      }`}
+                    />
+                  )}
                   <span className="relative z-10 leading-none">{item.label}</span>
                   {item.id === 'subscription' && isAdmin && pendingRequestCount > 0 && (
                     <span
@@ -629,12 +649,12 @@ export function ExtensionHeader({
           </div>
         </div>
 
-        {/* Mobile, Tablet & Extension Popup 5-Column Responsive Navigation Dock */}
+        {/* Mobile, Tablet & Extension Popup 6-Column Responsive Navigation Dock */}
         <div className="lg:hidden border-t border-slate-100/90 dark:border-slate-800/70">
-          <div className="mx-auto max-w-7xl px-2.5 sm:px-4 md:px-6 py-2">
+          <div className="mx-auto max-w-7xl px-2 sm:px-4 md:px-6 py-2">
             <nav
               aria-label={lang === 'en' ? 'Navigation menu' : 'নেভিগেশন মেনু'}
-              className="grid grid-cols-5 gap-1 sm:gap-1.5 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-slate-100/90 dark:bg-[#0B1524] p-1 sm:p-1.5 shadow-inner shadow-slate-900/[0.03] dark:shadow-black/30"
+              className="grid grid-cols-6 gap-1 sm:gap-1.5 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-slate-100/90 dark:bg-[#0B1524] p-1 sm:p-1.5 shadow-inner shadow-slate-900/[0.03] dark:shadow-black/30"
             >
               {navItems.map((item) => {
                 const active = isNavItemActive(item.id);
@@ -646,7 +666,7 @@ export function ExtensionHeader({
                     type="button"
                     onClick={() => onTabChange(item.id)}
                     aria-current={active ? 'page' : undefined}
-                    className={`relative group flex min-h-[48px] sm:min-h-[44px] flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 rounded-[10px] px-1 sm:px-2.5 py-1.5 sm:py-2 text-[10.5px] sm:text-[12.5px] whitespace-nowrap cursor-pointer select-none touch-manipulation transition-[color,background-color,transform] duration-150 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-1 focus-visible:ring-offset-slate-100 dark:focus-visible:ring-offset-[#0B1524] ${
+                    className={`relative group flex min-h-[48px] sm:min-h-[44px] flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 rounded-[10px] px-0.5 sm:px-2 py-1.5 sm:py-2 text-[10px] sm:text-[12px] whitespace-nowrap cursor-pointer select-none touch-manipulation transition-[color,background-color,transform] duration-150 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-1 focus-visible:ring-offset-slate-100 dark:focus-visible:ring-offset-[#0B1524] ${
                       active
                         ? 'text-white dark:text-slate-950 font-bold'
                         : 'text-slate-600 dark:text-slate-300 font-semibold hover:text-slate-950 dark:hover:text-white hover:bg-white/80 dark:hover:bg-white/[0.06]'
@@ -660,11 +680,18 @@ export function ExtensionHeader({
                       />
                     )}
                     <span className="relative z-10 inline-flex items-center justify-center shrink-0">
-                      <Icon
-                        className={`h-[18px] w-[18px] sm:h-4 sm:w-4 shrink-0 transition-transform duration-150 group-hover:scale-105 ${
-                          active ? 'text-white dark:text-slate-950' : item.idleIconColor
-                        }`}
-                      />
+                      {item.id === 'subscription' && isAdmin ? (
+                        <AdminBrandLogo
+                          size="xs"
+                          className="h-[18px] w-[18px] sm:h-4 sm:w-4 transition-transform duration-150 group-hover:scale-105"
+                        />
+                      ) : (
+                        <Icon
+                          className={`h-[18px] w-[18px] sm:h-4 sm:w-4 shrink-0 transition-transform duration-150 group-hover:scale-105 ${
+                            active ? 'text-white dark:text-slate-950' : item.idleIconColor
+                          }`}
+                        />
+                      )}
                       {item.id === 'subscription' && isAdmin && pendingRequestCount > 0 && (
                         <span
                           className="absolute -top-1.5 -right-2.5 inline-flex min-w-[16px] h-[16px] items-center justify-center rounded-full bg-rose-600 px-1 text-[9px] font-extrabold text-white ring-2 ring-slate-100 dark:ring-[#0B1524] tabular-nums"
@@ -723,37 +750,56 @@ export function ExtensionHeader({
               activeTab === 'run' ? 'justify-between' : 'justify-end'
             }`}
           >
-            {/* Active Profile Quick Select — strictly shown only in Run menu */}
-            {activeTab === 'run' && (
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                  {t.profile}
-                </span>
-                <select
-                  value={activeProfileId}
-                  onChange={(e) => onSelectProfile(e.target.value)}
-                  aria-label={t.profile}
-                  className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1B2B] px-3 py-1.5 text-xs md:text-sm font-medium text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none max-w-[220px] truncate"
-                >
-                  {profiles.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.applicantName &&
-                      p.label.toLowerCase().includes(p.applicantName.trim().toLowerCase())
-                        ? p.label
-                        : `${p.label} — ${p.applicantName || p.missionId}`}
-                    </option>
-                  ))}
-                </select>
-                <span className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                  · {profiles.length}{' '}
-                  {lang === 'en'
-                    ? profiles.length === 1
-                      ? 'profile'
-                      : 'profiles'
-                    : 'টি প্রোফাইল'}
-                </span>
-              </div>
-            )}
+            {/* Active Profile Quick Select — strictly real profiles only in Run menu */}
+            {activeTab === 'run' && (() => {
+              const realHeaderProfiles = profiles.filter(
+                (p) => !p.isDemo && p.id !== DEMO_PROFILE_ID
+              );
+              if (realHeaderProfiles.length === 0) {
+                return (
+                  <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <span>
+                      {lang === 'en'
+                        ? 'No real profiles yet — add one in Profiles tab'
+                        : 'কোনো প্রোফাইল নেই — প্রোফাইল মেনু থেকে যোগ করুন'}
+                    </span>
+                  </div>
+                );
+              }
+              const currentHeaderValue = realHeaderProfiles.some((p) => p.id === activeProfileId)
+                ? activeProfileId
+                : realHeaderProfiles[0].id;
+              return (
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                    {t.profile}
+                  </span>
+                  <select
+                    value={currentHeaderValue}
+                    onChange={(e) => onSelectProfile(e.target.value)}
+                    aria-label={t.profile}
+                    className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1B2B] px-3 py-1.5 text-xs md:text-sm font-medium text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none max-w-[220px] truncate"
+                  >
+                    {realHeaderProfiles.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.applicantName &&
+                        p.label.toLowerCase().includes(p.applicantName.trim().toLowerCase())
+                          ? p.label
+                          : `${p.label} — ${p.applicantName || p.missionId}`}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                    · {realHeaderProfiles.length}{' '}
+                    {lang === 'en'
+                      ? realHeaderProfiles.length === 1
+                        ? 'profile'
+                        : 'profiles'
+                      : 'টি প্রোফাইল'}
+                  </span>
+                </div>
+              );
+            })()}
 
             {/* In-App PWA Install Button */}
             {showInstallBtn && (

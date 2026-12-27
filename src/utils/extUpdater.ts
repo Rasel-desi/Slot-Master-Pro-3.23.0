@@ -17,6 +17,7 @@ export interface ExtensionUpdateInfo {
   fileCount: number;
   updateAvailable: boolean;
   checkedAt: string;
+  authRequired?: boolean;
   dateServer?: {
     schemaVersion: number;
     endpointRevision: string;
@@ -24,6 +25,20 @@ export interface ExtensionUpdateInfo {
     recommendedRetrySec: number;
   };
   error?: string;
+}
+
+export type ExtensionUpdateErrorCode =
+  | 'PREVIEW_AUTH_REQUIRED'
+  | 'NETWORK_ERROR'
+  | 'SERVER_ERROR';
+
+export class ExtensionUpdateFetchError extends Error {
+  code: ExtensionUpdateErrorCode;
+  constructor(code: ExtensionUpdateErrorCode, message: string) {
+    super(message);
+    this.name = 'ExtensionUpdateFetchError';
+    this.code = code;
+  }
 }
 
 export interface DirectUpdateProgress {
@@ -109,61 +124,169 @@ export function isDirectFolderUpdateSupported(): boolean {
   return typeof (window as unknown as {showDirectoryPicker?: unknown}).showDirectoryPicker === 'function';
 }
 
+interface BgRuntimeApi {
+  runtime?: {
+    id?: string;
+    lastError?: {message?: string};
+    sendMessage?: (msg: Record<string, unknown>, cb?: (resp?: unknown) => void) => void;
+  };
+}
+
+function sendBgUpdaterRequest<T>(
+  payload: Record<string, unknown>,
+  timeoutMs = 25000
+): Promise<T | null> {
+  if (!isChromeExtension()) return Promise.resolve(null);
+  const ch = (globalThis as unknown as {chrome?: BgRuntimeApi}).chrome;
+  if (!ch?.runtime?.id || typeof ch.runtime.sendMessage !== 'function') {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(null);
+      }
+    }, timeoutMs);
+    try {
+      ch.runtime?.sendMessage?.(payload, (resp) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        if (ch.runtime?.lastError) {
+          resolve(null);
+          return;
+        }
+        resolve((resp as T) || null);
+      });
+    } catch {
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(null);
+      }
+    }
+  });
+}
+
+function isHtmlOrCookieGateResponse(res: Response): boolean {
+  const ct = String(res.headers.get('content-type') || '').toLowerCase();
+  const finalUrl = String(res.url || '');
+  return (
+    finalUrl.includes('__cookie_check') ||
+    finalUrl.includes('accounts.google.com') ||
+    ct.includes('text/html')
+  );
+}
+
+function isZipBuffer(buf: ArrayBuffer): boolean {
+  if (buf.byteLength < 4) return false;
+  const view = new Uint8Array(buf, 0, 4);
+  return view[0] === 0x50 && view[1] === 0x4b; // 'PK'
+}
+
+function decodeBase64ToZipBlob(base64: string): Blob {
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new Blob([bytes], {type: 'application/zip'});
+}
+
+function sanitizeProfilesForUpdateZip(profiles: ProfileSettings[]): Record<string, unknown>[] {
+  if (!Array.isArray(profiles) || profiles.length === 0) return [];
+  return profiles.slice(0, 12).map((p) => {
+    const raw = p as unknown as Record<string, unknown>;
+    const copy: Record<string, unknown> = {...raw};
+    // Strip heavy base64 blobs/PDF slips so the update request stays tiny (<8 KB)
+    delete copy.photoDataUrl;
+    delete copy.paymentSlips;
+    delete copy.extractedRawText;
+    if (copy.extractedApplicant && typeof copy.extractedApplicant === 'object') {
+      const appCopy = {...(copy.extractedApplicant as Record<string, unknown>)};
+      delete appCopy.rawText;
+      delete appCopy.photoDataUrl;
+      copy.extractedApplicant = appCopy;
+    }
+    if (Array.isArray(copy.webfiles)) {
+      copy.webfiles = (copy.webfiles as Record<string, unknown>[]).map((slot, idx) => ({
+        slotIndex: typeof slot.slotIndex === 'number' ? slot.slotIndex : idx,
+        maxRetries: typeof slot.maxRetries === 'number' ? slot.maxRetries : 3,
+      }));
+    }
+    return copy;
+  });
+}
+
 export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
   const currentBuildId = getInstalledExtensionBuildId();
   const currentBuiltAt = getInstalledExtensionBuiltAt();
   const checkedAt = new Date().toISOString();
+  const inExt = isChromeExtension();
+  const apiBase = inExt ? getPublicOrigin() : '';
+  const versionUrl = `${apiBase}/api/extension/version?t=${Date.now()}`;
+
+  type VersionJson = {
+    ok?: boolean;
+    appVersion?: string;
+    buildId?: string;
+    builtAt?: string;
+    fileCount?: number;
+    dateServer?: ExtensionUpdateInfo['dateServer'];
+    error?: string;
+  };
+
+  let data: VersionJson | null = null;
+  let authRequired = false;
+  let lastError = '';
 
   try {
-    const apiBase = isChromeExtension() ? getPublicOrigin() : '';
-    const res = await fetch(`${apiBase}/api/extension/version?t=${Date.now()}`, {
+    const res = await fetch(versionUrl, {
       method: 'GET',
       cache: 'no-store',
+      credentials: inExt ? 'include' : 'same-origin',
     });
-    const data = (await res.json().catch(() => null)) as {
-      ok?: boolean;
-      appVersion?: string;
-      buildId?: string;
-      builtAt?: string;
-      fileCount?: number;
-      dateServer?: ExtensionUpdateInfo['dateServer'];
-      error?: string;
-    } | null;
-
-    if (!res.ok || !data?.ok || !data.buildId) {
-      return {
-        ok: false,
-        appVersion: BUILD_APP_VERSION,
-        currentBuildId,
-        currentBuiltAt,
-        latestBuildId: '',
-        latestBuiltAt: '',
-        fileCount: 0,
-        updateAvailable: false,
-        checkedAt,
-        error: data?.error || `HTTP ${res.status}`,
-      };
+    if (isHtmlOrCookieGateResponse(res)) {
+      authRequired = true;
+      lastError = 'Preview session cookie required';
+    } else {
+      const parsed = (await res.json().catch(() => null)) as VersionJson | null;
+      if (res.ok && parsed?.ok && parsed.buildId) {
+        data = parsed;
+      } else {
+        lastError = parsed?.error || `HTTP ${res.status}`;
+      }
     }
-
-    const latestBuildId = data.buildId;
-    // Inside Chrome Extension: if installed buildId is missing (older ZIP before updater) or differs from server, update is available
-    const updateAvailable = isChromeExtension()
-      ? !currentBuildId || currentBuildId !== latestBuildId
-      : false;
-
-    return {
-      ok: true,
-      appVersion: data.appVersion || BUILD_APP_VERSION,
-      currentBuildId,
-      currentBuiltAt,
-      latestBuildId,
-      latestBuiltAt: data.builtAt || '',
-      fileCount: Number(data.fileCount || 0),
-      updateAvailable,
-      checkedAt,
-      dateServer: data.dateServer,
-    };
   } catch (err) {
+    lastError = err instanceof Error ? err.message : 'Network error';
+  }
+
+  // Fallback to MV3 background service worker (bypasses CORS inside Chrome Extension)
+  if (!data && inExt) {
+    const bgRes = await sendBgUpdaterRequest<{
+      ok?: boolean;
+      authRequired?: boolean;
+      data?: VersionJson;
+      error?: string;
+    }>({
+      type: 'BG_CHECK_EXTENSION_VERSION',
+      url: versionUrl,
+    });
+    if (bgRes?.ok && bgRes.data?.buildId) {
+      data = bgRes.data;
+      authRequired = false;
+      lastError = '';
+    } else if (bgRes?.authRequired) {
+      authRequired = true;
+      lastError = bgRes.error || lastError;
+    } else if (bgRes?.error && bgRes.error !== 'Unknown action') {
+      lastError = bgRes.error;
+    }
+  }
+
+  if (!data || !data.buildId) {
     return {
       ok: false,
       appVersion: BUILD_APP_VERSION,
@@ -174,14 +297,33 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
       fileCount: 0,
       updateAvailable: false,
       checkedAt,
-      error: err instanceof Error ? err.message : 'Network error',
+      authRequired: authRequired || (inExt && /failed to fetch/i.test(lastError)),
+      error: lastError || 'Could not reach update server.',
     };
   }
+
+  const latestBuildId = data.buildId;
+  // Inside Chrome Extension: if installed buildId is missing (older ZIP before updater) or differs from server, update is available
+  const updateAvailable = inExt ? !currentBuildId || currentBuildId !== latestBuildId : false;
+
+  return {
+    ok: true,
+    appVersion: data.appVersion || BUILD_APP_VERSION,
+    currentBuildId,
+    currentBuiltAt,
+    latestBuildId,
+    latestBuiltAt: data.builtAt || '',
+    fileCount: Number(data.fileCount || 0),
+    updateAvailable,
+    checkedAt,
+    dateServer: data.dateServer,
+  };
 }
 
 export async function fetchLatestExtensionZipBlob(
   profiles: ProfileSettings[],
-  prefs?: Record<string, unknown>
+  prefs?: Record<string, unknown>,
+  lang: Language = 'bn'
 ): Promise<{blob: Blob; buildId: string; fileName: string}> {
   const relayOrigin = getPublicOrigin();
   const rawOrigin =
@@ -189,31 +331,126 @@ export async function fetchLatestExtensionZipBlob(
       ? window.location.origin.replace(/\/+$/, '')
       : relayOrigin;
 
-  const apiBase = isChromeExtension() ? getPublicOrigin() : '';
-  const response = await fetch(`${apiBase}/api/extension/build-zip?t=${Date.now()}`, {
-    method: 'POST',
-    cache: 'no-store',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({
-      profiles,
-      prefs,
-      relayOrigin,
-      rawOrigin,
-    }),
+  const inExt = isChromeExtension();
+  const apiBase = inExt ? relayOrigin : '';
+  const ts = Date.now();
+  const postUrl = `${apiBase}/api/extension/build-zip?t=${ts}`;
+  const getUrl = `${apiBase}/api/extension/download-zip?t=${ts}&relayOrigin=${encodeURIComponent(
+    relayOrigin
+  )}`;
+
+  const slimPayload = JSON.stringify({
+    profiles: sanitizeProfilesForUpdateZip(profiles),
+    prefs: prefs && typeof prefs === 'object' ? prefs : undefined,
+    relayOrigin,
+    rawOrigin,
   });
 
-  if (!response.ok) {
-    const errPayload = (await response.json().catch(() => null)) as {error?: string} | null;
-    throw new Error(errPayload?.error || `Update server returned HTTP ${response.status}`);
+  let sawAuthGate = false;
+  let lastErrorMsg = '';
+
+  const tryDirectFetch = async (
+    url: string,
+    init: RequestInit
+  ): Promise<{blob: Blob; buildId: string} | null> => {
+    try {
+      const response = await fetch(url, init);
+      if (isHtmlOrCookieGateResponse(response)) {
+        sawAuthGate = true;
+        return null;
+      }
+      if (!response.ok) {
+        const errPayload = (await response.json().catch(() => null)) as {error?: string} | null;
+        lastErrorMsg = errPayload?.error || `HTTP ${response.status}`;
+        return null;
+      }
+      const buf = await response.arrayBuffer();
+      if (!isZipBuffer(buf)) {
+        sawAuthGate = true;
+        return null;
+      }
+      return {
+        blob: new Blob([buf], {type: 'application/zip'}),
+        buildId: response.headers.get('X-Extension-Build-Id') || BUILD_APP_VERSION,
+      };
+    } catch (err) {
+      lastErrorMsg = err instanceof Error ? err.message : 'Network error';
+      return null;
+    }
+  };
+
+  // Tier 1: Preflight-free POST using text/plain (no OPTIONS preflight!) with slim payload + credentials
+  const tier1 = await tryDirectFetch(postUrl, {
+    method: 'POST',
+    cache: 'no-store',
+    credentials: inExt ? 'include' : 'same-origin',
+    headers: {'Content-Type': 'text/plain;charset=UTF-8'},
+    body: slimPayload,
+  });
+  if (tier1) {
+    return {...tier1, fileName: 'Slot-Master-Pro-Extension.zip'};
   }
 
-  const buildId = response.headers.get('X-Extension-Build-Id') || BUILD_APP_VERSION;
-  const blob = await response.blob();
-  return {
-    blob,
-    buildId,
-    fileName: 'Slot-Master-Pro-Extension.zip',
-  };
+  // Tier 2: Preflight-free GET download endpoint (zero request body, works across strict proxies)
+  const tier2 = await tryDirectFetch(getUrl, {
+    method: 'GET',
+    cache: 'no-store',
+    credentials: inExt ? 'include' : 'same-origin',
+  });
+  if (tier2) {
+    return {...tier2, fileName: 'Slot-Master-Pro-Extension.zip'};
+  }
+
+  // Tier 3: Inside Chrome Extension, proxy through MV3 background service worker (host_permissions bypasses CORS)
+  if (inExt) {
+    const bgAttempts: Array<{url: string; method: 'POST' | 'GET'; body?: string}> = [
+      {url: postUrl, method: 'POST', body: slimPayload},
+      {url: getUrl, method: 'GET'},
+    ];
+    for (const attempt of bgAttempts) {
+      const bgRes = await sendBgUpdaterRequest<{
+        ok?: boolean;
+        authRequired?: boolean;
+        base64?: string;
+        buildId?: string;
+        error?: string;
+      }>({
+        type: 'BG_FETCH_EXTENSION_ZIP',
+        url: attempt.url,
+        method: attempt.method,
+        body: attempt.body,
+      });
+      if (bgRes?.ok && bgRes.base64) {
+        return {
+          blob: decodeBase64ToZipBlob(bgRes.base64),
+          buildId: bgRes.buildId || BUILD_APP_VERSION,
+          fileName: 'Slot-Master-Pro-Extension.zip',
+        };
+      }
+      if (bgRes?.authRequired) {
+        sawAuthGate = true;
+      } else if (bgRes?.error && bgRes.error !== 'Unknown action') {
+        lastErrorMsg = bgRes.error;
+      }
+    }
+  }
+
+  // If preview session cookie is missing or Chrome blocked cross-origin fetch due to cookie redirect, show clear recovery error
+  if (sawAuthGate || (inExt && /failed to fetch/i.test(lastErrorMsg))) {
+    throw new ExtensionUpdateFetchError(
+      'PREVIEW_AUTH_REQUIRED',
+      lang === 'en'
+        ? 'Server session refresh needed in Chrome. Click "Open Web Portal" below (wait 2 seconds), then click Direct Update again — or use "Browser Direct ZIP Download".'
+        : 'Chrome-এ আপডেট সার্ভারের সেশন চালু করতে হবে। নিচের "ওয়েব পোর্টাল খুলুন" বাটনে ক্লিক করে ২ সেকেন্ড পর আবার চেষ্টা করুন — অথবা "ব্রাউজারে সরাসরি ZIP ডাউনলোড" চাপুন।'
+    );
+  }
+
+  throw new ExtensionUpdateFetchError(
+    'NETWORK_ERROR',
+    lang === 'en'
+      ? `Could not download latest update (${lastErrorMsg || 'network error'}). Please try "Browser Direct ZIP Download" below.`
+      : `নতুন আপডেট ডাউনলোড করা যায়নি (${lastErrorMsg || 'নেটওয়ার্ক সমস্যা'})। অনুগ্রহ করে নিচের "ব্রাউজারে সরাসরি ZIP ডাউনলোড" বাটন ব্যবহার করুন।`
+  );
 }
 
 function extractBuildIdFromBootJs(content: string): string {
@@ -345,7 +582,7 @@ export async function performDirectFolderUpdate(options: {
   );
 
   onProgress?.({phase: 'downloading', written: 0, total: 0});
-  const {blob, buildId: headerBuildId} = await fetchLatestExtensionZipBlob(profiles, prefs);
+  const {blob, buildId: headerBuildId} = await fetchLatestExtensionZipBlob(profiles, prefs, lang);
 
   onProgress?.({phase: 'extracting', written: 0, total: 0});
   const {default: JSZip} = await import('jszip');

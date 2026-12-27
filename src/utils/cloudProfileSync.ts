@@ -16,7 +16,11 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import {db, handleFirestoreError, OperationType} from '../firebase';
-import {createDefaultProfile, DEMO_PROFILE_ID} from '../data/ivacCatalog';
+import {
+  createDefaultProfile,
+  DEMO_PROFILE_ID,
+  isLegacyDemoOrPresetProfile,
+} from '../data/ivacCatalog';
 import type {PaymentProvider, ProfileSettings} from '../types';
 
 export interface CloudProfileExtractedSummary {
@@ -298,9 +302,49 @@ function hydrateProfileFromCloud(
   };
 }
 
+function isBlankOrLegacyCloudDoc(cloud: CloudProfileRecord): boolean {
+  if (!cloud?.id || cloud.id === DEMO_PROFILE_ID) return true;
+  if (
+    isLegacyDemoOrPresetProfile({
+      id: cloud.id,
+      applicantName: cloud.applicantName,
+      email: cloud.email,
+      phone: cloud.phone,
+      portalUserNote: cloud.portalUserNote,
+      extractedApplicant: cloud.extractedSummary
+        ? {
+            sourceSlotIndex: 0,
+            sourceFileName: '',
+            fullName: cloud.extractedSummary.fullName || '',
+            bgdrNo: cloud.extractedSummary.bgdrNo || '',
+            mobileNo: cloud.extractedSummary.mobileNo || '',
+            email: cloud.extractedSummary.email || '',
+            passportNo: cloud.extractedSummary.passportNo || '',
+            dateOfBirth: cloud.extractedSummary.dateOfBirth || '',
+            photoDataUrl: null,
+            extractedAt: '',
+          }
+        : null,
+    })
+  ) {
+    return true;
+  }
+  const hasAnyData = Boolean(
+    (cloud.applicantName || '').trim() ||
+      (cloud.email || '').trim() ||
+      (cloud.phone || '').trim() ||
+      (cloud.portalUserNote || '').trim() ||
+      (cloud.extractedSummary?.fullName || '').trim() ||
+      (cloud.extractedSummary?.bgdrNo || '').trim() ||
+      (cloud.extractedSummary?.passportNo || '').trim()
+  );
+  return !hasAnyData;
+}
+
 export function mergeCloudProfilesIntoLocal(
   localProfiles: ProfileSettings[],
-  cloudDocs: CloudProfileRecord[]
+  cloudDocs: CloudProfileRecord[],
+  deletedIds?: ReadonlySet<string>
 ): {
   mergedProfiles: ProfileSettings[];
   addedCount: number;
@@ -321,7 +365,8 @@ export function mergeCloudProfilesIntoLocal(
   let updatedCount = 0;
 
   for (const cloud of cloudDocs) {
-    if (!cloud?.id || cloud.id === DEMO_PROFILE_ID) continue;
+    if (isBlankOrLegacyCloudDoc(cloud)) continue;
+    if (deletedIds && deletedIds.has(cloud.id)) continue;
     const existing = localById.get(cloud.id);
     if (!existing) {
       const hydrated = hydrateProfileFromCloud(cloud);
@@ -397,7 +442,19 @@ export async function pushAllProfilesToCloud(
 ): Promise<{syncedCount: number; deviceLabel: string; syncedAtMs: number}> {
   const path = `userCloudProfiles/${uid}/profiles`;
   const realProfiles = profiles
-    .filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID)
+    .filter((p) => {
+      if (p.isDemo || p.id === DEMO_PROFILE_ID) return false;
+      if (isLegacyDemoOrPresetProfile(p)) return false;
+      const hasAnyPdf = p.webfiles.some((w) => Boolean(w.fileName || w.fileId));
+      const hasAnyField = Boolean(
+        p.applicantName.trim() ||
+          p.phone.trim() ||
+          p.email.trim() ||
+          p.portalUserNote.trim() ||
+          p.extractedApplicant
+      );
+      return hasAnyPdf || hasAnyField;
+    })
     .slice(0, 50);
   const deviceLabel = getReadableDeviceLabel();
   const nowMs = Date.now();
