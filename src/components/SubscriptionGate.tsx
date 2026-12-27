@@ -3,6 +3,7 @@ import type {User} from 'firebase/auth';
 import {
   ArrowUpCircle,
   CheckCircle2,
+  ClipboardPaste,
   Clock,
   Copy,
   ExternalLink,
@@ -272,11 +273,20 @@ export function SubscriptionGate({
     }
   }, [isExtensionMode]);
 
-  const applySavedEmail = (em: string) => {
-    const clean = em.trim();
+  const cleanEmailText = (raw: string): string => {
+    const cleaned = String(raw || '')
+      .replace(/[\u200B-\u200D\uFEFF\r\n\t]+/g, ' ')
+      .trim();
+    const match = cleaned.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+    return (match ? match[0] : cleaned.replace(/\s+/g, '')).trim();
+  };
+
+  const applySavedEmail = (em: string, focusPassword = true) => {
+    const clean = cleanEmailText(em);
     if (!clean) return;
+    setLoginEmail(clean);
     const el = loginEmailRef.current;
-    if (el) {
+    if (el && el.value !== clean) {
       const nativeSetter = Object.getOwnPropertyDescriptor(
         window.HTMLInputElement.prototype,
         'value'
@@ -286,16 +296,56 @@ export function SubscriptionGate({
       } else {
         el.value = clean;
       }
-      el.setAttribute('value', clean);
       el.dispatchEvent(new Event('input', {bubbles: true}));
       el.dispatchEvent(new Event('change', {bubbles: true}));
     }
-    setLoginEmail(clean);
     setEmailFilledFlash(true);
     window.setTimeout(() => setEmailFilledFlash(false), 1600);
-    window.setTimeout(() => {
-      loginPasswordRef.current?.focus();
-    }, 80);
+    if (focusPassword) {
+      window.setTimeout(() => {
+        loginPasswordRef.current?.focus();
+      }, 80);
+    }
+  };
+
+  const handleLoginEmailPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const raw = e.clipboardData?.getData('text/plain') || e.clipboardData?.getData('text') || '';
+    if (!raw) return;
+    e.preventDefault();
+    const cleaned = cleanEmailText(raw);
+    if (!cleaned) return;
+    applySavedEmail(cleaned, false);
+  };
+
+  const handlePasteEmailFromClipboard = async () => {
+    setAuthNotice(null);
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        const text = await navigator.clipboard.readText();
+        const cleaned = cleanEmailText(text);
+        if (cleaned) {
+          applySavedEmail(cleaned, false);
+          loginEmailRef.current?.focus();
+          return;
+        }
+      }
+      setAuthNotice({
+        type: 'err',
+        text:
+          lang === 'en'
+            ? 'Clipboard is empty — copy your email first, then click Paste.'
+            : 'ক্লিপবোর্ডে কোনো ইমেইল পাওয়া যায়নি — আগে ইমেইল কপি করে তারপর পেস্ট বাটনে ক্লিক করুন।',
+      });
+    } catch {
+      loginEmailRef.current?.focus();
+      setAuthNotice({
+        type: 'err',
+        text:
+          lang === 'en'
+            ? 'Click inside the email box and press Ctrl+V to paste.'
+            : 'ইমেইল বক্সে ক্লিক করে Ctrl+V চেপে পেস্ট করুন।',
+      });
+    }
   };
 
   const [signupName, setSignupName] = useState('');
@@ -806,7 +856,7 @@ export function SubscriptionGate({
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-[#060C16] text-slate-900 dark:text-slate-100 flex flex-col">
-      {/* Compact Header */}
+      {/* Main Title Bar + Dedicated Utility Action Bar Below */}
       <header className="sticky top-0 z-20 border-b border-slate-200 dark:border-slate-800/80 bg-white/95 dark:bg-[#070E17]/95 backdrop-blur-md">
         <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 h-14">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -828,8 +878,11 @@ export function SubscriptionGate({
               </div>
             </div>
           </div>
+        </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+        {/* Dedicated Second Action Bar below Main Title Bar */}
+        <div className="border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/90 dark:bg-[#0A1320]">
+          <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between sm:justify-end gap-1.5 px-3 sm:px-4 py-1.5">
             {isExtensionMode && (
               <button
                 type="button"
@@ -858,7 +911,7 @@ export function SubscriptionGate({
                   ? 'Switch language to Bengali'
                   : 'Switch language to English'
               }
-              className="inline-flex h-8 min-w-[34px] items-center justify-center rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0F1B2B] px-2 text-[11px] font-extrabold text-emerald-700 dark:text-emerald-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              className="inline-flex h-8 min-w-[38px] items-center justify-center rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-white dark:bg-[#0F1B2B] px-2.5 text-[11px] font-extrabold text-emerald-700 dark:text-emerald-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
               <span className="leading-none">{lang === 'en' ? 'EN' : 'বাং'}</span>
             </button>
@@ -866,13 +919,22 @@ export function SubscriptionGate({
               type="button"
               onClick={onThemeToggle}
               aria-label="Toggle theme"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0F1B2B] cursor-pointer"
+              className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-white dark:bg-[#0F1B2B] px-2.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
               {theme === 'dark' ? (
-                <Sun className="h-3.5 w-3.5 text-amber-400" />
+                <Sun className="h-3.5 w-3.5 text-amber-400 shrink-0" />
               ) : (
-                <Moon className="h-3.5 w-3.5 text-slate-600" />
+                <Moon className="h-3.5 w-3.5 text-slate-600 shrink-0" />
               )}
+              <span className="leading-none">
+                {theme === 'dark'
+                  ? lang === 'en'
+                    ? 'Light'
+                    : 'লাইট'
+                  : lang === 'en'
+                  ? 'Dark'
+                  : 'ডার্ক'}
+              </span>
             </button>
             {user && (
               <button
@@ -884,7 +946,7 @@ export function SubscriptionGate({
                     : `লগআউট (${user.email || 'অ্যাকাউন্ট'})`
                 }
                 aria-label={lang === 'en' ? 'Sign Out' : 'লগআউট'}
-                className="inline-flex h-9 sm:h-8 items-center justify-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 text-[11px] font-bold text-rose-700 dark:text-rose-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 text-[11px] font-bold text-rose-700 dark:text-rose-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
               >
                 <LogOut className="h-3.5 w-3.5 shrink-0" />
                 <span className="leading-none">{lang === 'en' ? 'Logout' : 'লগআউট'}</span>
@@ -1261,25 +1323,45 @@ export function SubscriptionGate({
                           </span>
                         )}
                       </div>
-                      <input
-                        ref={loginEmailRef}
-                        id="smp-login-email"
-                        name="email"
-                        type="email"
-                        inputMode="email"
-                        required
-                        autoComplete="email"
-                        list={savedLoginEmails.length > 0 ? 'smp-saved-emails-list' : undefined}
-                        defaultValue={loginEmail}
-                        onChange={(e) => setLoginEmail(e.target.value)}
-                        onInput={(e) => setLoginEmail(e.currentTarget.value)}
-                        placeholder="example@gmail.com"
-                        className={`w-full rounded-lg border bg-white dark:bg-[#0D1624] px-3 py-2.5 text-xs text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none transition-colors ${
-                          emailFilledFlash
-                            ? 'border-emerald-500 ring-1 ring-emerald-500/40'
-                            : 'border-slate-300 dark:border-slate-700'
-                        }`}
-                      />
+                      <div className="relative">
+                        <input
+                          ref={loginEmailRef}
+                          id="smp-login-email"
+                          name="email"
+                          type="text"
+                          inputMode="email"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          required
+                          autoComplete="username email"
+                          list={savedLoginEmails.length > 0 ? 'smp-saved-emails-list' : undefined}
+                          value={loginEmail}
+                          onPaste={handleLoginEmailPaste}
+                          onChange={(e) => setLoginEmail(e.target.value)}
+                          onInput={(e) => setLoginEmail(e.currentTarget.value)}
+                          onAnimationStart={(e) => {
+                            if (e.animationName === 'smpAutofillStart' && e.currentTarget.value) {
+                              setLoginEmail(e.currentTarget.value);
+                            }
+                          }}
+                          placeholder="example@gmail.com"
+                          className={`w-full rounded-lg border bg-white dark:bg-[#0D1624] pl-3 pr-16 py-2.5 text-xs text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none transition-colors ${
+                            emailFilledFlash
+                              ? 'border-emerald-500 ring-1 ring-emerald-500/40'
+                              : 'border-slate-300 dark:border-slate-700'
+                          }`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handlePasteEmailFromClipboard()}
+                          title={lang === 'en' ? 'Paste email from clipboard' : 'ক্লিপবোর্ড থেকে ইমেইল পেস্ট করুন'}
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-2 py-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer"
+                        >
+                          <ClipboardPaste className="h-3 w-3 shrink-0" />
+                          <span>{lang === 'en' ? 'Paste' : 'পেস্ট'}</span>
+                        </button>
+                      </div>
                       {savedLoginEmails.length > 0 && (
                         <>
                           <datalist id="smp-saved-emails-list">
@@ -1406,11 +1488,21 @@ export function SubscriptionGate({
                         {lang === 'en' ? 'Email Address *' : 'ইমেইল ঠিকানা *'}
                       </label>
                       <input
-                        type="email"
+                        type="text"
+                        inputMode="email"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
                         required
                         maxLength={160}
                         autoComplete="email"
                         value={signupEmail}
+                        onPaste={(e) => {
+                          const raw = e.clipboardData?.getData('text/plain') || e.clipboardData?.getData('text') || '';
+                          if (!raw) return;
+                          e.preventDefault();
+                          setSignupEmail(cleanEmailText(raw));
+                        }}
                         onChange={(e) => setSignupEmail(e.target.value)}
                         placeholder="example@gmail.com"
                         className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-3 py-2.5 text-xs text-slate-900 dark:text-slate-100 focus:border-sky-500 focus:outline-none"

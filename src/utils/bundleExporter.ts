@@ -4929,6 +4929,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }, sendResponse);
   }
 
+  if (msg.type === 'SYNC_PDFS_TO_TABS') {
+    return runMessageAsync(async () => {
+      await broadcastToPortalTabs({
+        type: 'EXT_PDFS_UPDATED',
+        activeProfilePdfs: msg.activeProfilePdfs || null,
+      });
+      return { ok: true };
+    }, sendResponse);
+  }
+
   if (msg.type === 'SYNC_SETTINGS_TO_TABS') {
     return runMessageAsync(async () => {
       await broadcastToPortalTabs({
@@ -7472,10 +7482,31 @@ export function getExtensionContentJs(): string {
     });
   }
 
-  function assignFilesToInput(target, filesArray, alsoTryDrop) {
+  function queryAllDeep(selector, rootNode) {
+    const out = [];
+    const visited = new Set();
+    const walk = (root) => {
+      if (!root || visited.has(root)) return;
+      visited.add(root);
+      try {
+        const matched = root.querySelectorAll(selector);
+        for (const el of Array.from(matched)) out.push(el);
+        const all = root.querySelectorAll('*');
+        for (const el of Array.from(all)) {
+          if (el.shadowRoot && el.id !== 'slot-master-pro-hud') {
+            walk(el.shadowRoot);
+          }
+        }
+      } catch (_e) {}
+    };
+    walk(rootNode || document);
+    return out;
+  }
+
+  function assignFilesToInput(target, filesArray) {
     const dt = new DataTransfer();
     for (const f of filesArray) dt.items.add(f);
-    // Reset value & React valueTracker first so re-uploading the same PDF after "Appointment not found.. Try again" always fires React onChange
+    // Reset value & React valueTracker first so re-uploading the same PDF always fires React onChange
     try { target.value = ''; } catch (_e) {}
     try {
       const tracker = target._valueTracker;
@@ -7488,21 +7519,44 @@ export function getExtensionContentJs(): string {
     } catch (_e) {
       target.files = dt.files;
     }
-    target.dispatchEvent(new Event('input', { bubbles: true }));
-    target.dispatchEvent(new Event('change', { bubbles: true }));
+    target.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    target.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
     const dropTarget = target.closest('label, [class*="upload" i], [class*="drop" i], [role="button"], form');
-    if (alsoTryDrop && dropTarget) {
-      try {
-        const dropEvt = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt });
-        dropTarget.dispatchEvent(dropEvt);
-      } catch (_e) {}
-    }
     const highlightTarget =
       isVisible(target) ? target : dropTarget || target.closest('form') || target;
     try {
       highlightTarget.style.outline = '2px solid #10b981';
       setTimeout(() => { highlightTarget.style.outline = ''; }, 2800);
     } catch (_e) {}
+  }
+
+  function dispatchDropFilesToElement(dropEl, filesArray) {
+    if (!dropEl || !filesArray || filesArray.length === 0) return false;
+    try {
+      const dt = new DataTransfer();
+      for (const f of filesArray) dt.items.add(f);
+      for (const evtType of ['dragenter', 'dragover', 'drop']) {
+        let evt;
+        try {
+          evt = new DragEvent(evtType, { bubbles: true, cancelable: true, composed: true, dataTransfer: dt });
+        } catch (_e) {
+          evt = new Event(evtType, { bubbles: true, cancelable: true, composed: true });
+        }
+        try {
+          if (!evt.dataTransfer || evt.dataTransfer.files.length === 0) {
+            Object.defineProperty(evt, 'dataTransfer', { value: dt, configurable: true });
+          }
+        } catch (_e2) {}
+        dropEl.dispatchEvent(evt);
+      }
+      try {
+        dropEl.style.outline = '2px solid #10b981';
+        setTimeout(() => { dropEl.style.outline = ''; }, 2800);
+      } catch (_e) {}
+      return true;
+    } catch (_e) {
+      return false;
+    }
   }
 
   function getDisplayedApplicantCount() {
@@ -7520,65 +7574,162 @@ export function getExtensionContentJs(): string {
     return false;
   }
 
+  function normalizeModalBtnText(el) {
+    return String(el?.innerText || el?.textContent || el?.value || el?.getAttribute?.('aria-label') || '')
+      .replace(/[→➜➔⟶▶►»›•·]+/g, ' ')
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
+
+  function isConfirmModalActionButton(el) {
+    if (!el || el.closest?.('#slot-master-pro-hud')) return false;
+    if (!isVisible(el) || el.disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
+    const t = normalizeModalBtnText(el);
+    if (!t || t.length > 36) return false;
+    // Never click background page actions or cancel/close/download buttons
+    if (
+      t.includes('mission') ||
+      t.includes('ivac center') ||
+      t.includes('all information') ||
+      t.includes('cancel') ||
+      t.includes('close') ||
+      t.includes('back') ||
+      t.includes('download') ||
+      t.includes('delete') ||
+      t.includes('remove')
+    ) {
+      return false;
+    }
+    return (
+      t === 'confirm' ||
+      t === 'confirm to continue' ||
+      t === 'confirm & continue' ||
+      t === 'confirm and continue' ||
+      t === 'confirm & proceed' ||
+      t === 'confirm and proceed' ||
+      t === 'yes, confirm' ||
+      t === 'continue' ||
+      t === 'proceed'
+    );
+  }
+
   function handleIvacConfirmContinueModal() {
     if (!isIvacSite || !isTopFrame || !appEnabled) return false;
     if (!(autoAdvanceSteps || autoFillOnLoad || currentState === 'running')) return false;
-    if (Date.now() - lastConfirmModalAt < 850) return false;
+    if (Date.now() - lastConfirmModalAt < 750) return false;
 
     const matchModalText = (txt) =>
       txt.includes('confirm to continue') ||
       txt.includes('proceed to uploading your web files') ||
+      txt.includes('proceed to uploading your webfile') ||
       txt.includes('confirm to proceed');
 
-    let modalContainers = Array.from(
-      document.querySelectorAll(
-        '[role="dialog"], [aria-modal="true"], .modal, [class*="modal" i], [class*="dialog" i], [class*="popup" i], div[class*="fixed"], div[class*="rounded"]'
-      )
-    ).filter((el) => {
-      if (!isVisible(el) || el.closest('#slot-master-pro-hud')) return false;
-      const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-      if (!txt || txt.length > 900) return false;
-      return matchModalText(txt);
-    });
+    const bodyTextLower = String(document.body?.innerText || '')
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    if (!matchModalText(bodyTextLower)) return false;
 
-    // Fallback: locate the heading text "Confirm to continue" directly and walk up to its card container
-    if (modalContainers.length === 0) {
-      const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, p, div')).filter(
-        (el) => isVisible(el) && !el.closest('#slot-master-pro-hud')
-      );
-      for (const h of headings) {
-        const ht = String(h.innerText || h.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-        if (ht.length <= 90 && matchModalText(ht)) {
-          let anc = h.parentElement;
-          for (let d = 0; d < 6 && anc && anc !== document.body; d++) {
-            const btnCheck = anc.querySelector('button, [role="button"], a');
-            if (btnCheck && isVisible(btnCheck)) {
-              modalContainers.push(anc);
-              break;
-            }
-            anc = anc.parentElement;
-          }
+    const clickableSelector =
+      'button, [role="button"], a, input[type="submit"], input[type="button"], div[class*="cursor-pointer"], div[class*="bg-orange"], div[class*="rounded-full"]';
+
+    const findBestBtnInScope = (scope) => {
+      const rawBtns = Array.from(scope.querySelectorAll(clickableSelector)).filter((b) => {
+        if (!isConfirmModalActionButton(b)) return false;
+        const tag = String(b.tagName || '').toLowerCase();
+        if (tag === 'div') {
+          // Only accept a div if it doesn't contain a real button inside it and looks clickable
+          if (b.querySelector('button, [role="button"], a')) return false;
+          const st = window.getComputedStyle(b);
+          if (st.cursor !== 'pointer') return false;
         }
+        return true;
+      });
+      if (rawBtns.length === 0) return null;
+      // Prefer exact "confirm" button, then real <button>, then topmost/last in DOM (React portals)
+      rawBtns.sort((a, b) => {
+        const ta = normalizeModalBtnText(a);
+        const tb = normalizeModalBtnText(b);
+        const sa = (ta === 'confirm' ? 10 : 0) + (a.tagName === 'BUTTON' ? 5 : 0);
+        const sb = (tb === 'confirm' ? 10 : 0) + (b.tagName === 'BUTTON' ? 5 : 0);
+        if (sb !== sa) return sb - sa;
+        const za = getEffectiveZIndex(a);
+        const zb = getEffectiveZIndex(b);
+        if (zb !== za) return zb - za;
+        const pos = a.compareDocumentPosition(b);
+        return pos & Node.DOCUMENT_POSITION_FOLLOWING ? 1 : -1;
+      });
+      return rawBtns[0];
+    };
+
+    // Tier 1: Find the innermost high-z modal card that contains BOTH the modal text AND a valid Confirm button
+    let targetBtn = null;
+    const modalCandidates = [];
+    const containers = queryAllDeep(
+      '[role="dialog"], [aria-modal="true"], dialog[open], .modal, [class*="modal" i], [class*="dialog" i], [class*="popup" i], div[class*="fixed"], div[class*="z-50"], div[class*="rounded"]'
+    );
+    for (const el of containers) {
+      if (!isVisible(el) || el.closest?.('#slot-master-pro-hud')) continue;
+      const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      if (!txt || txt.length > 900 || !matchModalText(txt)) continue;
+      const btn = findBestBtnInScope(el);
+      if (!btn) continue;
+      const rect = el.getBoundingClientRect();
+      modalCandidates.push({
+        el,
+        btn,
+        z: getEffectiveZIndex(el),
+        area: Math.max(1, rect.width * rect.height),
+      });
+    }
+
+    if (modalCandidates.length > 0) {
+      // Keep innermost containers that have a valid button, then sort by highest z-index and smallest card area
+      const deduped = modalCandidates.filter(
+        (c) => !modalCandidates.some((o) => o !== c && c.el.contains(o.el))
+      );
+      deduped.sort((a, b) => {
+        if (b.z !== a.z) return b.z - a.z;
+        return a.area - b.area;
+      });
+      targetBtn = deduped[0].btn;
+    }
+
+    // Tier 2: Direct button-first fallback across document & Shadow Roots when modal text is visible on screen
+    if (!targetBtn) {
+      const allBtns = queryAllDeep(clickableSelector).filter((b) => {
+        if (!isConfirmModalActionButton(b)) return false;
+        if (b.tagName === 'DIV') {
+          if (b.querySelector('button, [role="button"], a')) return false;
+          if (window.getComputedStyle(b).cursor !== 'pointer') return false;
+        }
+        return true;
+      });
+      if (allBtns.length > 0) {
+        allBtns.sort((a, b) => {
+          const za = getEffectiveZIndex(a);
+          const zb = getEffectiveZIndex(b);
+          if (zb !== za) return zb - za;
+          const ta = normalizeModalBtnText(a);
+          const tb = normalizeModalBtnText(b);
+          const sa = (ta === 'confirm' ? 10 : 0) + (a.tagName === 'BUTTON' ? 5 : 0);
+          const sb = (tb === 'confirm' ? 10 : 0) + (b.tagName === 'BUTTON' ? 5 : 0);
+          if (sb !== sa) return sb - sa;
+          const pos = a.compareDocumentPosition(b);
+          return pos & Node.DOCUMENT_POSITION_FOLLOWING ? 1 : -1;
+        });
+        targetBtn = allBtns[0];
       }
     }
 
-    if (modalContainers.length === 0) return false;
-    // Pick innermost modal/card container
-    const modal =
-      modalContainers.find((c) => !modalContainers.some((o) => o !== c && c.contains(o))) ||
-      modalContainers[0];
-    const btns = Array.from(modal.querySelectorAll('button, [role="button"], a')).filter((b) => {
-      if (!isVisible(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
-      const t = String(b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-      return t === 'confirm' || t.startsWith('confirm') || t === 'continue' || t === 'proceed';
-    });
-
-    if (btns.length === 0) return false;
+    if (!targetBtn) return false;
+    const clickTarget = targetBtn.closest?.('button, [role="button"], a') || targetBtn;
     lastConfirmModalAt = Date.now();
     lastAdvanceAt = Date.now();
     lastAdvanceSig = '';
     try {
-      smartClickElement(btns[0]);
+      smartClickElement(clickTarget);
       flashHud('CONFIRMED');
       setHudHint('Auto-clicked "Confirm" to upload webfiles');
       reportLiveStep(
@@ -7587,7 +7738,8 @@ export function getExtensionContentJs(): string {
         '"Confirm to continue" পপআপে স্বয়ংক্রিয়ভাবে Confirm ক্লিক করা হয়েছে।',
         'success'
       );
-      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 450);
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 380);
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 950);
       return true;
     } catch (_e) {
       return false;
@@ -7595,11 +7747,11 @@ export function getExtensionContentJs(): string {
   }
 
   function findPdfFileInputs() {
-    const allInputs = Array.from(document.querySelectorAll('input[type="file"]')).filter((el) => {
-      if (el.disabled || el.closest('#slot-master-pro-hud')) return false;
+    const allInputs = queryAllDeep('input[type="file"]').filter((el) => {
+      if (el.disabled || el.closest?.('#slot-master-pro-hud')) return false;
       const accept = String(el.accept || '').toLowerCase();
       // Skip image-only photo/avatar upload inputs
-      if (accept && accept.includes('image') && !accept.includes('pdf')) return false;
+      if (accept && accept.includes('image') && !accept.includes('pdf') && !accept.includes('*')) return false;
       return true;
     });
     const pdfInputs = allInputs.filter((el) => {
@@ -7610,6 +7762,7 @@ export function getExtensionContentJs(): string {
         ctx.includes('pdf') ||
         ctx.includes('webfile') ||
         ctx.includes('web file') ||
+        ctx.includes('applicant') ||
         ctx.includes('application') ||
         ctx.includes('document')
       );
@@ -7617,29 +7770,81 @@ export function getExtensionContentJs(): string {
     return pdfInputs.length > 0 ? pdfInputs : allInputs;
   }
 
+  function findPdfDropzoneTargets() {
+    const candidates = queryAllDeep('label, [role="button"], button, div, section').filter((el) => {
+      if (!isVisible(el) || el.closest?.('#slot-master-pro-hud')) return false;
+      const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      if (!txt || txt.length > 180) return false;
+      return (
+        txt.includes('upload primary applicant') ||
+        txt.includes('upload webfile') ||
+        txt.includes('upload web file') ||
+        txt.includes('upload applicant') ||
+        (txt.includes('webfile') && txt.includes('upload'))
+      );
+    });
+    // Keep innermost matching upload card(s)
+    return candidates.filter((el) => !candidates.some((other) => other !== el && el.contains(other)));
+  }
+
   function attachPdfToFileInput(slotIndex, fileName, base64) {
     try {
       const file = base64ToPdfFile(fileName, base64);
       const pool = findPdfFileInputs();
-      if (pool.length === 0) return { ok: false, error: 'No PDF file upload input found on this page' };
-
-      const target = pool[Number(slotIndex)] || pool[0];
-      assignFilesToInput(target, [file], false);
-      lastPdfAttachedAt = Date.now();
-      return { ok: true };
+      if (pool.length > 0) {
+        const target = pool[Number(slotIndex)] || pool[0];
+        assignFilesToInput(target, [file]);
+        lastPdfAttachedAt = Date.now();
+        return { ok: true };
+      }
+      const dropzones = findPdfDropzoneTargets();
+      if (dropzones.length > 0) {
+        const dz = dropzones[Number(slotIndex)] || dropzones[0];
+        if (dispatchDropFilesToElement(dz, [file])) {
+          lastPdfAttachedAt = Date.now();
+          return { ok: true };
+        }
+      }
+      return { ok: false, error: 'No PDF file upload input found on this page' };
     } catch (err) {
       return { ok: false, error: err?.message || 'PDF attach failed' };
     }
   }
 
-  async function getSyncedPdfsForProfile(profile) {
+  function pickNonEmptyPdfList(profile) {
     const pid = String(profile?.id || '');
-    if (pid && cachedProfilePdfsMap && cachedProfilePdfsMap[pid]?.files) {
-      return cachedProfilePdfsMap[pid].files;
+    const bgdr = String(profile?.bgdrNo || '').trim().toUpperCase();
+    const filterValid = (arr) => (Array.isArray(arr) ? arr.filter((item) => item && item.base64) : []);
+
+    if (pid && cachedProfilePdfsMap && cachedProfilePdfsMap[pid]) {
+      const list = filterValid(cachedProfilePdfsMap[pid].files);
+      if (list.length > 0) return list;
     }
-    if (cachedProfilePdfs && (!pid || cachedProfilePdfs.profileId === pid) && Array.isArray(cachedProfilePdfs.files)) {
-      return cachedProfilePdfs.files;
+    if (cachedProfilePdfs && (!pid || cachedProfilePdfs.profileId === pid)) {
+      const list = filterValid(cachedProfilePdfs.files);
+      if (list.length > 0) return list;
     }
+    // Fallback by BGDR match across profilePdfsMap
+    if (bgdr && cachedProfilePdfsMap && typeof cachedProfilePdfsMap === 'object') {
+      for (const bundle of Object.values(cachedProfilePdfsMap)) {
+        const list = filterValid(bundle?.files);
+        if (list.some((f) => String(f.bgdrNo || '').trim().toUpperCase() === bgdr)) {
+          return list;
+        }
+      }
+    }
+    // Final fallback: if activeProfilePdfs has valid PDFs (e.g. tab bound before profile ID sync), use it
+    if (cachedProfilePdfs) {
+      const list = filterValid(cachedProfilePdfs.files);
+      if (list.length > 0) return list;
+    }
+    return [];
+  }
+
+  async function getSyncedPdfsForProfile(profile) {
+    const fromCache = pickNonEmptyPdfList(profile);
+    if (fromCache.length > 0) return fromCache;
+
     const store = await safeStorageGet(['activeProfilePdfs', 'profilePdfsMap']);
     if (store?.profilePdfsMap && typeof store.profilePdfsMap === 'object') {
       cachedProfilePdfsMap = store.profilePdfsMap;
@@ -7647,25 +7852,20 @@ export function getExtensionContentJs(): string {
     if (store?.activeProfilePdfs) {
       cachedProfilePdfs = store.activeProfilePdfs;
     }
-    if (pid && cachedProfilePdfsMap?.[pid]?.files) {
-      return cachedProfilePdfsMap[pid].files;
-    }
-    if (cachedProfilePdfs && (!pid || cachedProfilePdfs.profileId === pid) && Array.isArray(cachedProfilePdfs.files)) {
-      return cachedProfilePdfs.files;
-    }
-    return [];
+    return pickNonEmptyPdfList(profile);
   }
 
   async function autoAttachProfilePdfs(profile, forceManual) {
     if (!isIvacSite || !profile) return { attached: 0, hasInputs: false };
-    if (!forceManual && (!appEnabled || !(autoFillOnLoad || currentState === 'running'))) {
+    if (!forceManual && (!appEnabled || !(autoFillOnLoad || autoAdvanceSteps || currentState === 'running'))) {
       return { attached: 0, hasInputs: false };
     }
 
     const pool = findPdfFileInputs();
-    if (pool.length === 0) return { attached: 0, hasInputs: false };
+    const dropzones = findPdfDropzoneTargets();
+    if (pool.length === 0 && dropzones.length === 0) return { attached: 0, hasInputs: false };
 
-    const pdfItems = (await getSyncedPdfsForProfile(profile)).filter((item) => item && item.base64);
+    const pdfItems = await getSyncedPdfsForProfile(profile);
     if (pdfItems.length === 0) {
       if (forceManual || Date.now() - lastNoPdfHintAt > 15000) {
         lastNoPdfHintAt = Date.now();
@@ -7676,12 +7876,26 @@ export function getExtensionContentJs(): string {
 
     const pageTextLower = String(document.body?.innerText || '').toLowerCase();
     const applicantCount = getDisplayedApplicantCount();
+    const isCurrentlyUploading =
+      pageTextLower.includes('uploading...') ||
+      pageTextLower.includes('processing pdf') ||
+      pageTextLower.includes('verifying webfile');
+    if (!forceManual && isCurrentlyUploading) {
+      return { attached: 0, hasInputs: true };
+    }
+
     const hasUploadRetryErr =
       applicantCount === 0 &&
       (pageTextLower.includes('appointment not found') ||
         pageTextLower.includes('try again') ||
         pageTextLower.includes('failed to upload') ||
         pageTextLower.includes('something went wrong'));
+
+    // Also auto-retry if Total number of applicants is STILL 0 more than 3.2s after our previous attach attempt
+    const stillZeroAfterPreviousAttach =
+      applicantCount === 0 &&
+      lastPdfAttachedAt > 0 &&
+      Date.now() - lastPdfAttachedAt > 3200;
 
     const pid = String(profile.id || 'default');
     const pathKey = String(location.pathname || '/');
@@ -7692,13 +7906,12 @@ export function getExtensionContentJs(): string {
         if (k.startsWith(\`\${pathKey}|\`)) attachedPdfKeys.delete(k);
       }
     } else if (
-      hasUploadRetryErr &&
+      (hasUploadRetryErr || stillZeroAfterPreviousAttach) &&
       (autoAdvanceSteps || autoFillOnLoad || currentState === 'running') &&
       webfileRetryCount < 25 &&
-      Date.now() - lastWebfileRetryAt > 2400 &&
-      Date.now() - lastPdfAttachedAt > 1900
+      Date.now() - lastWebfileRetryAt > 2500 &&
+      Date.now() - lastPdfAttachedAt > 2000
     ) {
-      // IVAC returned "Appointment not found.. Try again" while Total applicants is still 0 — clear cache & auto-retry!
       webfileRetryCount += 1;
       lastWebfileRetryAt = Date.now();
       isAutoRetry = true;
@@ -7710,10 +7923,25 @@ export function getExtensionContentJs(): string {
     }
 
     const forceReassign = Boolean(forceManual || isAutoRetry);
+    // On odd retries (or when no <input type="file"> exists), try dropzone drag-and-drop fallback cleanly
+    const useDropFallback =
+      (pool.length === 0 && dropzones.length > 0) ||
+      (isAutoRetry && webfileRetryCount % 2 === 1 && dropzones.length > 0);
     let attached = 0;
 
-    // Case 1: Single multi-file upload input (e.g., React Dropzone with multiple attribute)
-    if (pool.length === 1 && pool[0].multiple) {
+    if (useDropFallback && dropzones.length > 0) {
+      const sig = \`\${pathKey}|\${pid}|drop|\${pdfItems.map((p) => p.fileId || p.fileName).join(',')}\`;
+      if (forceReassign || !attachedPdfKeys.has(sig)) {
+        try {
+          const files = [base64ToPdfFile(pdfItems[0].fileName, pdfItems[0].base64)];
+          if (dispatchDropFilesToElement(dropzones[0], files)) {
+            attachedPdfKeys.add(sig);
+            attached += files.length;
+          }
+        } catch (_e) {}
+      }
+    } else if (pool.length === 1 && pool[0].multiple) {
+      // Case 1: Single multi-file upload input
       const target = pool[0];
       const sig = \`\${pathKey}|\${pid}|multi|\${pdfItems.map((p) => p.fileId || p.fileName).join(',')}\`;
       const alreadyOnPage =
@@ -7731,12 +7959,12 @@ export function getExtensionContentJs(): string {
       ) {
         try {
           const files = pdfItems.map((item) => base64ToPdfFile(item.fileName, item.base64));
-          assignFilesToInput(target, files, true);
+          assignFilesToInput(target, files);
           attachedPdfKeys.add(sig);
           attached += files.length;
         } catch (_e) {}
       }
-    } else {
+    } else if (pool.length > 0) {
       // Case 2: One or more single-file inputs (Primary Applicant's Webfile + optional additional slots)
       for (let idx = 0; idx < pool.length; idx++) {
         const target = pool[idx];
@@ -7755,7 +7983,7 @@ export function getExtensionContentJs(): string {
         }
         try {
           const file = base64ToPdfFile(pdfItem.fileName, pdfItem.base64);
-          assignFilesToInput(target, [file], true);
+          assignFilesToInput(target, [file]);
           attachedPdfKeys.add(sig);
           attached++;
         } catch (_e) {}
@@ -7773,10 +8001,10 @@ export function getExtensionContentJs(): string {
       reportLiveStep(
         'pdf_upload',
         isAutoRetry
-          ? \`IVAC returned "Appointment not found" — auto-retrying Webfile PDF upload (#\${webfileRetryCount}/25).\`
+          ? \`Auto-retrying Webfile PDF upload on IVAC portal (#\${webfileRetryCount}/25).\`
           : \`Auto-uploaded \${attached} Webfile PDF(s) on IVAC portal.\`,
         isAutoRetry
-          ? \`IVAC "Appointment not found" দেখিয়েছে — Webfile PDF পুনরায় অটো-আপলোড হচ্ছে (চেষ্টা #\${webfileRetryCount}/২৫)।\`
+          ? \`লাইভ IVAC পেজে Webfile PDF পুনরায় অটো-আপলোড করা হচ্ছে (চেষ্টা #\${webfileRetryCount}/২৫)।\`
           : \`লাইভ IVAC পেজে \${attached}টি Webfile PDF স্বয়ংক্রিয়ভাবে আপলোড করা হয়েছে।\`,
         isAutoRetry ? 'warn' : 'success'
       );
@@ -10160,11 +10388,15 @@ export function getExtensionContentJs(): string {
         }
         if (changes.activeProfilePdfs?.newValue) {
           cachedProfilePdfs = changes.activeProfilePdfs.newValue;
-          scheduleAutoPass();
+          attachedPdfKeys.clear();
+          webfileRetryCount = 0;
+          runAutoAssistPass(true).catch(() => {});
         }
         if (changes.profilePdfsMap?.newValue && typeof changes.profilePdfsMap.newValue === 'object') {
           cachedProfilePdfsMap = changes.profilePdfsMap.newValue;
-          scheduleAutoPass();
+          attachedPdfKeys.clear();
+          webfileRetryCount = 0;
+          runAutoAssistPass(true).catch(() => {});
         }
         if (Array.isArray(changes.profiles?.newValue)) {
           cachedProfiles = changes.profiles.newValue;
@@ -10360,9 +10592,25 @@ export function getExtensionContentJs(): string {
         }
 
         if (msg.type === 'EXT_PROFILE_UPDATED' && msg.profile) {
+          if (msg.profile.id !== activeProfile?.id) {
+            attachedPdfKeys.clear();
+            webfileRetryCount = 0;
+          }
           activeProfile = msg.profile;
           updateHud();
-          scheduleAutoPass();
+          runAutoAssistPass(true).catch(() => {});
+          reply({ ok: true });
+          return false;
+        }
+
+        if (msg.type === 'EXT_PDFS_UPDATED' && msg.activeProfilePdfs) {
+          cachedProfilePdfs = msg.activeProfilePdfs;
+          if (msg.activeProfilePdfs.profileId) {
+            cachedProfilePdfsMap[msg.activeProfilePdfs.profileId] = msg.activeProfilePdfs;
+          }
+          attachedPdfKeys.clear();
+          webfileRetryCount = 0;
+          runAutoAssistPass(true).catch(() => {});
           reply({ ok: true });
           return false;
         }
@@ -10502,13 +10750,13 @@ export function getExtensionContentJs(): string {
     }
 
     if (appEnabled) {
-      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 300);
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 250);
       autoFlowTimer = setInterval(() => {
         if (!contextAlive || !appEnabled || document.hidden) return;
         if (currentState !== 'running') {
           runAutoAssistPass(false).catch(() => {});
         }
-      }, 3500);
+      }, 900);
     }
 
     if (appEnabled && currentState === 'running') {

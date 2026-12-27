@@ -375,12 +375,37 @@ export async function syncExtProfilePdfs(
   }
 
   const ch = getChrome();
+  const expectedActiveSlots = (profile.webfiles || []).filter((s) => Boolean(s.fileId)).length;
+  const activeFullyLoaded = activeBundle.files.length >= expectedActiveSlots;
   try {
-    ch?.storage?.local?.set?.({
-      activeProfilePdfs: activeBundle,
-      profilePdfsMap,
+    await new Promise<void>((resolve) => {
+      if (!ch?.storage?.local?.set) {
+        resolve();
+        return;
+      }
+      ch.storage.local.set({activeProfilePdfs: activeBundle}, () => {
+        const err = ch.runtime?.lastError;
+        if (!err && activeFullyLoaded) {
+          lastSyncedPdfSignature = fullSig;
+        }
+        resolve();
+      });
     });
-    lastSyncedPdfSignature = fullSig;
+    // Store full multi-profile map separately so large secondary profiles never block activeProfilePdfs
+    ch?.storage?.local?.set?.({profilePdfsMap}, () => {
+      try {
+        void ch.runtime?.lastError;
+      } catch {
+        // Ignore
+      }
+    });
+    // Immediately push active profile PDFs directly to live IVAC tabs without waiting for polling
+    if (activeBundle.files.length > 0) {
+      sendExtMessage({
+        type: 'SYNC_PDFS_TO_TABS',
+        activeProfilePdfs: activeBundle,
+      });
+    }
   } catch {
     // Ignore invalidated context or transient quota error
   }

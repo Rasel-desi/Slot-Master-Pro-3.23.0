@@ -299,9 +299,63 @@ export function ExtensionHeader({
             })}
           </nav>
 
-          {/* Zone 3: Always-Visible Extension Update Action + App ON/OFF Switch + Language (EN/বাং) + Theme Toggle */}
+          {/* Zone 3 (Title Bar Right): Clean Master Power Switch only */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {(isExtensionMode || updateAvailable) && onOpenExtensionUpdater && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={appEnabled}
+              aria-label={
+                lang === 'en'
+                  ? 'Application master power switch'
+                  : 'এ্যাপ্লিকেশন অন/অফ সুইচ'
+              }
+              onClick={onToggleAppEnabled}
+              title={
+                appEnabled
+                  ? lang === 'en'
+                    ? 'Application is ON — click to turn OFF'
+                    : 'এ্যাপ্লিকেশন চালু আছে — বন্ধ করতে ক্লিক করুন'
+                  : lang === 'en'
+                  ? 'Application is OFF — click to turn ON'
+                  : 'এ্যাপ্লিকেশন বন্ধ আছে — চালু করতে ক্লিক করুন'
+              }
+              className={`group inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-semibold whitespace-nowrap transition-all duration-150 active:scale-[0.97] cursor-pointer shrink-0 touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
+                appEnabled
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15 shadow-xs shadow-emerald-500/10'
+                  : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/15 shadow-xs shadow-rose-500/10'
+              }`}
+            >
+              <Power className="h-3 w-3 shrink-0" />
+              <span className="leading-none">
+                {appEnabled
+                  ? lang === 'en'
+                    ? 'ON'
+                    : 'চালু'
+                  : lang === 'en'
+                  ? 'OFF'
+                  : 'বন্ধ'}
+              </span>
+              <span
+                className={`relative inline-flex h-3.5 w-6 shrink-0 items-center rounded-full transition-colors duration-200 ${
+                  appEnabled ? 'bg-emerald-500' : 'bg-rose-500/70 dark:bg-rose-500/60'
+                }`}
+              >
+                <span
+                  className={`inline-block h-2.5 w-2.5 transform rounded-full bg-white shadow-xs transition-transform duration-200 ${
+                    appEnabled ? 'translate-x-3' : 'translate-x-0.5'
+                  }`}
+                />
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {/* Dedicated Second Utility Action Bar (Update · Sound · Language · Theme · Logout) */}
+        <div className="border-t border-slate-100/90 dark:border-slate-800/80 bg-slate-50/90 dark:bg-[#0A1320]">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between lg:justify-end gap-1.5 px-2.5 sm:px-4 md:px-6 py-1.5">
+            {/* 1. Update Button */}
+            {onOpenExtensionUpdater && (
               <button
                 type="button"
                 onClick={onOpenExtensionUpdater}
@@ -314,7 +368,7 @@ export function ExtensionHeader({
                     ? 'Update extension without removing from Chrome'
                     : 'রিমুভ না করেই এক্সটেনশন আপডেট করুন'
                 }
-                className={`relative inline-flex h-9 sm:h-8 items-center gap-1 rounded-lg border px-2 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation ${
+                className={`relative inline-flex h-8 flex-1 sm:flex-initial items-center justify-center gap-1 rounded-lg border px-2 sm:px-2.5 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation ${
                   updateAvailable
                     ? 'border-amber-500/60 bg-amber-500/18 hover:bg-amber-500/28 text-amber-700 dark:text-amber-300'
                     : 'border-emerald-500/45 bg-emerald-500/12 hover:bg-emerald-500/22 text-emerald-700 dark:text-emerald-300'
@@ -331,9 +385,9 @@ export function ExtensionHeader({
               </button>
             )}
 
-            {/* Quick Sound ON/OFF & Volume Control Popover */}
+            {/* 2. Sound ON/OFF & Volume Control Button + Popover */}
             {audio && onAudioChange && (
-              <div ref={soundMenuRef} className="relative shrink-0">
+              <div ref={soundMenuRef} className="relative flex-1 sm:flex-initial shrink-0">
                 <button
                   type="button"
                   onClick={() => {
@@ -352,15 +406,15 @@ export function ExtensionHeader({
                       ? `Sound ${soundActive ? `ON (${soundPct}%)` : 'OFF'} — click to adjust volume`
                       : `সাউন্ড ${soundActive ? `চালু (${soundPct}%)` : 'বন্ধ'} — সাউন্ড অন/অফ ও কমাতে-বাড়াতে ক্লিক করুন`
                   }
-                  className={`inline-flex h-9 sm:h-8 items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                  className={`inline-flex h-8 w-full sm:w-auto items-center justify-center gap-1 rounded-lg border px-2 sm:px-2.5 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
                     soundActive
                       ? 'border-cyan-500/45 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20'
                       : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20'
                   }`}
                 >
                   <SoundIcon className="h-3.5 w-3.5 shrink-0" />
-                  <span className="hidden sm:inline tabular-nums leading-none">
-                    {soundActive ? `${soundPct}%` : lang === 'en' ? 'Mute' : 'অফ'}
+                  <span className="tabular-nums leading-none">
+                    {soundActive ? `${soundPct}%` : lang === 'en' ? 'Off' : 'অফ'}
                   </span>
                 </button>
 
@@ -368,7 +422,7 @@ export function ExtensionHeader({
                   <div
                     role="dialog"
                     aria-label={lang === 'en' ? 'Sound Controls' : 'সাউন্ড কন্ট্রোল'}
-                    className="absolute right-0 top-full mt-1.5 z-50 w-64 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1726] p-3 shadow-2xl shadow-slate-950/30"
+                    className="absolute left-1/2 -translate-x-1/2 sm:left-auto sm:translate-x-0 sm:right-0 top-full mt-1.5 z-50 w-64 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1726] p-3 shadow-2xl shadow-slate-950/30"
                   >
                     <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200/80 dark:border-slate-800">
                       <div className="flex items-center gap-1.5 min-w-0">
@@ -505,55 +559,8 @@ export function ExtensionHeader({
                 )}
               </div>
             )}
-            <button
-              type="button"
-              role="switch"
-              aria-checked={appEnabled}
-              aria-label={
-                lang === 'en'
-                  ? 'Application master power switch'
-                  : 'এ্যাপ্লিকেশন অন/অফ সুইচ'
-              }
-              onClick={onToggleAppEnabled}
-              title={
-                appEnabled
-                  ? lang === 'en'
-                    ? 'Application is ON — click to turn OFF'
-                    : 'এ্যাপ্লিকেশন চালু আছে — বন্ধ করতে ক্লিক করুন'
-                  : lang === 'en'
-                  ? 'Application is OFF — click to turn ON'
-                  : 'এ্যাপ্লিকেশন বন্ধ আছে — চালু করতে ক্লিক করুন'
-              }
-              className={`group inline-flex h-9 sm:h-8 items-center gap-1.5 rounded-lg border px-2 text-[11px] font-semibold whitespace-nowrap transition-all duration-150 active:scale-[0.97] cursor-pointer shrink-0 touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
-                appEnabled
-                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15 shadow-xs shadow-emerald-500/10'
-                  : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/15 shadow-xs shadow-rose-500/10'
-              }`}
-            >
-              <Power className="h-3 w-3 shrink-0" />
-              <span className="hidden sm:inline leading-none">
-                {appEnabled
-                  ? lang === 'en'
-                    ? 'ON'
-                    : 'চালু'
-                  : lang === 'en'
-                  ? 'OFF'
-                  : 'বন্ধ'}
-              </span>
-              <span
-                className={`relative inline-flex h-3.5 w-6 shrink-0 items-center rounded-full transition-colors duration-200 ${
-                  appEnabled ? 'bg-emerald-500' : 'bg-rose-500/70 dark:bg-rose-500/60'
-                }`}
-              >
-                <span
-                  className={`inline-block h-2.5 w-2.5 transform rounded-full bg-white shadow-xs transition-transform duration-200 ${
-                    appEnabled ? 'translate-x-3' : 'translate-x-0.5'
-                  }`}
-                />
-              </span>
-            </button>
 
-            {/* Compact Single EN / বাং Toggle Button */}
+            {/* 3. Language (EN / বাং) Button */}
             <button
               type="button"
               onClick={() => onLangChange(lang === 'en' ? 'bn' : 'en')}
@@ -567,30 +574,36 @@ export function ExtensionHeader({
                   ? 'Switch language to Bengali'
                   : 'Switch language to English'
               }
-              className="inline-flex h-9 sm:h-8 min-w-[34px] items-center justify-center rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0F1B2B] px-2 text-[11px] font-extrabold text-emerald-700 dark:text-emerald-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+              className="inline-flex h-8 flex-1 sm:flex-initial min-w-[44px] items-center justify-center rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-white dark:bg-[#0F1B2B] px-2.5 text-[11px] font-extrabold text-emerald-700 dark:text-emerald-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
             >
               <span className="leading-none">{lang === 'en' ? 'EN' : 'বাং'}</span>
             </button>
 
-            {/* Dark / Light Mode Toggle */}
+            {/* 4. Theme (Dark / Light) Button */}
             <button
               type="button"
               onClick={onThemeToggle}
               title={theme === 'dark' ? t.lightMode : t.darkMode}
               aria-label={theme === 'dark' ? t.lightMode : t.darkMode}
-              className="inline-flex h-9 w-9 sm:h-8 sm:w-auto items-center justify-center gap-1.5 rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0F1B2B] sm:px-2 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+              className="inline-flex h-8 flex-1 sm:flex-initial items-center justify-center gap-1 rounded-lg border border-slate-300/80 dark:border-slate-700/80 bg-white dark:bg-[#0F1B2B] px-2 sm:px-2.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
             >
               {theme === 'dark' ? (
                 <Sun className="h-3.5 w-3.5 text-amber-400 shrink-0" />
               ) : (
                 <Moon className="h-3.5 w-3.5 text-slate-600 shrink-0" />
               )}
-              <span className="hidden 2xl:inline leading-none">
-                {theme === 'dark' ? t.lightMode : t.darkMode}
+              <span className="leading-none">
+                {theme === 'dark'
+                  ? lang === 'en'
+                    ? 'Light'
+                    : 'লাইট'
+                  : lang === 'en'
+                  ? 'Dark'
+                  : 'ডার্ক'}
               </span>
             </button>
 
-            {/* Fixed Top-Right Logout Button (Always in the same exact spot on every panel) */}
+            {/* 5. Logout / Lock Button */}
             {onSignOut && (
               <button
                 type="button"
@@ -598,32 +611,18 @@ export function ExtensionHeader({
                 title={
                   isExtensionMode
                     ? lang === 'en'
-                      ? `Lock Extension (${userEmail || 'Active'})`
-                      : `এক্সটেনশন লক করুন (${userEmail || 'চালু'})`
+                      ? `Lock / Logout (${userEmail || 'Active'})`
+                      : `লগআউট / লক (${userEmail || 'চালু'})`
                     : lang === 'en'
                     ? `Sign Out (${userEmail || 'Account'})`
                     : `লগআউট (${userEmail || 'অ্যাকাউন্ট'})`
                 }
-                aria-label={
-                  isExtensionMode
-                    ? lang === 'en'
-                      ? 'Lock Extension'
-                      : 'এক্সটেনশন লক করুন'
-                    : lang === 'en'
-                    ? 'Sign Out'
-                    : 'লগআউট'
-                }
-                className="inline-flex h-9 sm:h-8 items-center justify-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 text-[11px] font-bold text-rose-700 dark:text-rose-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                aria-label={lang === 'en' ? 'Logout' : 'লগআউট'}
+                className="inline-flex h-8 flex-1 sm:flex-initial items-center justify-center gap-1 rounded-lg border border-rose-500/45 bg-rose-500/10 hover:bg-rose-500/20 px-2 sm:px-2.5 text-[11px] font-bold text-rose-700 dark:text-rose-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
               >
                 <LogOut className="h-3.5 w-3.5 shrink-0" />
-                <span className="hidden sm:inline leading-none">
-                  {isExtensionMode
-                    ? lang === 'en'
-                      ? 'Lock'
-                      : 'লক'
-                    : lang === 'en'
-                    ? 'Logout'
-                    : 'লগআউট'}
+                <span className="leading-none">
+                  {lang === 'en' ? 'Logout' : 'লগআউট'}
                 </span>
               </button>
             )}
