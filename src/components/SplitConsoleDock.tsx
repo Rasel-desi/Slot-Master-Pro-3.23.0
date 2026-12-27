@@ -19,6 +19,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {useState} from 'react';
+import {AnimatePresence, motion} from 'motion/react';
 import type {
   Language,
   LiveOtpTimerState,
@@ -134,7 +135,8 @@ export function SplitConsoleDock({
         </div>
 
         <div className="max-h-[480px] overflow-y-auto divide-y divide-slate-200/80 dark:divide-slate-800/80">
-          {profiles.map((p) => {
+          <AnimatePresence initial={true}>
+          {profiles.map((p, idx) => {
             const st = profileStates[p.id];
             const isSelected = selectedProfileIds.includes(p.id);
             const isActive = p.id === activeProfile.id;
@@ -152,14 +154,37 @@ export function SplitConsoleDock({
               p.extractedApplicant?.photoDataUrl ||
               p.webfiles?.[0]?.extractedApplicant?.photoDataUrl ||
               null;
+            const isRunningRow = pStatus === 'running';
+            const rowGlowClass = isPaid
+              ? 'runner-pulse-confirmed'
+              : isSlotReady
+              ? 'runner-pulse-payment'
+              : isRunningRow
+              ? pStage === 'slot'
+                ? 'runner-pulse-slot'
+                : 'runner-pulse-login'
+              : '';
 
             return (
-              <div
+              <motion.div
                 key={p.id}
+                layout
+                initial={{opacity: 0, x: -10}}
+                animate={{opacity: 1, x: 0}}
+                exit={{opacity: 0, x: 10}}
+                transition={{
+                  opacity: {duration: 0.24, delay: Math.min(idx * 0.04, 0.24)},
+                  x: {type: 'spring', stiffness: 380, damping: 30, delay: Math.min(idx * 0.04, 0.24)},
+                  layout: {duration: 0.24},
+                }}
                 onClick={() => onSelectProfile(p.id)}
-                className={`flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5 transition-colors cursor-pointer ${
+                className={`relative overflow-hidden flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5 transition-colors cursor-pointer ${rowGlowClass} ${
                   isSlotReady
                     ? 'bg-amber-50/70 dark:bg-amber-950/25'
+                    : isPaid
+                    ? 'bg-emerald-50/55 dark:bg-emerald-950/20'
+                    : isRunningRow
+                    ? 'bg-sky-50/45 dark:bg-sky-950/20'
                     : isActive
                     ? 'bg-emerald-50/40 dark:bg-emerald-950/20'
                     : 'hover:bg-slate-50 dark:hover:bg-[#0E1A2C]'
@@ -321,9 +346,10 @@ export function SplitConsoleDock({
                     </button>
                   )}
                 </div>
-              </div>
+              </motion.div>
             );
           })}
+          </AnimatePresence>
         </div>
       </div>
 

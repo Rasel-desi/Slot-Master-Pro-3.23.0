@@ -9,13 +9,79 @@ export const INITIAL_APP_VERSION = '3.26.0';
  * Current compiled build version. Each code release increments the patch digit:
  * 3.26.0 -> 3.26.1 -> 3.26.2 -> 3.26.3 ...
  */
-export const BUILD_APP_VERSION = '3.26.2';
+export const BUILD_APP_VERSION = '3.26.5';
 
 export const DEFAULT_RELEASE_NOTE_EN =
-  'Version 3.26.2 update: Direct New User Registration & Email/Password Login inside the Chrome Extension, plus unified Admin Control Center & Operations Guide.';
+  'Version 3.26.5 update: End-to-End Passphrase-Encrypted Multi-PC Cloud Vault Sync, per-profile live Cloud Sync badges & delete/sync controls, Local Booking History with 1-click Printable Client Receipts & CSV export, plus Run Console quick sound mute and Alt+T / Alt+M / Alt+N keyboard shortcuts.';
 
 export const DEFAULT_RELEASE_NOTE_BN =
-  'ভার্সন 3.26.2 আপডেট: ক্রোম এক্সটেনশন থেকেই নতুন ইউজার তৈরি ও ইমেইল-পাসওয়ার্ড লগইন এবং সমন্বিত অ্যাডমিন পরিচালনা গাইড যুক্ত হয়েছে।';
+  'ভার্সন 3.26.5 আপডেট: মাস্টার পাসওয়ার্ড দিয়ে এনক্রিপ্টেড মাল্টি-পিসি ক্লাউড ভল্ট সিঙ্ক, প্রতিটি প্রোফাইলে লাইভ ক্লাউড সিঙ্ক ব্যাজ ও কন্ট্রোল, লোকাল বুকিং হিস্ট্রি ও ১-ক্লিক প্রিন্ট রিসিট এবং রান কনসোলে দ্রুত সাউন্ড মিউট ও নতুন কীবোর্ড শর্টকাট (Alt+T / Alt+M / Alt+N) যুক্ত হয়েছে।';
+
+export interface VersionChangelogEntry {
+  version: string;
+  titleEn: string;
+  titleBn: string;
+  itemsEn: string[];
+  itemsBn: string[];
+}
+
+export const VERSION_CHANGELOGS: VersionChangelogEntry[] = [
+  {
+    version: '3.26.5',
+    titleEn: 'Encrypted Cloud Vault, Receipts & Speed Controls',
+    titleBn: 'এনক্রিপ্টেড ক্লাউড ভল্ট, রিসিট ও দ্রুত কন্ট্রোল',
+    itemsEn: [
+      'Passphrase-encrypted Multi-PC Cloud Vault Sync for sensitive credentials and cookies',
+      'Per-profile live Cloud/Local sync status indicators with 1-click sync and cloud removal',
+      'Local Booking History with 1-click printable client receipts and CSV export',
+      'Run Console quick Sound Mute toggle, expanded Alt+ shortcuts, and smooth status animations',
+      'Dedicated Shortcut Keys sub-menu in Admin Panel and compact header version indicator',
+    ],
+    itemsBn: [
+      'মাস্টার পাসওয়ার্ড দিয়ে এনক্রিপ্টেড মাল্টি-পিসি ক্লাউড ভল্ট সিঙ্ক',
+      'প্রতিটি প্রোফাইলে লাইভ ক্লাউড/লোকাল সিঙ্ক স্ট্যাটাস ও ১-ক্লিক সিঙ্ক/রিমুভ কন্ট্রোল',
+      'লোকাল বুকিং হিস্ট্রি, ১-ক্লিক প্রিন্ট ক্লায়েন্ট রিসিট ও CSV এক্সপোর্ট',
+      'রান কনসোলে দ্রুত সাউন্ড মিউট, নতুন Alt+ শর্টকাট এবং স্মুথ স্ট্যাটাস অ্যানিমেশন',
+      'অ্যাডমিন প্যানেলে আলাদা শর্টকাট কী সাব-মেনু ও টাইটেলবারে ভার্সন প্রদর্শন',
+    ],
+  },
+  {
+    version: '3.26.4',
+    titleEn: 'Multi-PC Cloud Profile Sync',
+    titleBn: 'মাল্টি-পিসি ক্লাউড প্রোফাইল সিঙ্ক',
+    itemsEn: [
+      'Real-time cloud synchronization for applicant profiles across multiple PCs',
+      'Automatic conflict-safe profile pull and push controls from the main toolbar',
+    ],
+    itemsBn: [
+      'একাধিক পিসিতে অ্যাপ্লিক্যান্ট প্রোফাইলের রিয়েল-টাইম ক্লাউড সিঙ্ক',
+      'মেইন টুলবার থেকেই প্রোফাইল পুশ ও পুল কন্ট্রোল সুবিধা',
+    ],
+  },
+  {
+    version: '3.26.3',
+    titleEn: 'Extension Live Updater & OTP Relay',
+    titleBn: 'এক্সটেনশন লাইভ আপডেটার ও OTP রিলে',
+    itemsEn: [
+      'Direct unpacked Chrome Extension folder updater with file verification',
+      'Universal copyable Android OTP webhook bar across all panels',
+    ],
+    itemsBn: [
+      'আনপ্যাকড ক্রোম এক্সটেনশন ফোল্ডারে সরাসরি আপডেট ও ফাইল ভেরিফিকেশন',
+      'সব প্যানেলে ইউনিভার্সাল Android OTP ওয়েবহুক লিংক বার',
+    ],
+  },
+];
+
+export function parseReleaseNotePoints(rawNote: string): string[] {
+  const cleaned = rawNote.trim();
+  if (!cleaned) return [];
+  const lines = cleaned
+    .split(/\r?\n|•|;/)
+    .map((segment) => segment.replace(/^[-*•\d.)\s]+/, '').trim())
+    .filter(Boolean);
+  return lines.length > 1 ? lines : [cleaned];
+}
 
 const LAST_SEEN_VERSION_KEY = 'smp_last_seen_app_version_v1';
 const SEMVER_REGEX = /^\d+\.\d+\.\d+$/;

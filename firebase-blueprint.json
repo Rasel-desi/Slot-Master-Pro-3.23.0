@@ -148,6 +148,43 @@
           "type": "number",
           "description": "Epoch millisecond timestamp of the latest published version update."
         },
+        "broadcastActive": {
+          "type": "boolean",
+          "description": "Whether the Admin live broadcast banner is currently displayed to all users."
+        },
+        "broadcastLevel": {
+          "type": "string",
+          "enum": ["info", "warning", "urgent"],
+          "description": "Severity styling for the Admin live broadcast banner."
+        },
+        "broadcastTitleEn": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "English headline for the Admin live broadcast banner."
+        },
+        "broadcastTitleBn": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Bengali headline for the Admin live broadcast banner."
+        },
+        "broadcastMessageEn": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400,
+          "description": "English body message for the Admin live broadcast banner."
+        },
+        "broadcastMessageBn": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400,
+          "description": "Bengali body message for the Admin live broadcast banner."
+        },
+        "broadcastUpdatedAtMs": {
+          "type": "number",
+          "description": "Epoch millisecond timestamp when the live broadcast was last updated."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
@@ -285,6 +322,35 @@
           "minLength": 0,
           "maxLength": 60,
           "description": "Human-readable granted duration label (e.g. '2 Hours Trial' or '30 Days')."
+        },
+        "lastExtVersion": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32,
+          "description": "Latest reported Chrome extension or web app semver string."
+        },
+        "lastExtBuildId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "Latest reported build identifier."
+        },
+        "lastClientMode": {
+          "type": "string",
+          "enum": ["extension", "web"],
+          "description": "Whether the subscriber last checked in from the Chrome extension or web portal."
+        },
+        "lastVersionSeenAtMs": {
+          "type": "number",
+          "description": "Epoch millisecond timestamp of the latest client version check-in."
+        },
+        "recentDevices": {
+          "type": "array",
+          "description": "Bounded list (max 8) of recent login device entries ({deviceId, deviceLabel, clientMode, seenAtMs})."
+        },
+        "forceLogoutAtMs": {
+          "type": "number",
+          "description": "Admin-only epoch millisecond timestamp; connected sessions signed in before this timestamp are logged out immediately."
         },
         "createdAt": {
           "type": "string",
@@ -547,6 +613,323 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "UserCloudProfile": {
+      "title": "UserCloudProfile",
+      "description": "Owner-private IVAC applicant profile synced across PCs via Firestore (excludes plaintext portal passwords, session cookies, and binary PDF/photo blobs).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Profile identifier matching the document ID."
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID matching the parent path userId."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Profile display label."
+        },
+        "applicantName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Applicant full name."
+        },
+        "dateOfBirth": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32,
+          "description": "Applicant date of birth string."
+        },
+        "email": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200,
+          "description": "Applicant IVAC contact email."
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32,
+          "description": "Applicant IVAC contact phone number."
+        },
+        "portalUserNote": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300,
+          "description": "Non-secret note such as BGDR or passport reference."
+        },
+        "missionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Selected IVAC mission ID."
+        },
+        "centerId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "Selected IVAC center ID."
+        },
+        "visaCategory": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "Selected visa category ID."
+        },
+        "preferredDates": {
+          "type": "array",
+          "description": "Bounded list (max 20) of preferred ISO appointment date strings."
+        },
+        "retryIntervalSec": {
+          "type": "number",
+          "description": "Retry interval in seconds (0.5 to 60)."
+        },
+        "maxAttemptsPerDate": {
+          "type": "number",
+          "description": "Maximum retry attempts per date (1 to 100)."
+        },
+        "autoPdfRetry": {
+          "type": "boolean",
+          "description": "Whether failed PDF uploads auto-retry."
+        },
+        "maxPdfRetries": {
+          "type": "number",
+          "description": "Maximum PDF upload retry count (0 to 20)."
+        },
+        "autoSelectMission": {
+          "type": "boolean",
+          "description": "Whether IVAC mission and center auto-select."
+        },
+        "autoFillOtp": {
+          "type": "boolean",
+          "description": "Whether incoming Android SMS OTP auto-fills."
+        },
+        "autoJumpToPayment": {
+          "type": "boolean",
+          "description": "Whether assistant jumps to payment once a slot is found."
+        },
+        "paymentProvider": {
+          "type": "string",
+          "enum": ["bkash", "nagad", "rocket", "upay", "card"],
+          "description": "Preferred payment gateway provider."
+        },
+        "androidPairingCode": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "Android OTP Bridge pairing code."
+        },
+        "extractedSummary": {
+          "type": "object",
+          "description": "Optional compact text summary extracted from applicant PDF (no binary/base64 photos)."
+        },
+        "sourceDeviceLabel": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Readable device/browser label that pushed the latest sync."
+        },
+        "clientUpdatedAtMs": {
+          "type": "number",
+          "description": "Client epoch millisecond timestamp used for conflict-safe multi-PC merging."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "uid",
+        "label",
+        "applicantName",
+        "dateOfBirth",
+        "email",
+        "phone",
+        "portalUserNote",
+        "missionId",
+        "centerId",
+        "visaCategory",
+        "preferredDates",
+        "retryIntervalSec",
+        "maxAttemptsPerDate",
+        "autoPdfRetry",
+        "maxPdfRetries",
+        "autoSelectMission",
+        "autoFillOtp",
+        "autoJumpToPayment",
+        "paymentProvider",
+        "androidPairingCode",
+        "sourceDeviceLabel",
+        "clientUpdatedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Append-only immutable audit trail of administrative subscription, key, version, and broadcast actions.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Audit log document ID."
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "activate_subscription",
+            "approve_request",
+            "reject_request",
+            "grant_trial",
+            "suspend_user",
+            "reactivate_user",
+            "reset_device",
+            "force_logout",
+            "create_license_key",
+            "bulk_license_keys",
+            "revoke_license_key",
+            "publish_version",
+            "publish_broadcast",
+            "update_config"
+          ],
+          "description": "Categorized admin operation type."
+        },
+        "actorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Admin Firebase Auth UID who executed the action."
+        },
+        "actorEmail": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Verified email of the admin actor."
+        },
+        "targetId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "description": "Target user UID, key code, request ID, or config ID."
+        },
+        "targetLabel": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200,
+          "description": "Readable target identifier (subscriber email, key prefix, or version)."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "description": "Concise human-readable description of the change."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "action",
+        "actorUid",
+        "actorEmail",
+        "targetId",
+        "targetLabel",
+        "summary",
+        "createdAt"
+      ]
+    },
+    "UserCloudVault": {
+      "title": "UserCloudVault",
+      "description": "Owner-private end-to-end AES-GCM encrypted payment vault blob synced across PCs (zero plaintext credentials stored in Firestore).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID matching the document ID."
+        },
+        "salt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Base64 PBKDF2 salt for client-side key derivation."
+        },
+        "iv": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Base64 AES-GCM initialization vector."
+        },
+        "ciphertext": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100000,
+          "description": "Base64 AES-GCM encrypted vault payload."
+        },
+        "credentialCount": {
+          "type": "number",
+          "description": "Number of encrypted credentials inside the vault blob (0 to 200)."
+        },
+        "sourceDeviceLabel": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Readable device/browser label that last synced this encrypted vault."
+        },
+        "clientUpdatedAtMs": {
+          "type": "number",
+          "description": "Client epoch millisecond timestamp of the latest vault sync."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "uid",
+        "salt",
+        "iv",
+        "ciphertext",
+        "credentialCount",
+        "sourceDeviceLabel",
+        "clientUpdatedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -560,7 +943,7 @@
       "schema": {
         "$ref": "#/entities/SubscriptionAppConfig"
       },
-      "description": "Global dynamic subscription packages, pricing, payment details, and gating config (singleton: subscriptionSettings)."
+      "description": "Global dynamic subscription packages, pricing, payment details, live broadcast banner, and gating config (singleton: subscriptionSettings)."
     },
     "/subscriptions/{userId}": {
       "schema": {
@@ -579,6 +962,24 @@
         "$ref": "#/entities/LicenseKey"
       },
       "description": "Single-use subscription activation license keys generated by Admin."
+    },
+    "/userCloudProfiles/{userId}/profiles/{profileId}": {
+      "schema": {
+        "$ref": "#/entities/UserCloudProfile"
+      },
+      "description": "Owner-private multi-PC cloud-synced IVAC applicant profiles keyed by verified user UID."
+    },
+    "/userCloudVault/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserCloudVault"
+      },
+      "description": "Owner-private end-to-end AES-GCM encrypted payment vault synced across PCs."
+    },
+    "/adminAuditLogs/{logId}": {
+      "schema": {
+        "$ref": "#/entities/AdminAuditLog"
+      },
+      "description": "Admin-only immutable append-only audit log of subscription, license key, version, and broadcast operations."
     }
   }
 }

@@ -113,8 +113,22 @@ export interface SubscriptionAppConfig {
   releaseNoteEn?: string;
   releaseNoteBn?: string;
   versionUpdatedAtMs?: number;
+  broadcastActive?: boolean;
+  broadcastLevel?: 'info' | 'warning' | 'urgent';
+  broadcastTitleEn?: string;
+  broadcastTitleBn?: string;
+  broadcastMessageEn?: string;
+  broadcastMessageBn?: string;
+  broadcastUpdatedAtMs?: number;
   updatedAt?: Timestamp;
   updatedBy?: string;
+}
+
+export interface SubscriberDeviceEntry {
+  deviceId: string;
+  deviceLabel: string;
+  clientMode: 'extension' | 'web';
+  seenAtMs: number;
 }
 
 export interface UserSubscriptionRecord {
@@ -138,6 +152,12 @@ export interface UserSubscriptionRecord {
   isTrial?: boolean;
   trialUsed?: boolean;
   durationLabel?: string;
+  lastExtVersion?: string;
+  lastExtBuildId?: string;
+  lastClientMode?: 'extension' | 'web';
+  lastVersionSeenAtMs?: number;
+  recentDevices?: SubscriberDeviceEntry[];
+  forceLogoutAtMs?: number;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -322,6 +342,13 @@ export const DEFAULT_SUBSCRIPTION_CONFIG: SubscriptionAppConfig = {
   releaseNoteEn: DEFAULT_RELEASE_NOTE_EN,
   releaseNoteBn: DEFAULT_RELEASE_NOTE_BN,
   versionUpdatedAtMs: 0,
+  broadcastActive: false,
+  broadcastLevel: 'info',
+  broadcastTitleEn: '',
+  broadcastTitleBn: '',
+  broadcastMessageEn: '',
+  broadcastMessageBn: '',
+  broadcastUpdatedAtMs: 0,
 };
 
 export const PLAN_DURATION_DAYS: Record<string, number> = {
@@ -859,6 +886,19 @@ function parseSubscriptionConfigData(data: Partial<SubscriptionAppConfig>): Subs
       typeof data.versionUpdatedAtMs === 'number' && Number.isFinite(data.versionUpdatedAtMs)
         ? Math.max(0, Math.round(data.versionUpdatedAtMs))
         : 0,
+    broadcastActive: Boolean(data.broadcastActive),
+    broadcastLevel:
+      data.broadcastLevel === 'warning' || data.broadcastLevel === 'urgent'
+        ? data.broadcastLevel
+        : 'info',
+    broadcastTitleEn: trimMax(data.broadcastTitleEn || '', 120),
+    broadcastTitleBn: trimMax(data.broadcastTitleBn || '', 120),
+    broadcastMessageEn: trimMax(data.broadcastMessageEn || '', 400),
+    broadcastMessageBn: trimMax(data.broadcastMessageBn || '', 400),
+    broadcastUpdatedAtMs:
+      typeof data.broadcastUpdatedAtMs === 'number' && Number.isFinite(data.broadcastUpdatedAtMs)
+        ? Math.max(0, Math.round(data.broadcastUpdatedAtMs))
+        : 0,
   };
 }
 
@@ -942,6 +982,19 @@ export async function saveSubscriptionConfig(
       typeof cfg.versionUpdatedAtMs === 'number' && Number.isFinite(cfg.versionUpdatedAtMs)
         ? Math.max(0, Math.round(cfg.versionUpdatedAtMs))
         : Date.now(),
+    broadcastActive: Boolean(cfg.broadcastActive),
+    broadcastLevel:
+      cfg.broadcastLevel === 'warning' || cfg.broadcastLevel === 'urgent'
+        ? cfg.broadcastLevel
+        : ('info' as const),
+    broadcastTitleEn: trimMax(cfg.broadcastTitleEn || '', 120),
+    broadcastTitleBn: trimMax(cfg.broadcastTitleBn || '', 120),
+    broadcastMessageEn: trimMax(cfg.broadcastMessageEn || '', 400),
+    broadcastMessageBn: trimMax(cfg.broadcastMessageBn || '', 400),
+    broadcastUpdatedAtMs:
+      typeof cfg.broadcastUpdatedAtMs === 'number' && Number.isFinite(cfg.broadcastUpdatedAtMs)
+        ? Math.max(0, Math.round(cfg.broadcastUpdatedAtMs))
+        : 0,
     updatedAt: serverTimestamp(),
     updatedBy: trimMax(adminUid, 128),
   };
@@ -972,10 +1025,44 @@ export async function saveSubscriptionConfig(
       releaseNoteEn: payload.releaseNoteEn,
       releaseNoteBn: payload.releaseNoteBn,
       versionUpdatedAtMs: payload.versionUpdatedAtMs,
+      broadcastActive: payload.broadcastActive,
+      broadcastLevel: payload.broadcastLevel,
+      broadcastTitleEn: payload.broadcastTitleEn,
+      broadcastTitleBn: payload.broadcastTitleBn,
+      broadcastMessageEn: payload.broadcastMessageEn,
+      broadcastMessageBn: payload.broadcastMessageBn,
+      broadcastUpdatedAtMs: payload.broadcastUpdatedAtMs,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
+}
+
+export async function adminPublishBroadcastNotice(
+  currentConfig: SubscriptionAppConfig,
+  adminUid: string,
+  notice: {
+    active: boolean;
+    level: 'info' | 'warning' | 'urgent';
+    titleEn: string;
+    titleBn: string;
+    messageEn: string;
+    messageBn: string;
+  }
+): Promise<SubscriptionAppConfig> {
+  return saveSubscriptionConfig(
+    {
+      ...currentConfig,
+      broadcastActive: Boolean(notice.active),
+      broadcastLevel: notice.level,
+      broadcastTitleEn: trimMax(notice.titleEn, 120),
+      broadcastTitleBn: trimMax(notice.titleBn, 120),
+      broadcastMessageEn: trimMax(notice.messageEn, 400),
+      broadcastMessageBn: trimMax(notice.messageBn, 400),
+      broadcastUpdatedAtMs: Date.now(),
+    },
+    adminUid
+  );
 }
 
 export async function adminPublishVersionUpdate(
@@ -1057,6 +1144,61 @@ export async function bindFirstDeviceToSubscription(
     });
   } catch {
     // Already bound or non-owner — server session guard handles authoritative check
+  }
+}
+
+export async function reportSubscriberClientVersion(
+  uid: string,
+  info: {
+    version: string;
+    buildId: string;
+    mode: 'extension' | 'web';
+    deviceId?: string;
+    deviceLabel?: string;
+    existingDevices?: SubscriberDeviceEntry[];
+  }
+): Promise<void> {
+  if (!uid) return;
+  try {
+    const nowMs = Date.now();
+    const clientMode: 'extension' | 'web' = info.mode === 'extension' ? 'extension' : 'web';
+    const payload: Record<string, unknown> = {
+      lastExtVersion: trimMax(info.version || BUILD_APP_VERSION, 32),
+      lastExtBuildId: trimMax(info.buildId || '', 64),
+      lastClientMode: clientMode,
+      lastVersionSeenAtMs: nowMs,
+      updatedAt: serverTimestamp(),
+    };
+
+    const cleanDeviceId = trimMax(info.deviceId || '', 128);
+    if (cleanDeviceId) {
+      const cleanLabel = trimMax(info.deviceLabel || 'Browser', 120) || 'Browser';
+      const prior = Array.isArray(info.existingDevices) ? info.existingDevices : [];
+      const sanitizedPrior: SubscriberDeviceEntry[] = prior
+        .filter((d) => d && typeof d.deviceId === 'string' && d.deviceId.trim() && d.deviceId !== cleanDeviceId)
+        .map((d) => ({
+          deviceId: trimMax(d.deviceId, 128),
+          deviceLabel: trimMax(d.deviceLabel || 'Browser', 120),
+          clientMode: d.clientMode === 'extension' ? 'extension' : 'web',
+          seenAtMs: typeof d.seenAtMs === 'number' && Number.isFinite(d.seenAtMs) ? Math.max(0, Math.round(d.seenAtMs)) : 0,
+        }));
+      const merged: SubscriberDeviceEntry[] = [
+        {
+          deviceId: cleanDeviceId,
+          deviceLabel: cleanLabel,
+          clientMode,
+          seenAtMs: nowMs,
+        },
+        ...sanitizedPrior,
+      ]
+        .sort((a, b) => b.seenAtMs - a.seenAtMs)
+        .slice(0, 8);
+      payload.recentDevices = merged;
+    }
+
+    await updateDoc(doc(db, 'subscriptions', uid), payload);
+  } catch {
+    // Best-effort telemetry; ignore if doc does not exist yet or user is suspended
   }
 }
 
@@ -1800,6 +1942,32 @@ export async function adminDeleteSubscription(uid: string): Promise<void> {
   }
 }
 
+export async function adminForceRemoteLogout(
+  sub: UserSubscriptionRecord,
+  adminUid: string,
+  opts?: {resetDeviceBinding?: boolean}
+): Promise<number> {
+  const path = `subscriptions/${sub.uid}`;
+  const nowMs = Date.now();
+  const updatePayload: Record<string, unknown> = {
+    forceLogoutAtMs: nowMs,
+    activatedBy: trimMax(adminUid, 128),
+    updatedAt: serverTimestamp(),
+  };
+  if (opts?.resetDeviceBinding) {
+    updatePayload.boundDeviceId = '';
+    updatePayload.boundDeviceLabel = '';
+  }
+
+  try {
+    await updateDoc(doc(db, 'subscriptions', sub.uid), updatePayload);
+    void notifyServerForceLogout(sub.uid);
+    return nowMs;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function adminCreateLicenseKey(
   adminUid: string,
   opts: {
@@ -1851,6 +2019,84 @@ export async function adminCreateLicenseKey(
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function adminCreateBulkLicenseKeys(
+  adminUid: string,
+  opts: {
+    planId: SubscriptionPlanId;
+    planName?: string;
+    durationDays: number;
+    durationMinutes?: number;
+    isTrial?: boolean;
+    maxBrowsers?: number;
+    maxTabs?: number;
+    assignedEmail?: string;
+    label?: string;
+  },
+  quantity: number
+): Promise<LicenseKeyRecord[]> {
+  const safeCount = clampNumber(quantity, 1, 50, 1);
+  if (safeCount === 1) {
+    const single = await adminCreateLicenseKey(adminUid, opts);
+    return [single];
+  }
+
+  const hasMinutes = typeof opts.durationMinutes === 'number' && opts.durationMinutes > 0;
+  const durationMinutes = hasMinutes ? clampNumber(opts.durationMinutes, 1, 5_256_000, 60) : undefined;
+  const durationDays = hasMinutes
+    ? Math.max(0, Math.round((durationMinutes || 60) / 1440))
+    : clampNumber(opts.durationDays, 1, 3650, PLAN_DURATION_DAYS[opts.planId] || 30);
+
+  const batch = writeBatch(db);
+  const created: LicenseKeyRecord[] = [];
+  const usedCodes = new Set<string>();
+
+  for (let i = 0; i < safeCount; i += 1) {
+    let keyCode = generateRandomLicenseKey('SMP');
+    while (usedCodes.has(keyCode)) {
+      keyCode = generateRandomLicenseKey('SMP');
+    }
+    usedCodes.add(keyCode);
+
+    const payload: Record<string, unknown> = {
+      keyCode,
+      planId: sanitizePlanId(opts.planId),
+      planName: trimMax(opts.planName || opts.planId, 120),
+      durationDays,
+      isTrial: Boolean(opts.isTrial || opts.planId === 'trial'),
+      maxBrowsers: clampNumber(opts.maxBrowsers, 1, 20, 1),
+      maxTabs: clampNumber(opts.maxTabs, 1, 20, 1),
+      status: 'active' as const,
+      assignedEmail: '',
+      label: trimMax(
+        opts.label ? `${opts.label} #${i + 1}` : `Batch #${i + 1}/${safeCount}`,
+        120
+      ),
+      redeemedByUid: '',
+      redeemedByEmail: '',
+      createdBy: trimMax(adminUid, 128),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (durationMinutes !== undefined) {
+      payload.durationMinutes = durationMinutes;
+    }
+
+    batch.set(doc(db, 'licenseKeys', keyCode), payload);
+    created.push({
+      ...(payload as unknown as LicenseKeyRecord),
+      createdAt: undefined,
+      updatedAt: undefined,
+    });
+  }
+
+  try {
+    await batch.commit();
+    return created;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'licenseKeys');
   }
 }
 
@@ -2070,6 +2316,24 @@ async function notifyServerRevocationState(uid: string, revoked: boolean): Promi
   }
 }
 
+async function notifyServerForceLogout(uid: string): Promise<void> {
+  try {
+    const user = auth.currentUser;
+    if (!user) return;
+    const idToken = await user.getIdToken();
+    await fetch(`${resolveSubscriptionApiBase()}/api/subscription/force-logout`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({uid}),
+    });
+  } catch {
+    // Non-blocking sync to server lease store
+  }
+}
+
 export interface ApprovalEmailSendResult {
   ok: boolean;
   sent: boolean;
@@ -2153,5 +2417,75 @@ export function clearStoredExtPass(): void {
     localStorage.removeItem(EXT_PASS_STORAGE_KEY);
   } catch {
     // ignore
+  }
+}
+
+export type AdminAuditAction =
+  | 'activate_subscription'
+  | 'approve_request'
+  | 'reject_request'
+  | 'grant_trial'
+  | 'suspend_user'
+  | 'reactivate_user'
+  | 'reset_device'
+  | 'force_logout'
+  | 'create_license_key'
+  | 'bulk_license_keys'
+  | 'revoke_license_key'
+  | 'publish_version'
+  | 'publish_broadcast'
+  | 'update_config';
+
+export interface AdminAuditLogRecord {
+  id: string;
+  action: AdminAuditAction;
+  actorUid: string;
+  actorEmail: string;
+  targetId: string;
+  targetLabel: string;
+  summary: string;
+  createdAt?: Timestamp;
+}
+
+export async function recordAdminAuditLog(params: {
+  action: AdminAuditAction;
+  actorUid: string;
+  actorEmail: string;
+  targetId?: string;
+  targetLabel?: string;
+  summary: string;
+}): Promise<void> {
+  const safeUid = trimMax(params.actorUid, 128).replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeEmail = trimMax(params.actorEmail, 200);
+  const safeSummary = trimMax(params.summary, 400);
+  if (!safeUid || safeEmail.length < 3 || !safeSummary) return;
+
+  const logId = `aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    await setDoc(doc(db, 'adminAuditLogs', logId), {
+      id: logId,
+      action: params.action,
+      actorUid: safeUid,
+      actorEmail: safeEmail,
+      targetId: trimMax(params.targetId || '', 128),
+      targetLabel: trimMax(params.targetLabel || '', 200),
+      summary: safeSummary,
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn('[SlotMasterPro] Non-blocking audit log write warning:', err);
+  }
+}
+
+export async function fetchAdminAuditLogs(maxItems = 50): Promise<AdminAuditLogRecord[]> {
+  const path = 'adminAuditLogs';
+  try {
+    const q = query(collection(db, path), limit(clampNumber(maxItems, 1, 100, 50)));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as AdminAuditLogRecord)
+      .sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
   }
 }

@@ -1,17 +1,72 @@
-import {Copy, Crop, Download, Eye, EyeOff, FileText, FileUp, FolderUp, Loader2, LogIn, Pencil, Plus, Printer, RefreshCw, Search, Send, Share2, ShieldCheck, Smartphone, Trash2, CheckCircle2, AlertCircle, CalendarDays, Upload, User, X, Zap} from 'lucide-react';
+import {AlertTriangle, Cloud, CloudOff, CloudUpload, Copy, Crop, Download, Eye, EyeOff, FileText, FileUp, FolderUp, Loader2, LogIn, Pencil, Plus, Printer, RefreshCw, Search, Send, Share2, ShieldCheck, Smartphone, Tag, Trash2, CheckCircle2, AlertCircle, CalendarDays, Upload, User, Wallet, X, Zap} from 'lucide-react';
 import {COPY} from '../data/i18n';
 import {createDefaultProfile, DEFAULT_AVAILABLE_DATES, DEMO_PROFILE_ID, INDIAN_VISA_PRESETS, IVAC_MISSIONS, PAYMENT_PROVIDERS, VISA_CATEGORIES} from '../data/ivacCatalog';
-import type {Language, LiveOtpTimerState, PaymentProvider, ProfileSettings, RoundRobinState, VaultCredential, WebfileSlot} from '../types';
+import type {Language, LiveOtpTimerState, PaymentProvider, ProfilePriorityTag, ProfileSettings, RoundRobinState, VaultCredential, WebfileSlot} from '../types';
 import {formatBytes, savePdfFile, getPdfFile, deletePdfFile} from '../utils/pdfStore';
 import {computeBlobSha256, extractApplicantFromPdf, matchProfileFieldsFromApplicant, normalizeDateToIso, normalizeEmailForMatch, normalizeMobileForMatch, prewarmPdfWorker, validateAdditionalPdfContactMatch} from '../utils/pdfExtractor';
 import {syncProfileLabel} from '../utils/profileLabel';
+import {findDuplicateProfileIdentifiers, findProfileIdentityMismatches, getPdfSlotAgeDays} from './PreDropReadinessBar';
 import {ApplicantDetailsCard} from './ApplicantDetailsCard';
 import {BulkPdfImportModal} from './BulkPdfImportModal';
 import {PdfPreviewModal} from './PdfPreviewModal';
 import {PdfPhotoCropModal} from './PdfPhotoCropModal';
 import {ProfileOtpTimerBar} from './ProfileOtpTimerBar';
+import {CloudProfileSyncBar, type CloudProfileSyncStatus} from './CloudProfileSyncBar';
 import {useEffect, useMemo, useRef, useState} from 'react';
 import type {ApplicantPdfDetails} from '../types';
+
+const PRIORITY_TAG_META: Record<
+  ProfilePriorityTag,
+  {labelEn: string; labelBn: string; badgeClass: string; order: number}
+> = {
+  urgent: {
+    labelEn: 'Urgent',
+    labelBn: 'জরুরি',
+    badgeClass: 'border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-300',
+    order: 0,
+  },
+  medical: {
+    labelEn: 'Medical',
+    labelBn: 'মেডিকেল',
+    badgeClass: 'border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300',
+    order: 1,
+  },
+  family: {
+    labelEn: 'Family',
+    labelBn: 'ফ্যামিলি',
+    badgeClass: 'border-indigo-500/45 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300',
+    order: 2,
+  },
+  tourist: {
+    labelEn: 'Tourist',
+    labelBn: 'ট্যুরিস্ট',
+    badgeClass: 'border-cyan-500/45 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300',
+    order: 3,
+  },
+  normal: {
+    labelEn: 'Normal',
+    labelBn: 'সাধারণ',
+    badgeClass: 'border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300',
+    order: 4,
+  },
+};
+
+function resolveProfilePriorityTag(p: ProfileSettings): ProfilePriorityTag {
+  if (
+    p.priorityTag === 'urgent' ||
+    p.priorityTag === 'medical' ||
+    p.priorityTag === 'family' ||
+    p.priorityTag === 'tourist' ||
+    p.priorityTag === 'normal'
+  ) {
+    return p.priorityTag;
+  }
+  const vc = String(p.visaCategory || '').toLowerCase();
+  if (vc.includes('medical')) return 'medical';
+  if (vc.includes('tourist')) return 'tourist';
+  if ((p.webfiles || []).filter((w) => Boolean(w.fileName || w.fileId)).length > 1) return 'family';
+  return 'normal';
+}
 
 interface ProfilesManagerProps {
   lang: Language;
@@ -37,6 +92,7 @@ interface ProfilesManagerProps {
   onRunPdfUploadQueue: (profileId: string, onlyFailed?: boolean) => void;
   onDownloadSlip: (profile: ProfileSettings) => void;
   onShareSlip: (profile: ProfileSettings) => void;
+  cloudSync?: CloudProfileSyncStatus;
   onLog: (level: 'info' | 'success' | 'warn' | 'error' | 'upload', en: string, bn: string) => void;
 }
 
@@ -61,6 +117,7 @@ export function ProfilesManager({
   onRunPdfUploadQueue,
   onDownloadSlip,
   onShareSlip,
+  cloudSync,
   onLog,
 }: ProfilesManagerProps) {
   const t = COPY[lang];
@@ -68,6 +125,8 @@ export function ProfilesManager({
   const [bulkPdfOpen, setBulkPdfOpen] = useState(false);
   const [showPortalPassword, setShowPortalPassword] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [tagFilter, setTagFilter] = useState<'all' | ProfilePriorityTag>('all');
+  const [sortUrgentFirst, setSortUrgentFirst] = useState(true);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [jsonFeedback, setJsonFeedback] = useState<{ok: boolean; text: string} | null>(null);
   const [extractingBySlot, setExtractingBySlot] = useState<Record<string, boolean>>({});
@@ -109,11 +168,41 @@ export function ProfilesManager({
   const firstRealProfile = realProfiles[0] || profiles[0];
   const isDemoActive = Boolean(activeProfile.isDemo || activeProfile.id === DEMO_PROFILE_ID);
 
+  const activeDuplicateConflicts = useMemo(() => {
+    const map = findDuplicateProfileIdentifiers(profiles);
+    return map[activeProfile.id] || [];
+  }, [profiles, activeProfile.id]);
+
+  const activeIdentityMismatches = useMemo(
+    () => (isDemoActive ? [] : findProfileIdentityMismatches(activeProfile)),
+    [activeProfile, isDemoActive]
+  );
+
+  const tagCounts = useMemo(() => {
+    const counts: Record<'all' | ProfilePriorityTag, number> = {
+      all: profiles.length,
+      urgent: 0,
+      medical: 0,
+      family: 0,
+      tourist: 0,
+      normal: 0,
+    };
+    for (const p of profiles) {
+      const tag = resolveProfilePriorityTag(p);
+      counts[tag] += 1;
+    }
+    return counts;
+  }, [profiles]);
+
   const filteredProfiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return profiles;
-    return profiles.filter((p) => {
+    const list = profiles.filter((p) => {
+      if (tagFilter !== 'all' && resolveProfilePriorityTag(p) !== tagFilter) {
+        return false;
+      }
+      if (!q) return true;
       const mission = IVAC_MISSIONS.find((m) => m.id === p.missionId);
+      const tagMeta = PRIORITY_TAG_META[resolveProfilePriorityTag(p)];
       const haystack = [
         p.label,
         p.applicantName,
@@ -123,12 +212,24 @@ export function ProfilesManager({
         p.dateOfBirth || '',
         mission?.nameEn || '',
         mission?.nameBn || '',
+        tagMeta.labelEn,
+        tagMeta.labelBn,
       ]
         .join(' ')
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [profiles, searchQuery]);
+
+    if (!sortUrgentFirst) return list;
+    return [...list].sort((a, b) => {
+      const aDemo = a.isDemo || a.id === DEMO_PROFILE_ID ? 1 : 0;
+      const bDemo = b.isDemo || b.id === DEMO_PROFILE_ID ? 1 : 0;
+      if (aDemo !== bDemo) return aDemo - bDemo;
+      const aOrd = PRIORITY_TAG_META[resolveProfilePriorityTag(a)].order;
+      const bOrd = PRIORITY_TAG_META[resolveProfilePriorityTag(b)].order;
+      return aOrd - bOrd;
+    });
+  }, [profiles, searchQuery, tagFilter, sortUrgentFirst]);
 
   const selectedMission =
     IVAC_MISSIONS.find((m) => m.id === activeProfile.missionId) || IVAC_MISSIONS[0];
@@ -894,12 +995,30 @@ export function ProfilesManager({
             : base.preferredDates;
           return {
             ...base,
+            priorityTag:
+              item.priorityTag === 'urgent' ||
+              item.priorityTag === 'medical' ||
+              item.priorityTag === 'family' ||
+              item.priorityTag === 'tourist' ||
+              item.priorityTag === 'normal'
+                ? item.priorityTag
+                : undefined,
             label: typeof item.label === 'string' && item.label.trim() ? item.label.trim() : base.label,
             applicantName: typeof item.applicantName === 'string' ? item.applicantName : '',
             dateOfBirth: normalizeDateToIso(typeof item.dateOfBirth === 'string' ? item.dateOfBirth : ''),
             email: typeof item.email === 'string' ? item.email : '',
             phone: typeof item.phone === 'string' ? item.phone : '',
+            simPhone: typeof item.simPhone === 'string' ? item.simPhone : undefined,
             portalUserNote: typeof item.portalUserNote === 'string' ? item.portalUserNote : '',
+            serviceFeeBdt:
+              typeof item.serviceFeeBdt === 'number' && Number.isFinite(item.serviceFeeBdt)
+                ? Math.max(0, item.serviceFeeBdt)
+                : undefined,
+            paidAmountBdt:
+              typeof item.paidAmountBdt === 'number' && Number.isFinite(item.paidAmountBdt)
+                ? Math.max(0, item.paidAmountBdt)
+                : undefined,
+            billingNote: typeof item.billingNote === 'string' ? item.billingNote : undefined,
             missionId: mission.id,
             centerId: center?.id || base.centerId,
             visaCategory: typeof item.visaCategory === 'string' ? item.visaCategory : base.visaCategory,
@@ -1042,6 +1161,8 @@ export function ProfilesManager({
         </div>
       )}
 
+      {cloudSync && <CloudProfileSyncBar lang={lang} sync={cloudSync} />}
+
       {/* Main Split: Profile List + Editor */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left: Searchable Unlimited Profiles List */}
@@ -1071,14 +1192,57 @@ export function ProfilesManager({
                 </button>
               )}
             </div>
+            {/* Priority Tag Filter Strip */}
+            <div className="mt-2 flex flex-wrap items-center gap-1">
+              {(
+                [
+                  {id: 'all' as const, en: 'All', bn: 'সব'},
+                  {id: 'urgent' as const, en: 'Urgent', bn: 'জরুরি'},
+                  {id: 'medical' as const, en: 'Medical', bn: 'মেডিকেল'},
+                  {id: 'family' as const, en: 'Family', bn: 'ফ্যামিলি'},
+                  {id: 'tourist' as const, en: 'Tourist', bn: 'ট্যুরিস্ট'},
+                ] as const
+              ).map((chip) => {
+                const activeChip = tagFilter === chip.id;
+                return (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    onClick={() => setTagFilter(chip.id)}
+                    className={`rounded-md border px-2 py-0.5 text-[10px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                      activeChip
+                        ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#070E17] text-slate-600 dark:text-slate-400 hover:border-slate-400 dark:hover:border-slate-500'
+                    }`}
+                  >
+                    {lang === 'en' ? chip.en : chip.bn}{' '}
+                    <span className="font-mono opacity-75">{tagCounts[chip.id]}</span>
+                  </button>
+                );
+              })}
+            </div>
             <div className="mt-1.5 flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-slate-400 px-0.5">
               <span>
                 {filteredProfiles.length}/{profiles.length}{' '}
                 {lang === 'en' ? 'profiles' : 'টি প্রোফাইল'}
               </span>
-              {searchQuery && (
-                <span>{lang === 'en' ? 'Filtered' : 'ফিল্টারড'}</span>
-              )}
+              <button
+                type="button"
+                onClick={() => setSortUrgentFirst((prev) => !prev)}
+                className={`text-[10px] font-sans font-semibold cursor-pointer transition-colors ${
+                  sortUrgentFirst
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                }`}
+              >
+                {sortUrgentFirst
+                  ? lang === 'en'
+                    ? 'Priority Sort: ON'
+                    : 'অগ্রাধিকার সাজানো: চালু'
+                  : lang === 'en'
+                  ? 'Priority Sort: OFF'
+                  : 'অগ্রাধিকার সাজানো: বন্ধ'}
+              </button>
             </div>
           </div>
 
@@ -1130,15 +1294,90 @@ export function ProfilesManager({
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           {(p.isDemo || p.id === DEMO_PROFILE_ID) && (
                             <span className="rounded border border-violet-500/45 bg-violet-500/15 px-1.5 py-0.5 text-[9px] font-mono font-bold uppercase leading-none text-violet-700 dark:text-violet-300 shrink-0">
                               DEMO
                             </span>
                           )}
+                          {!(p.isDemo || p.id === DEMO_PROFILE_ID) && (() => {
+                            const pTag = resolveProfilePriorityTag(p);
+                            if (pTag === 'normal') return null;
+                            const meta = PRIORITY_TAG_META[pTag];
+                            return (
+                              <span
+                                className={`rounded border px-1.5 py-0.5 text-[9px] font-bold uppercase leading-none shrink-0 ${meta.badgeClass}`}
+                              >
+                                {lang === 'en' ? meta.labelEn : meta.labelBn}
+                              </span>
+                            );
+                          })()}
+                          {!(p.isDemo || p.id === DEMO_PROFILE_ID) && (() => {
+                            const maxAge = p.webfiles
+                              .filter((w) => Boolean(w.fileName || w.fileId))
+                              .reduce<number | null>((acc, w) => {
+                                const age = getPdfSlotAgeDays(
+                                  w.uploadedAt,
+                                  w.extractedApplicant?.extractedAt || p.extractedApplicant?.extractedAt,
+                                  otpTimerNow
+                                );
+                                if (age === null) return acc;
+                                return acc === null ? age : Math.max(acc, age);
+                              }, null);
+                            if (maxAge === null || maxAge < 25) return null;
+                            return (
+                              <span
+                                className={`rounded border px-1.5 py-0.5 text-[9px] font-mono font-bold leading-none shrink-0 ${
+                                  maxAge > 30
+                                    ? 'border-rose-500/50 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                    : 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                }`}
+                                title={
+                                  lang === 'en'
+                                    ? 'IVAC rejects webfile PDFs older than 30 days'
+                                    : '৩০ দিনের পুরোনো Webfile PDF IVAC বাতিল করে'
+                                }
+                              >
+                                {maxAge > 30
+                                  ? lang === 'en'
+                                    ? `PDF ${maxAge}d!`
+                                    : `PDF ${maxAge}দিন!`
+                                  : lang === 'en'
+                                  ? `PDF ${maxAge}d`
+                                  : `PDF ${maxAge}দিন`}
+                              </span>
+                            );
+                          })()}
                           <span className={`font-semibold text-sm truncate ${active ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-900 dark:text-slate-100'}`}>
                             {p.label}
                           </span>
+                          {!(p.isDemo || p.id === DEMO_PROFILE_ID) && cloudSync?.canSync && (
+                            cloudSync.cloudSyncedIds.includes(p.id) ? (
+                              <span
+                                className="inline-flex items-center gap-0.5 rounded border border-sky-500/40 bg-sky-500/12 px-1.5 py-0.5 text-[9px] font-bold uppercase leading-none text-sky-700 dark:text-sky-300 shrink-0"
+                                title={
+                                  lang === 'en'
+                                    ? 'Synced to your private cloud across PCs'
+                                    : 'আপনার প্রাইভেট ক্লাউডে সিঙ্ক আছে'
+                                }
+                              >
+                                <Cloud className="h-2.5 w-2.5 shrink-0" />
+                                <span>{lang === 'en' ? 'Cloud' : 'ক্লাউড'}</span>
+                              </span>
+                            ) : (
+                              <span
+                                className="inline-flex items-center gap-0.5 rounded border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/80 px-1.5 py-0.5 text-[9px] font-semibold uppercase leading-none text-slate-600 dark:text-slate-400 shrink-0"
+                                title={
+                                  lang === 'en'
+                                    ? 'Stored locally only — click Sync to upload to Cloud'
+                                    : 'শুধু এই পিসিতে আছে — ক্লাউডে পাঠাতে সিঙ্ক বাটনে ক্লিক করুন'
+                                }
+                              >
+                                <CloudOff className="h-2.5 w-2.5 shrink-0" />
+                                <span>{lang === 'en' ? 'Local' : 'লোকাল'}</span>
+                              </span>
+                            )
+                          )}
                         </div>
                         {pdfTotal === 0 && (
                           <>
@@ -1159,6 +1398,39 @@ export function ProfilesManager({
                         </p>
                       </div>
                       <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                        {!(p.isDemo || p.id === DEMO_PROFILE_ID) && cloudSync?.canSync && (
+                          cloudSync.cloudSyncedIds.includes(p.id) ? (
+                            <button
+                              type="button"
+                              disabled={cloudSync.busy}
+                              onClick={() => cloudSync.onRemoveProfileFromCloud(p.id)}
+                              className="p-1.5 rounded-md text-sky-600 dark:text-sky-400 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-amber-500/10 disabled:opacity-45 cursor-pointer"
+                              title={
+                                lang === 'en'
+                                  ? 'Remove from Cloud (keep locally on this PC)'
+                                  : 'ক্লাউড থেকে সরান (এই পিসিতে থাকবে)'
+                              }
+                              aria-label={`Remove ${p.label} from cloud`}
+                            >
+                              <CloudOff className="h-3.5 w-3.5" />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={cloudSync.busy}
+                              onClick={() => cloudSync.onSyncProfile(p.id)}
+                              className="p-1.5 rounded-md text-slate-500 hover:text-sky-600 dark:hover:text-sky-400 hover:bg-sky-500/10 disabled:opacity-45 cursor-pointer"
+                              title={
+                                lang === 'en'
+                                  ? 'Sync this profile to Cloud now'
+                                  : 'এই প্রোফাইলটি এখনই ক্লাউডে সিঙ্ক করুন'
+                              }
+                              aria-label={`Sync ${p.label} to cloud`}
+                            >
+                              <CloudUpload className="h-3.5 w-3.5" />
+                            </button>
+                          )
+                        )}
                         <button
                           type="button"
                           onClick={() => focusEditProfile(p.id)}
@@ -1488,6 +1760,213 @@ export function ProfilesManager({
                 </div>
               )}
             </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#070F1A]/80 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                <Tag className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>{lang === 'en' ? 'Client Queue Tag:' : 'ক্লায়েন্ট অগ্রাধিকার ট্যাগ:'}</span>
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['urgent', 'medical', 'family', 'tourist', 'normal'] as ProfilePriorityTag[]).map(
+                  (tagKey) => {
+                    const meta = PRIORITY_TAG_META[tagKey];
+                    const selected = resolveProfilePriorityTag(activeProfile) === tagKey;
+                    return (
+                      <button
+                        key={tagKey}
+                        type="button"
+                        onClick={() => handleField('priorityTag', tagKey)}
+                        className={`rounded-md border px-2.5 py-1 text-[11px] font-bold transition-all cursor-pointer ${
+                          selected
+                            ? `${meta.badgeClass} ring-1 ring-current/40`
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1624] text-slate-600 dark:text-slate-400 hover:border-slate-400 dark:hover:border-slate-500'
+                        }`}
+                      >
+                        {lang === 'en' ? meta.labelEn : meta.labelBn}
+                      </button>
+                    );
+                  }
+                )}
+              </div>
+            </div>
+
+            {activeDuplicateConflicts.length > 0 && (
+              <div className="rounded-lg border border-rose-500/55 bg-rose-500/10 px-3 py-2.5 space-y-1.5">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-rose-700 dark:text-rose-300">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    {lang === 'en'
+                      ? 'Duplicate Passport / BGDR Detected Across Profiles'
+                      : 'একাধিক প্রোফাইলে একই পাসপোর্ট বা BGDR পাওয়া গেছে'}
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  {activeDuplicateConflicts.map((conflict) => (
+                    <div
+                      key={`${conflict.kind}-${conflict.value}-${conflict.otherProfileId}`}
+                      className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-rose-800 dark:text-rose-200"
+                    >
+                      <span>
+                        <strong className="font-mono">
+                          {conflict.kind === 'passport' ? 'Passport' : 'BGDR'} {conflict.value}
+                        </strong>{' '}
+                        {lang === 'en' ? 'also exists in:' : 'আরও আছে:'}{' '}
+                        {conflict.otherProfileLabel}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onSelectProfile(conflict.otherProfileId)}
+                        className="rounded border border-rose-500/45 bg-white dark:bg-[#0D1624] px-2 py-0.5 text-[10px] font-bold text-rose-700 dark:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                      >
+                        {lang === 'en'
+                          ? `Open ${conflict.otherProfileLabel}`
+                          : `${conflict.otherProfileLabel} দেখুন`}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {activeIdentityMismatches.length > 0 && (
+              <div className="rounded-lg border border-rose-500/60 bg-rose-500/10 px-3 py-2.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-rose-700 dark:text-rose-300">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      {lang === 'en'
+                        ? 'Upload Blocked: Passport / Date of Birth Mismatch'
+                        : 'আপলোড ব্লক করা হয়েছে: পাসপোর্ট বা জন্মতারিখে গরমিল'}
+                    </span>
+                  </div>
+                  {mainSlotApplicant && activeIdentityMismatches.some((m) => m.canAutoSyncFromPdf) && (
+                    <button
+                      type="button"
+                      onClick={() => handleApplyApplicantToProfile(mainSlotApplicant)}
+                      className="inline-flex items-center gap-1 rounded-md bg-rose-600 hover:bg-rose-500 px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer whitespace-nowrap"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      <span>{lang === 'en' ? 'Sync from PDF' : 'PDF থেকে ঠিক করুন'}</span>
+                    </button>
+                  )}
+                </div>
+                <div className="space-y-1">
+                  {activeIdentityMismatches.map((mm, idx) => (
+                    <div
+                      key={`${mm.field}-${idx}`}
+                      className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-rose-900 dark:text-rose-200"
+                    >
+                      <span>{lang === 'en' ? mm.reasonEn : mm.reasonBn}</span>
+                      <span className="font-mono text-[10px] tabular-nums text-rose-700 dark:text-rose-300">
+                        {lang === 'en' ? 'Profile:' : 'প্রোফাইল:'} {mm.profileValue} · PDF: {mm.pdfValue}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {!isDemoActive && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#070F1A]/80 px-3 py-2.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    <Wallet className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <span>
+                      {lang === 'en'
+                        ? 'Agency Client Billing & Operator (BDT ৳)'
+                        : 'ক্লায়েন্ট ফি, জমা, বাকি ও অপারেটর (৳)'}
+                    </span>
+                  </span>
+                  {(() => {
+                    const fee = Math.max(0, Number(activeProfile.serviceFeeBdt) || 0);
+                    const paid = Math.max(0, Number(activeProfile.paidAmountBdt) || 0);
+                    const due = Math.max(0, fee - paid);
+                    return (
+                      <span
+                        className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-bold tabular-nums ${
+                          due > 0
+                            ? 'border-amber-500/45 bg-amber-500/12 text-amber-800 dark:text-amber-300'
+                            : fee > 0
+                            ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                            : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {due > 0
+                          ? `${lang === 'en' ? 'Due' : 'বাকি'}: ৳${due.toLocaleString()}`
+                          : fee > 0
+                          ? lang === 'en'
+                            ? 'Fully Paid ✓'
+                            : 'সম্পূর্ণ পরিশোধিত ✓'
+                          : lang === 'en'
+                          ? 'No fee set'
+                          : 'ফি দেওয়া হয়নি'}
+                      </span>
+                    );
+                  })()}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                  <label className="space-y-1">
+                    <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      {lang === 'en' ? 'Total Fee (৳)' : 'মোট ফি (৳)'}
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={50}
+                      value={activeProfile.serviceFeeBdt ?? ''}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        handleField('serviceFeeBdt', raw === '' ? undefined : Math.max(0, Number(raw) || 0));
+                      }}
+                      placeholder="1500"
+                      className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 font-mono text-xs tabular-nums text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      {lang === 'en' ? 'Paid Advance (৳)' : 'জমা (৳)'}
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={50}
+                      value={activeProfile.paidAmountBdt ?? ''}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        handleField('paidAmountBdt', raw === '' ? undefined : Math.max(0, Number(raw) || 0));
+                      }}
+                      placeholder="500"
+                      className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 font-mono text-xs tabular-nums text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      {lang === 'en' ? 'Billing Note' : 'হিসাব নোট'}
+                    </span>
+                    <input
+                      type="text"
+                      value={activeProfile.billingNote || ''}
+                      onChange={(e) => handleField('billingNote', e.target.value || undefined)}
+                      placeholder={lang === 'en' ? 'e.g. bKash advance' : 'যেমন: বিকাশে জমা'}
+                      className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      {lang === 'en' ? 'Assigned Operator' : 'অপারেটর / স্টাফ'}
+                    </span>
+                    <input
+                      type="text"
+                      value={activeProfile.assignedOperator || ''}
+                      onChange={(e) => handleField('assignedOperator', e.target.value || undefined)}
+                      placeholder={lang === 'en' ? 'e.g. Rasel' : 'যেমন: রাসেল'}
+                      className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <label className="space-y-1.5">
@@ -1900,22 +2379,37 @@ export function ProfilesManager({
             </div>
 
             {/* Automation Toggles (OTP Auto/Manual is controlled cleanly inside the Sign-In OTP box above) */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
               {[
                 {
                   key: 'autoSelectMission' as const,
+                  defaultTrue: true,
                   labelEn: 'Auto-select Mission & Center',
                   labelBn: 'স্বয়ংক্রিয় মিশন ও সেন্টার নির্বাচন',
                 },
                 {
                   key: 'autoPdfRetry' as const,
+                  defaultTrue: true,
                   labelEn: 'Auto-retry failed PDF uploads',
                   labelBn: 'ফেইল PDF অটোমেটিক পুনরায় আপলোড',
                 },
                 {
                   key: 'autoJumpToPayment' as const,
+                  defaultTrue: true,
                   labelEn: 'Auto-jump to Payment when slot found',
                   labelBn: 'স্লট পেলে পেমেন্ট পেজে অটো-জাম্প',
+                },
+                {
+                  key: 'smartDateRotation' as const,
+                  defaultTrue: true,
+                  labelEn: 'Smart Preferred-Date Auto-Rotation',
+                  labelBn: 'নির্ধারিত তারিখ অটো স্মার্ট রোটেশন',
+                },
+                {
+                  key: 'autoFailoverOnBlock' as const,
+                  defaultTrue: true,
+                  labelEn: 'Auto-switch next profile if blocked/failed',
+                  labelBn: 'ব্যর্থ/ব্লক হলে অটো পরের প্রোফাইলে সুইচ',
                 },
               ].map((item) => (
                 <label
@@ -1924,7 +2418,11 @@ export function ProfilesManager({
                 >
                   <input
                     type="checkbox"
-                    checked={activeProfile[item.key]}
+                    checked={
+                      item.defaultTrue
+                        ? activeProfile[item.key] !== false
+                        : Boolean(activeProfile[item.key])
+                    }
                     onChange={(e) => handleField(item.key, e.target.checked)}
                     className="h-4 w-4 rounded accent-emerald-500"
                   />
@@ -1953,12 +2451,27 @@ export function ProfilesManager({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={isDemoActive}
+                  disabled={isDemoActive || activeIdentityMismatches.length > 0}
+                  title={
+                    activeIdentityMismatches.length > 0
+                      ? lang === 'en'
+                        ? 'Fix Passport / DOB mismatch above before uploading PDFs'
+                        : 'PDF আপলোডের আগে উপরের পাসপোর্ট বা জন্মতারিখ গরমিল ঠিক করুন'
+                      : undefined
+                  }
                   onClick={() => onRunPdfUploadQueue(activeProfile.id, false)}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-3 py-1.5 text-xs font-semibold text-white dark:text-slate-950 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   <FileUp className="h-3.5 w-3.5" />
-                  <span>{lang === 'en' ? 'Start Auto Upload' : 'অটো আপলোড শুরু'}</span>
+                  <span>
+                    {activeIdentityMismatches.length > 0
+                      ? lang === 'en'
+                        ? 'Upload Blocked (Mismatch)'
+                        : 'আপলোড ব্লক (গরমিল)'
+                      : lang === 'en'
+                      ? 'Start Auto Upload'
+                      : 'অটো আপলোড শুরু'}
+                  </span>
                 </button>
                 {hasFailedPdfs && (
                   <button

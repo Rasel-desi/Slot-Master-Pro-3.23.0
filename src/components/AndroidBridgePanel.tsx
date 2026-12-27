@@ -18,7 +18,7 @@ import {
 import {useState} from 'react';
 import {COPY} from '../data/i18n';
 import {BUILD_APP_VERSION} from '../utils/appVersion';
-import type {AndroidOtpEvent, Language, ProfileSettings} from '../types';
+import type {AndroidDeviceHeartbeat, AndroidOtpEvent, Language, ProfileSettings} from '../types';
 import {getPublicOrigin} from '../utils/extRuntime';
 import {usePWAInstall} from '../hooks/usePWAInstall';
 import {normalizeDirectApkUrl} from '../utils/subscriptionService';
@@ -38,6 +38,8 @@ interface AndroidBridgePanelProps {
   liveSyncEnabled: boolean;
   onToggleLiveSync: () => void;
   lastSyncStatus: 'connected' | 'polling' | 'error';
+  deviceHeartbeats?: AndroidDeviceHeartbeat[];
+  onRefreshHeartbeats?: () => void;
   onIncomingOtp: (event: AndroidOtpEvent) => void;
   onOpenMobileSender: () => void;
   onLog: (
@@ -95,6 +97,8 @@ export function AndroidBridgePanel({
   liveSyncEnabled,
   onToggleLiveSync,
   lastSyncStatus,
+  deviceHeartbeats = [],
+  onRefreshHeartbeats,
   onIncomingOtp,
   onOpenMobileSender,
   onLog,
@@ -324,6 +328,106 @@ export function AndroidBridgePanel({
                     : `সরাসরি এন্ড্রোয়েড অ্যাপ (v${displayApkVersion}) ও ইনস্ট্যান্ট মোবাইল সিঙ্ক`}
                 </p>
               </div>
+            </div>
+          </div>
+
+          {/* Live Android Phone Heartbeat & SIM Auto-Routing Monitor */}
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/75 dark:bg-[#070E17] p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-100">
+                <Wifi className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                <span>
+                  {lang === 'en'
+                    ? 'Paired Phone Online Health & SIM Routing'
+                    : 'সংযুক্ত ফোনের অনলাইন স্ট্যাটাস ও সিম রাউটিং'}
+                </span>
+              </div>
+              {onRefreshHeartbeats && (
+                <button
+                  type="button"
+                  onClick={onRefreshHeartbeats}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>{lang === 'en' ? 'Check' : 'চেক'}</span>
+                </button>
+              )}
+            </div>
+
+            {deviceHeartbeats.length === 0 ? (
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {lang === 'en'
+                  ? 'Open Phone App on your Android device — it pings every 20s so you know before drop time if the phone is online.'
+                  : 'আপনার অ্যান্ড্রয়েড ফোনে "ফোন অ্যাপ" চালু রাখলে প্রতি ২০ সেকেন্ডে হার্টবিট পাঠাবে এবং ড্রপের আগেই ফোনের অনলাইন/অফলাইন অবস্থা দেখা যাবে।'}
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
+                {deviceHeartbeats.map((hb) => {
+                  const ageSec = hb.lastSeenMs > 0 ? Math.max(0, Math.floor((Date.now() - hb.lastSeenMs) / 1000)) : null;
+                  return (
+                    <div
+                      key={hb.pairingCode}
+                      className="py-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
+                          {hb.pairingCode}
+                          {hb.deviceName ? (
+                            <span className="font-sans font-medium text-slate-500 dark:text-slate-400 ml-1.5">
+                              · {hb.deviceName}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                          {hb.simPhone
+                            ? `SIM: ${hb.simPhone}`
+                            : lang === 'en'
+                            ? 'SIM not set on phone'
+                            : 'ফোনে সিম নাম্বার দেওয়া নেই'}
+                          {ageSec !== null
+                            ? ` · ${ageSec < 60 ? `${ageSec}s` : `${Math.floor(ageSec / 60)}m`} ago`
+                            : ''}
+                        </div>
+                      </div>
+                      <span
+                        className={`text-[11px] font-bold whitespace-nowrap ${
+                          hb.online
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {hb.online
+                          ? lang === 'en'
+                            ? 'Online'
+                            : 'অনলাইন'
+                          : lang === 'en'
+                          ? 'Offline'
+                          : 'অফলাইন'}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                {lang === 'en'
+                  ? `Active Profile SIM (${activeProfile.label}):`
+                  : `এই প্রোফাইলের সিম নাম্বার (${activeProfile.label}):`}
+              </label>
+              <input
+                type="tel"
+                value={activeProfile.simPhone ?? activeProfile.phone ?? ''}
+                onChange={(e) =>
+                  onUpdateProfile({
+                    ...activeProfile,
+                    simPhone: e.target.value.replace(/[^\d+]/g, '').slice(0, 20),
+                  })
+                }
+                placeholder="017XXXXXXXX"
+                className="w-40 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1 text-xs font-mono text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+              />
             </div>
           </div>
 

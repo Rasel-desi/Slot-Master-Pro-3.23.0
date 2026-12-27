@@ -5,8 +5,15 @@
 // 3. Prevents Chrome's toolbar popup from closing when opening OS file pickers (<input type="file">)
 // 4. Syncs live automation state (Start/Pause/Stop/Power/Profile/OTP) with background.js & content.js
 
-import type {ActiveTab, LiveOtpTimerState, ProfileSettings} from '../types';
+import type {
+  ActiveTab,
+  LiveOtpTimerState,
+  LiveSessionLogoutAlert,
+  LiveTabStageInfo,
+  ProfileSettings,
+} from '../types';
 import {IVAC_MISSIONS} from '../data/ivacCatalog';
+import {getPdfFile} from './pdfStore';
 
 interface ChromeWindowCreateOptions {
   url: string;
@@ -217,6 +224,7 @@ export function buildExtProfilePayload(profile: ProfileSettings): Record<string,
     dateOfBirth: profile.dateOfBirth || profile.extractedApplicant?.dateOfBirth || '',
     email: profile.email,
     phone: profile.phone,
+    paymentWalletNumber: profile.simPhone || profile.phone,
     portalPassword: profile.portalPassword || '',
     portalUserNote: profile.portalUserNote || '',
     preferredDates: profile.preferredDates,
@@ -227,6 +235,128 @@ export function buildExtProfilePayload(profile: ProfileSettings): Record<string,
     autoJumpToPayment: profile.autoJumpToPayment !== false,
     androidPairingCode: profile.androidPairingCode,
   };
+}
+
+interface SyncedExtPdfItem {
+  slotIndex: number;
+  fileId: string;
+  fileName: string;
+  bgdrNo: string;
+  base64: string;
+}
+
+interface SyncedExtProfilePdfBundle {
+  profileId: string;
+  signature: string;
+  files: SyncedExtPdfItem[];
+  updatedAt: number;
+}
+
+let lastSyncedPdfSignature = '';
+let pdfSyncSequence = 0;
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error || new Error('FileReader failed'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function buildProfilePdfBundle(profile: ProfileSettings): Promise<SyncedExtProfilePdfBundle> {
+  const slots = (profile.webfiles || []).filter((s) => Boolean(s.fileId));
+  const sig = `${profile.id}|${slots.map((s) => `${s.slotIndex}:${s.fileId}:${s.fileName || ''}`).join(',')}`;
+  const files: SyncedExtPdfItem[] = [];
+  for (const slot of slots) {
+    if (!slot.fileId) continue;
+    try {
+      const stored = await getPdfFile(slot.fileId);
+      if (!stored?.blob || stored.blob.size > 12 * 1024 * 1024) continue;
+      const base64 = await blobToBase64(stored.blob);
+      if (!base64) continue;
+      files.push({
+        slotIndex: slot.slotIndex,
+        fileId: slot.fileId,
+        fileName: slot.fileName || stored.name || `webfile-${slot.slotIndex + 1}.pdf`,
+        bgdrNo: slot.extractedApplicant?.bgdrNo || profile.extractedApplicant?.bgdrNo || '',
+        base64,
+      });
+    } catch {
+      // Skip unreadable IndexedDB blob without blocking remaining slots
+    }
+  }
+  return {
+    profileId: profile.id,
+    signature: sig,
+    files,
+    updatedAt: Date.now(),
+  };
+}
+
+export async function syncExtProfilePdfs(
+  profile: ProfileSettings,
+  allProfiles?: ProfileSettings[]
+): Promise<void> {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  const targets =
+    allProfiles && allProfiles.length > 0
+      ? [profile, ...allProfiles.filter((p) => p.id !== profile.id)]
+      : [profile];
+  const combinedSig = targets
+    .map(
+      (p) =>
+        `${p.id}:${(p.webfiles || [])
+          .filter((s) => s.fileId)
+          .map((s) => `${s.slotIndex}=${s.fileId}`)
+          .join(',')}`
+    )
+    .join('||');
+  const fullSig = `${profile.id}##${combinedSig}`;
+  if (fullSig === lastSyncedPdfSignature) return;
+
+  const seq = ++pdfSyncSequence;
+  const activeBundle = await buildProfilePdfBundle(profile);
+  if (seq !== pdfSyncSequence || !isExtContextValid()) return;
+
+  const profilePdfsMap: Record<string, SyncedExtProfilePdfBundle> = {
+    [profile.id]: activeBundle,
+  };
+  let totalBytes = activeBundle.files.reduce((acc, f) => acc + f.base64.length, 0);
+  const MAX_TOTAL_B64 = 45 * 1024 * 1024;
+
+  for (const other of targets.slice(1)) {
+    const hasFiles = (other.webfiles || []).some((s) => Boolean(s.fileId));
+    if (!hasFiles) {
+      profilePdfsMap[other.id] = {
+        profileId: other.id,
+        signature: `${other.id}|`,
+        files: [],
+        updatedAt: Date.now(),
+      };
+      continue;
+    }
+    if (totalBytes >= MAX_TOTAL_B64) break;
+    const bundle = await buildProfilePdfBundle(other);
+    if (seq !== pdfSyncSequence || !isExtContextValid()) return;
+    totalBytes += bundle.files.reduce((acc, f) => acc + f.base64.length, 0);
+    profilePdfsMap[other.id] = bundle;
+  }
+
+  const ch = getChrome();
+  try {
+    ch?.storage?.local?.set?.({
+      activeProfilePdfs: activeBundle,
+      profilePdfsMap,
+    });
+    lastSyncedPdfSignature = fullSig;
+  } catch {
+    // Ignore invalidated context or transient quota error
+  }
 }
 
 export function syncExtActiveProfile(
@@ -261,6 +391,7 @@ export function syncExtActiveProfile(
     // Ignore invalidated context
   }
   sendExtMessage({type: 'SYNC_PROFILE_TO_TABS', profile: payload});
+  void syncExtProfilePdfs(profile, allProfiles);
 }
 
 export function hitLiveSignIn(profile: ProfileSettings): void {
@@ -470,6 +601,103 @@ export async function readExtLiveOtpTimerState(): Promise<LiveOtpTimerState | nu
   }
 }
 
+export interface ExtLiveCaptchaAlert {
+  id: string;
+  active: boolean;
+  tabId: number;
+  profileId: string;
+  profileLabel: string;
+  url: string;
+  ts: number;
+}
+
+function normalizeLiveTabStages(raw: unknown): LiveTabStageInfo[] {
+  if (!raw || typeof raw !== 'object') return [];
+  const now = Date.now();
+  const entries = Object.values(raw as Record<string, unknown>);
+  return entries
+    .filter((item): item is LiveTabStageInfo => {
+      if (!item || typeof item !== 'object') return false;
+      const obj = item as Partial<LiveTabStageInfo>;
+      if (typeof obj.tabId !== 'number' || typeof obj.stage !== 'string') return false;
+      if (typeof obj.updatedAt === 'number' && now - obj.updatedAt > 15 * 60 * 1000) return false;
+      return true;
+    })
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+
+export async function readExtLiveTabStages(): Promise<LiveTabStageInfo[]> {
+  if (!isChromeExtension() || !isExtContextValid()) return [];
+  const ch = getChrome();
+  if (!ch?.storage?.local?.get) return [];
+  try {
+    const res = await ch.storage.local.get(['liveTabStages']);
+    return normalizeLiveTabStages(res?.liveTabStages);
+  } catch {
+    return [];
+  }
+}
+
+export async function readExtLiveCaptchaAlert(): Promise<ExtLiveCaptchaAlert | null> {
+  if (!isChromeExtension() || !isExtContextValid()) return null;
+  const ch = getChrome();
+  if (!ch?.storage?.local?.get) return null;
+  try {
+    const res = await ch.storage.local.get(['liveCaptchaAlert']);
+    const val = res?.liveCaptchaAlert as ExtLiveCaptchaAlert | undefined;
+    if (!val || typeof val !== 'object' || !val.active) return null;
+    if (typeof val.ts === 'number' && Date.now() - val.ts > 10 * 60 * 1000) return null;
+    return val;
+  } catch {
+    return null;
+  }
+}
+
+export function focusExtTab(tabId: number): void {
+  if (!isChromeExtension() || !isExtContextValid() || !Number.isFinite(tabId)) return;
+  sendExtMessage({type: 'FOCUS_TAB', tabId});
+}
+
+export function clearExtCaptchaAlert(): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  const ch = getChrome();
+  try {
+    ch?.storage?.local?.set?.({
+      liveCaptchaAlert: {
+        id: 'cleared-' + Date.now(),
+        active: false,
+        tabId: 0,
+        profileId: '',
+        profileLabel: '',
+        url: '',
+        ts: Date.now(),
+      },
+    });
+  } catch {
+    // Ignore invalidated context
+  }
+}
+
+export async function readExtLiveSessionLogoutAlert(): Promise<LiveSessionLogoutAlert | null> {
+  if (!isChromeExtension() || !isExtContextValid()) return null;
+  const ch = getChrome();
+  if (!ch?.storage?.local?.get) return null;
+  try {
+    const res = await ch.storage.local.get(['liveSessionLogoutAlert']);
+    const val = res?.liveSessionLogoutAlert as LiveSessionLogoutAlert | undefined;
+    if (!val || typeof val !== 'object' || !val.active) return null;
+    if (typeof val.ts === 'number' && Date.now() - val.ts > 15 * 60 * 1000) return null;
+    return val;
+  } catch {
+    return null;
+  }
+}
+
+export function clearExtSessionLogoutAlert(): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  sendExtMessage({type: 'CLEAR_SESSION_LOGOUT_ALERT'});
+}
+
 export function requestExtLiveDateServerCheck(): void {
   sendExtMessage({type: 'CHECK_LIVE_DATE_SERVER'});
 }
@@ -480,6 +708,9 @@ export function subscribeExtStorageEvents(handlers: {
   onLiveSlotFound?: (slot: ExtLiveSlotEvent) => void;
   onLiveDateServerStatus?: (status: ExtLiveDateServerStatus) => void;
   onLiveOtpTimer?: (timer: LiveOtpTimerState) => void;
+  onLiveTabStages?: (tabs: LiveTabStageInfo[]) => void;
+  onLiveCaptchaAlert?: (alert: ExtLiveCaptchaAlert) => void;
+  onLiveSessionLogoutAlert?: (alert: LiveSessionLogoutAlert) => void;
 }): () => void {
   if (!isChromeExtension() || !isExtContextValid()) return () => {};
   const ch = getChrome();
@@ -509,6 +740,17 @@ export function subscribeExtStorageEvents(handlers: {
     const otpTimerVal = changes.liveOtpTimerState?.newValue as LiveOtpTimerState | undefined;
     if (otpTimerVal && typeof otpTimerVal === 'object' && handlers.onLiveOtpTimer) {
       handlers.onLiveOtpTimer(otpTimerVal);
+    }
+    if ('liveTabStages' in changes && handlers.onLiveTabStages) {
+      handlers.onLiveTabStages(normalizeLiveTabStages(changes.liveTabStages?.newValue));
+    }
+    const capVal = changes.liveCaptchaAlert?.newValue as ExtLiveCaptchaAlert | undefined;
+    if (capVal && typeof capVal === 'object' && handlers.onLiveCaptchaAlert) {
+      handlers.onLiveCaptchaAlert(capVal);
+    }
+    const logoutVal = changes.liveSessionLogoutAlert?.newValue as LiveSessionLogoutAlert | undefined;
+    if (logoutVal && typeof logoutVal === 'object' && handlers.onLiveSessionLogoutAlert) {
+      handlers.onLiveSessionLogoutAlert(logoutVal);
     }
   };
 

@@ -1,6 +1,6 @@
 import JSZip from 'jszip';
-import {IVAC_MISSIONS, PAYMENT_PROVIDERS, VISA_CATEGORIES} from '../data/ivacCatalog';
-import type {ProfileSettings} from '../types';
+import {IVAC_MISSIONS, PAYMENT_PROVIDERS, VISA_CATEGORIES} from '../data/ivacCatalog.ts';
+import type {ProfileSettings} from '../types.ts';
 
 function triggerDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -105,7 +105,7 @@ export async function exportChromeExtensionZip(
     if (res.ok && (ct.includes('application/zip') || ct.includes('application/octet-stream'))) {
       const serverZipBlob = await res.blob();
       if (serverZipBlob.size > 10_000) {
-        const buildId = res.headers.get('X-Extension-Build-Id') || '3.26.2';
+        const buildId = res.headers.get('X-Extension-Build-Id') || '3.26.5';
         triggerDownload(serverZipBlob, `Slot-Master-Pro-${buildId}-Chrome-Extension.zip`);
         return;
       }
@@ -141,13 +141,14 @@ export async function exportChromeExtensionZip(
 
   const manifest = {
     manifest_version: 3,
-    name: 'Slot Master Pro 3.26.2',
-    version: '3.26.2',
+    name: 'Slot Master Pro 3.26.5',
+    version: '3.26.5',
     author: 'মোঃ মনিরুজ্জামান রাসেল (017rasel@gmail.com | WhatsApp: 01740610375)',
     description:
       'Complete multi-profile Indian Visa appointment assistant with 5-tab menu (Run, Profiles, Vault & Cookies, Android OTP, Settings), auto-fill, floating IVAC HUD, and EN/BN dark-light UI.',
     permissions: [
       'storage',
+      'unlimitedStorage',
       'alarms',
       'notifications',
       'cookies',
@@ -163,7 +164,7 @@ export async function exportChromeExtensionZip(
     },
     action: {
       default_popup: 'popup.html',
-      default_title: 'Slot Master Pro 3.26.2',
+      default_title: 'Slot Master Pro 3.26.5',
       default_icon: {
         '16': 'icons/icon-16.png',
         '48': 'icons/icon-48.png',
@@ -293,7 +294,7 @@ export async function exportChromeExtensionZip(
   // Pure-JS offline PDF text extractor & Indian Visa field parser (100% MV3 CSP compliant)
   zip.file(
     'pdfParser.js',
-    `// Slot Master Pro 3.26.2 — Offline PDF Text & Indian Visa Field Parser
+    `// Slot Master Pro 3.26.5 — Offline PDF Text & Indian Visa Field Parser
 (function (global) {
   const MONTH_MAP = {
     jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
@@ -751,7 +752,7 @@ export async function exportChromeExtensionZip(
 <html lang="en" class="dark">
 <head>
   <meta charset="UTF-8" />
-  <title>Slot Master Pro 3.26.2</title>
+  <title>Slot Master Pro 3.26.5</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
@@ -761,7 +762,7 @@ export async function exportChromeExtensionZip(
         <img src="icons/icon-48.png" alt="Logo" class="logo" />
         <div class="brand-text">
           <h1>Slot Master Pro</h1>
-          <span class="ver">v3.26.2</span>
+          <span class="ver">v3.26.5</span>
         </div>
       </div>
       <div class="top-actions">
@@ -1363,7 +1364,7 @@ html.light .dev-name { color: #059669; }
 
   zip.file(
     'popup.js',
-    `// Slot Master Pro 3.26.2 — Complete 5-Tab Extension Popup Controller
+    `// Slot Master Pro 3.26.5 — Complete 5-Tab Extension Popup Controller
 const urlParams = new URLSearchParams(window.location.search);
 const isStandaloneWindow = urlParams.get('mode') === 'window' || urlParams.get('mode') === 'tab';
 if (isStandaloneWindow) {
@@ -3209,7 +3210,7 @@ $('testTgBtn').addEventListener('click', async () => {
 $('exportJsonBtn').addEventListener('click', async () => {
   const telegramConfig = await saveTelegramSettings();
   const payload = {
-    app: 'Slot Master Pro 3.26.2',
+    app: 'Slot Master Pro 3.26.5',
     exportedAt: new Date().toISOString(),
     profiles,
     relayBaseUrl: $('relayUrlInput').value.trim(),
@@ -3324,7 +3325,7 @@ window.addEventListener('pagehide', () => {
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Slot Master Pro 3.26.2 — Settings</title>
+  <title>Slot Master Pro 3.26.5 — Settings</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #070e17; color: #f1f5f9; padding: 28px; max-width: 640px; margin: 0 auto; }
     .card { background: #0d1624; border: 1px solid #1e293b; border-radius: 12px; padding: 18px; margin-top: 16px; }
@@ -3336,7 +3337,7 @@ window.addEventListener('pagehide', () => {
   </style>
 </head>
 <body>
-  <h2>Slot Master Pro 3.26.2 — Extension Options</h2>
+  <h2>Slot Master Pro 3.26.5 — Extension Options</h2>
   <div class="card">
     <label for="relayUrl">Android OTP Relay Base URL (Use Public ais-pre URL)</label>
     <input id="relayUrl" type="url" />
@@ -3410,12 +3411,14 @@ loadOptions();
   zip.file('README.md', getExtensionReadmeMd());
 
   const blob = await zip.generateAsync({type: 'blob'});
-  triggerDownload(blob, 'Slot-Master-Pro-3.26.2-Chrome-Extension.zip');
+  triggerDownload(blob, 'Slot-Master-Pro-3.26.5-Chrome-Extension.zip');
 }
 
 export function getExtensionBackgroundJs(relayOrigin: string): string {
   return `const DEFAULT_RELAY_BASE_URL = '${relayOrigin}';
 const FAST_POLL_MS = 1500;
+const TURBO_POLL_MS = 900;
+let currentPollMs = FAST_POLL_MS;
 let fastPollTimer = null;
 let isPollingNow = false;
 
@@ -3438,22 +3441,43 @@ function isInjectableUrl(url) {
   return typeof url === 'string' && (url.startsWith('https://') || url.startsWith('http://'));
 }
 
-async function safeNotify(title, message, priority) {
+let lastNotifSig = '';
+let lastNotifAt = 0;
+
+async function safeNotify(title, message, priority, notifId, autoClearMs) {
   try {
     const s = await chrome.storage.local.get(['notifEnabled']);
     if (s.notifEnabled === false) return;
-    chrome.notifications.create(
-      {
-        type: 'basic',
-        iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
-        title: String(title || 'Slot Master Pro 3.26.2'),
-        message: String(message || ''),
-        priority: priority || 1,
-      },
-      () => {
-        void chrome.runtime.lastError;
+    const cleanTitle = String(title || 'Slot Master Pro 3.26.5');
+    const cleanMsg = String(message || '');
+    const sig = \`\${cleanTitle}|\${cleanMsg}\`;
+    const now = Date.now();
+    if (sig === lastNotifSig && now - lastNotifAt < 15000) return;
+    lastNotifSig = sig;
+    lastNotifAt = now;
+
+    const idToUse = notifId ? String(notifId) : \`smp-\${now}\`;
+    const opts = {
+      type: 'basic',
+      iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
+      title: cleanTitle,
+      message: cleanMsg,
+      priority: priority || 1,
+      silent: false,
+    };
+    chrome.notifications.create(idToUse, opts, (createdId) => {
+      void chrome.runtime.lastError;
+      const clearDelay = typeof autoClearMs === 'number' ? autoClearMs : 4500;
+      if (createdId && clearDelay > 0) {
+        setTimeout(() => {
+          try {
+            chrome.notifications.clear(createdId, () => {
+              void chrome.runtime.lastError;
+            });
+          } catch (_e2) {}
+        }, clearDelay);
       }
-    );
+    });
   } catch (_e) {}
 }
 
@@ -3603,13 +3627,27 @@ async function getRelayConfig() {
   };
 }
 
-function startFastPoll() {
+function startFastPoll(intervalOverride) {
+  if (typeof intervalOverride === 'number' && intervalOverride >= 700) {
+    currentPollMs = intervalOverride;
+  }
   if (fastPollTimer) clearInterval(fastPollTimer);
   pollAndroidOtp().catch(() => {});
   fastPollTimer = setInterval(() => {
     pollAndroidOtp().catch(() => {});
-  }, FAST_POLL_MS);
+  }, currentPollMs);
 }
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== 'local') return;
+  if (changes.turboMode) {
+    const nextMs = changes.turboMode.newValue ? TURBO_POLL_MS : FAST_POLL_MS;
+    if (nextMs !== currentPollMs) {
+      currentPollMs = nextMs;
+      if (fastPollTimer) startFastPoll(nextMs);
+    }
+  }
+});
 
 function stopFastPoll() {
   if (fastPollTimer) {
@@ -3633,7 +3671,7 @@ async function ensureAlarmAndFastPoll() {
     } catch (_e2) {}
   }
   try {
-    const store = await chrome.storage.local.get(['appEnabled', 'autoOtpSync', 'ivacState']);
+    const store = await chrome.storage.local.get(['appEnabled', 'autoOtpSync', 'ivacState', 'turboMode']);
     if (store.appEnabled === false) {
       updateBadge('off');
       stopFastPoll();
@@ -3644,7 +3682,7 @@ async function ensureAlarmAndFastPoll() {
       stopFastPoll();
       return;
     }
-    startFastPoll();
+    startFastPoll(store.turboMode ? TURBO_POLL_MS : FAST_POLL_MS);
   } catch (_e) {}
 }
 
@@ -3704,12 +3742,16 @@ async function injectOtpIntoActiveTab(otpCode, autoSubmit, options) {
     source,
   });
 
+  // If content.js on the portal tab already received EXT_FILL_OTP, do NOT also run executeScript
+  // (avoids double-filling & double-clicking Verify/Sign-In in a loop).
+  if (portalHits > 0) {
+    return { ok: true, note: 'Sent to portal tabs' };
+  }
+
   try {
     const tab = await findTargetWebTab(false);
     if (!tab?.id || !isInjectableUrl(tab.url)) {
-      return portalHits > 0
-        ? { ok: true, note: 'Sent to portal tabs' }
-        : { ok: false, error: 'Open IVAC or bKash/Nagad tab first' };
+      return { ok: false, error: 'Open IVAC or bKash/Nagad tab first' };
     }
     await chrome.scripting.executeScript({
       target: { tabId: tab.id, allFrames: true },
@@ -4006,8 +4048,10 @@ async function pollAndroidOtp() {
     if (autoFillAllowed) {
       await safeNotify(
         latest.kind === 'payment' ? 'Payment OTP Received' : 'Login OTP Received',
-        \`OTP \${otpRecord.otpCode} from \${otpRecord.sender} — Auto-filled & signing in on live page!\`,
-        2
+        \`OTP \${otpRecord.otpCode} from \${otpRecord.sender} — Auto-filled on live page!\`,
+        2,
+        'smp-otp-notif',
+        4000
       );
       await appendBgLog(\`OTP \${otpRecord.otpCode} received (\${otpRecord.sender}) & auto-filled on live page.\`);
       await injectOtpIntoActiveTab(otpRecord.otpCode, true, { forceManual: false, source: 'auto' });
@@ -4015,7 +4059,9 @@ async function pollAndroidOtp() {
       await safeNotify(
         latest.kind === 'payment' ? 'Payment OTP Received (Manual)' : 'Login OTP Received (Manual)',
         \`OTP \${otpRecord.otpCode} from \${otpRecord.sender} — Manual OTP mode active.\`,
-        1
+        1,
+        'smp-otp-notif',
+        4000
       );
       await appendBgLog(\`OTP \${otpRecord.otpCode} received (\${otpRecord.sender}) — Manual OTP mode (auto-fill paused).\`);
     }
@@ -4060,10 +4106,24 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 const tabProfileMap = new Map();
+const tabStageMap = new Map();
+
+function persistLiveTabStages() {
+  try {
+    const obj = {};
+    for (const [tid, info] of tabStageMap.entries()) {
+      obj[String(tid)] = info;
+    }
+    chrome.storage.local.set({ liveTabStages: obj }).catch(() => {});
+  } catch (_e) {}
+}
 
 try {
   chrome.tabs.onRemoved.addListener((tabId) => {
     tabProfileMap.delete(tabId);
+    if (tabStageMap.delete(tabId)) {
+      persistLiveTabStages();
+    }
   });
 } catch (_e) {}
 
@@ -4351,6 +4411,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   if (msg.type === 'START_ASSISTANT') {
     return runMessageAsync(async () => {
+      const prev = await chrome.storage.local.get(['ivacState', 'activeProfileId']);
+      const alreadyRunningSame =
+        prev.ivacState === 'running' &&
+        (!msg.profileId || prev.activeProfileId === msg.profileId);
+
       const updates = {
         appEnabled: true,
         ivacState: 'running',
@@ -4365,7 +4430,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       await chrome.storage.local.set(updates);
       updateBadge('running');
       startFastPoll();
-      await safeNotify('Slot Master Pro 3.26.2', 'Assistant started with 2s live Android OTP sync.', 1);
+      if (alreadyRunningSame) {
+        return { ok: true, portalTabs: 0, alreadyRunning: true };
+      }
       const portalTabs = await broadcastToPortalTabs({
         type: 'EXT_STATE_CHANGED',
         state: 'running',
@@ -4437,6 +4504,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
               receivedAt: ts,
               source,
               forceManual,
+              consumed: false,
+              skipAutoListener: true,
             },
           })
           .catch(() => {});
@@ -4456,6 +4525,38 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         }
       }
       return injectOtpIntoActiveTab(cleanOtp, msg.autoSubmit !== false, { forceManual, source });
+    }, sendResponse);
+  }
+
+  if (msg.type === 'MARK_OTP_CONSUMED') {
+    return runMessageAsync(async () => {
+      const prev = await chrome.storage.local.get(['lastReceivedOtp', 'lastSignInProfileId', 'activeProfileId']);
+      const updates = {
+        liveOtpTimerState: {
+          profileId: String(msg.profileId || prev.lastSignInProfileId || prev.activeProfileId || ''),
+          active: false,
+          otpInputVisible: false,
+          remainingSec: 0,
+          expiresAt: null,
+          expired: false,
+          resendAvailable: false,
+          updatedAt: Date.now(),
+        },
+      };
+      if (prev.lastReceivedOtp && typeof prev.lastReceivedOtp === 'object') {
+        updates.lastReceivedOtp = {
+          ...prev.lastReceivedOtp,
+          consumed: true,
+          consumedAt: Date.now(),
+        };
+      }
+      await chrome.storage.local.set(updates).catch(() => {});
+      try {
+        chrome.notifications.clear('smp-otp-notif', () => {
+          void chrome.runtime.lastError;
+        });
+      } catch (_e) {}
+      return { ok: true };
     }, sendResponse);
   }
 
@@ -4563,12 +4664,137 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }, sendResponse);
   }
 
+  if (msg.type === 'REPORT_TAB_STAGE') {
+    return runMessageAsync(async () => {
+      const tabId = sender?.tab?.id;
+      if (!tabId) return { ok: false };
+      const pid = String(msg.profileId || tabProfileMap.get(tabId) || '');
+      if (pid) tabProfileMap.set(tabId, pid);
+      tabStageMap.set(tabId, {
+        tabId,
+        profileId: pid,
+        profileLabel: String(msg.profileLabel || ''),
+        stage: String(msg.stage || 'signin'),
+        url: String(msg.url || sender?.tab?.url || ''),
+        hostname: String(msg.hostname || ''),
+        hint: String(msg.hint || ''),
+        captchaActive: Boolean(msg.captchaActive),
+        errorCode: String(msg.errorCode || ''),
+        retryCount: Number(msg.retryCount || 0),
+        updatedAt: Date.now(),
+      });
+      persistLiveTabStages();
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'CAPTCHA_ALERT') {
+    return runMessageAsync(async () => {
+      const tabId = sender?.tab?.id || 0;
+      const alertObj = {
+        id: \`cap-\${Date.now()}\`,
+        active: true,
+        tabId,
+        profileId: String(msg.profileId || tabProfileMap.get(tabId) || ''),
+        profileLabel: String(msg.profileLabel || ''),
+        url: String(msg.url || sender?.tab?.url || ''),
+        ts: Date.now(),
+      };
+      await chrome.storage.local.set({ liveCaptchaAlert: alertObj }).catch(() => {});
+      try {
+        chrome.action.setBadgeText({ text: 'CAP' });
+        chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
+      } catch (_e) {}
+      await appendBgLog(\`CAPTCHA alert on \${alertObj.profileLabel || 'IVAC tab'} — paused until solved.\`);
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'CAPTCHA_CLEARED') {
+    return runMessageAsync(async () => {
+      await chrome.storage.local
+        .set({
+          liveCaptchaAlert: {
+            id: \`cap-clr-\${Date.now()}\`,
+            active: false,
+            tabId: sender?.tab?.id || 0,
+            profileId: String(msg.profileId || ''),
+            profileLabel: String(msg.profileLabel || ''),
+            url: '',
+            ts: Date.now(),
+          },
+        })
+        .catch(() => {});
+      const s = await chrome.storage.local.get(['ivacState']);
+      updateBadge(s.ivacState || 'idle');
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'SESSION_LOGOUT_DETECTED') {
+    return runMessageAsync(async () => {
+      const tabId = sender?.tab?.id || 0;
+      const alertObj = {
+        id: \`logout-\${Date.now()}\`,
+        active: true,
+        tabId,
+        profileId: String(msg.profileId || tabProfileMap.get(tabId) || ''),
+        profileLabel: String(msg.profileLabel || ''),
+        url: String(msg.url || sender?.tab?.url || ''),
+        reason: String(msg.reason || 'Redirected to sign-in page'),
+        ts: Date.now(),
+      };
+      await chrome.storage.local.set({ liveSessionLogoutAlert: alertObj }).catch(() => {});
+      try {
+        chrome.action.setBadgeText({ text: 'OUT' });
+        chrome.action.setBadgeBackgroundColor({ color: '#f43f5e' });
+      } catch (_e) {}
+      await appendBgLog(\`Session logout warning on \${alertObj.profileLabel || 'IVAC tab'} — re-sign-in needed.\`);
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'CLEAR_SESSION_LOGOUT_ALERT') {
+    return runMessageAsync(async () => {
+      await chrome.storage.local
+        .set({
+          liveSessionLogoutAlert: {
+            id: \`logout-clr-\${Date.now()}\`,
+            active: false,
+            tabId: sender?.tab?.id || 0,
+            profileId: '',
+            profileLabel: '',
+            url: '',
+            ts: Date.now(),
+          },
+        })
+        .catch(() => {});
+      const s = await chrome.storage.local.get(['ivacState']);
+      updateBadge(s.ivacState || 'idle');
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'FOCUS_TAB' && msg.tabId) {
+    return runMessageAsync(async () => {
+      try {
+        const tab = await chrome.tabs.update(Number(msg.tabId), { active: true });
+        if (tab?.windowId) {
+          await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+        }
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Tab not found' };
+      }
+    }, sendResponse);
+  }
+
   if (msg.type === 'TEST_TELEGRAM') {
     return runMessageAsync(
       () =>
         sendTelegramAlert(
           msg.telegramConfig,
-          'Slot Master Pro 3.26.2 — Test notification from Chrome Extension!'
+          'Slot Master Pro 3.26.5 — Test notification from Chrome Extension!'
         ),
       sendResponse
     );
@@ -4598,7 +4824,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (s.telegramConfig?.enabled) {
         await sendTelegramAlert(
           s.telegramConfig,
-          \`[SLOT FOUND] Slot Master Pro 3.26.2\\nProfile: \${s.activeProfile?.label || 'Active'}\\nDate: \${msg.date || 'Available'}\`
+          \`[SLOT FOUND] Slot Master Pro 3.26.5\\nProfile: \${s.activeProfile?.label || 'Active'}\\nDate: \${msg.date || 'Available'}\`
         );
       }
       return { ok: true };
@@ -4735,7 +4961,7 @@ ensureAlarmAndFastPoll().catch(() => {});
 }
 
 export function getExtensionContentJs(): string {
-  return `// Slot Master Pro 3.26.2 Live Auto-Fill, Auto-Login, Auto-OTP & Multi-Step Content Script
+  return `// Slot Master Pro 3.26.5 Live Auto-Fill, Auto-Login, Auto-OTP & Multi-Step Content Script
 // Works on appointment.ivacbd.com/signin, payment.ivacbd.com, indianvisa-bangladesh.nic.in & BD Payment Gateways
 (function () {
   if (window.__SLOT_MASTER_PRO_LOADED__) return;
@@ -4745,20 +4971,51 @@ export function getExtensionContentJs(): string {
   const isIvacSite =
     location.hostname.includes('ivacbd.com') ||
     location.hostname.includes('indianvisa-bangladesh.nic.in');
+  const isPaymentGatewaySite =
+    /bka\\.sh|bkash\\.com|mynagad\\.com|nagad\\.com\\.bd|sslcommerz\\.com|upaybd\\.com|dutchbanglabank\\.com/i.test(
+      location.hostname
+    );
 
   let contextAlive = true;
+  let paymentWalletFilled = false;
+  let paymentHudMounted = false;
+  let paymentCountdownStartedAt = 0;
+  let paymentCountdownTimer = null;
+  let sessionLogoutNotifiedAt = 0;
   let appEnabled = true;
   let showFloatingHud = true;
   let autoFillOnLoad = true;
   let autoAdvanceSteps = true;
+  let turboMode = false;
   let currentState = 'idle';
   let activeProfile = null;
+  let cachedProfiles = [];
+  let cachedProfilePdfs = null;
+  let cachedProfilePdfsMap = {};
+  let attachedPdfKeys = new Set();
+  let lastPdfAttachedAt = 0;
+  let lastModalDismissAt = 0;
+  let lastNoPdfHintAt = 0;
+  let captchaPaused = false;
+  let captchaSoundMuted = false;
+  let lastCaptchaBeepAt = 0;
+  let currentTabStage = 'signin';
+  let lastTabStageSig = '';
+  let lastTabStageSentAt = 0;
+  let serverErrorReloadTimer = null;
+  let serverErrorActiveCode = '';
+  let latestOtpCodeDisplay = '';
   let activePairingCode = '';
   let pendingOtp = null;
   let pendingOtpExpiresAt = 0;
   let pendingOtpForceManual = false;
   let lastSubmittedOtp = '';
   let lastUsedOtpId = '';
+  let lastOtpSubmittedAt = 0;
+  let otpSubmitLockUntil = 0;
+  let otpBarDismissed = false;
+  let otpBarSuppressedUntil = 0;
+  let lastKnownPathname = String(location.pathname || '');
   let lastAdvanceAt = 0;
   let lastAdvanceSig = '';
   let lastCaptchaNoticeAt = 0;
@@ -5026,11 +5283,42 @@ export function getExtensionContentJs(): string {
     return false;
   }
 
+  function isExcludedNonOtpContext(ctx) {
+    return (
+      ctx.includes('postal') ||
+      ctx.includes('zip') ||
+      ctx.includes('country') ||
+      ctx.includes('coupon') ||
+      ctx.includes('promo') ||
+      ctx.includes('captcha') ||
+      ctx.includes('webfile') ||
+      ctx.includes('web file') ||
+      ctx.includes('bgdr') ||
+      ctx.includes('passport') ||
+      ctx.includes('center') ||
+      ctx.includes('centre') ||
+      ctx.includes('branch') ||
+      ctx.includes('visa') ||
+      ctx.includes('tracking') ||
+      ctx.includes('referral') ||
+      ctx.includes('phone') ||
+      ctx.includes('mobile') ||
+      ctx.includes('cvv') ||
+      ctx.includes('cvc') ||
+      ctx.includes('card')
+    );
+  }
+
   function findOtpInputs() {
     // 1. Multi-box OTP inputs (4-8 single-char inputs)
     const singleBoxes = Array.from(
       document.querySelectorAll('input[maxlength="1"], input[aria-label*="digit" i], input[data-testid*="otp" i]')
-    ).filter((el) => isVisible(el) && el.type !== 'checkbox' && el.type !== 'radio');
+    ).filter((el) => {
+      if (!isVisible(el) || el.closest('#slot-master-pro-hud')) return false;
+      if (el.type === 'checkbox' || el.type === 'radio') return false;
+      const ctx = getFieldContext(el);
+      return !ctx.includes('captcha') && !ctx.includes('pin');
+    });
     if (singleBoxes.length >= 4 && singleBoxes.length <= 8) {
       return { kind: 'boxes', inputs: singleBoxes };
     }
@@ -5049,10 +5337,9 @@ export function getExtensionContentJs(): string {
       'input[placeholder*="passcode" i]',
       'input[name*="passcode" i]',
       'input[placeholder*="enter code" i]',
+      'input[placeholder*="sms code" i]',
       'input[placeholder*="6-digit" i]',
       'input[placeholder*="6 digit" i]',
-      'input[placeholder*="code" i]',
-      'input[name*="code" i]',
       'input[inputmode="numeric"][maxlength="6"]',
       'input[inputmode="numeric"][maxlength="4"]',
       'input[type="tel"][maxlength="6"]',
@@ -5060,26 +5347,20 @@ export function getExtensionContentJs(): string {
     ];
     for (const sel of selectors) {
       const input = Array.from(document.querySelectorAll(sel)).find((el) => {
-        if (!el || el.disabled || el.readOnly) return false;
+        if (!el || el.disabled || el.readOnly || el.closest('#slot-master-pro-hud')) return false;
         // input-otp often keeps opacity 0 but remains interactive inside container
         const isInputOtp = el.hasAttribute('data-input-otp');
         if (!isInputOtp && !isVisible(el)) return false;
         const ctx = getFieldContext(el);
-        return (
-          !ctx.includes('postal') &&
-          !ctx.includes('zip') &&
-          !ctx.includes('country') &&
-          !ctx.includes('coupon') &&
-          !ctx.includes('captcha')
-        );
+        return !isExcludedNonOtpContext(ctx);
       });
       if (input) return { kind: 'single', inputs: [input] };
     }
 
-    // 3. Fallback: label-based OTP field match
+    // 3. Fallback: label-based OTP field match (strictly requires OTP / verification cue)
     const allInputs = Array.from(
       document.querySelectorAll('input[type="text"], input[type="tel"], input[type="number"], input:not([type])')
-    ).filter(isVisible);
+    ).filter((el) => isVisible(el) && !el.closest('#slot-master-pro-hud'));
     for (const el of allInputs) {
       const ctx = getFieldContext(el);
       if (
@@ -5090,11 +5371,8 @@ export function getExtensionContentJs(): string {
           ctx.includes('verify code') ||
           ctx.includes('enter code') ||
           ctx.includes('sms code') ||
-          ctx.includes('ওটিপি') ||
-          ctx.includes('কোড')) &&
-        !ctx.includes('postal') &&
-        !ctx.includes('zip') &&
-        !ctx.includes('captcha')
+          ctx.includes('ওটিপি')) &&
+        !isExcludedNonOtpContext(ctx)
       ) {
         return { kind: 'single', inputs: [el] };
       }
@@ -5102,10 +5380,294 @@ export function getExtensionContentJs(): string {
     return null;
   }
 
+  function clearOtpUiAfterSubmit(reason) {
+    pendingOtp = null;
+    pendingOtpForceManual = false;
+    latestOtpCodeDisplay = '';
+    otpBarDismissed = true;
+    otpBarSuppressedUntil = Date.now() + 12000;
+    if (reason === 'submitted' || reason === 'manual_page_submit') {
+      lastOtpSubmittedAt = Date.now();
+      otpSubmitLockUntil = Date.now() + 6000;
+    }
+    if (hudRefs?.liveOtpRow) hudRefs.liveOtpRow.style.display = 'none';
+    if (hudRefs?.otpBar) hudRefs.otpBar.style.display = 'none';
+    latestOtpTimerState = {
+      profileId: activeProfile?.id || '',
+      active: false,
+      otpInputVisible: false,
+      remainingSec: 0,
+      expiresAt: null,
+      expired: false,
+      resendAvailable: false,
+      portalUrl: location.href,
+      updatedAt: Date.now(),
+    };
+    lastOtpTimerSig = '0|0|0|0|0|';
+    lastOtpTimerSentAt = Date.now();
+    safeSendMessage({
+      type: 'MARK_OTP_CONSUMED',
+      profileId: activeProfile?.id || '',
+      reason: reason || 'done',
+    });
+    updateHud();
+  }
+
   function hasEmptyOtpField() {
     const found = findOtpInputs();
     if (!found) return false;
     return found.inputs.some((el) => !String(el.value || '').trim());
+  }
+
+  function getEffectiveZIndex(el) {
+    let cur = el;
+    let best = 0;
+    let depth = 0;
+    while (cur && cur !== document.body && depth < 12) {
+      try {
+        const z = parseInt(window.getComputedStyle(cur).zIndex || '0', 10);
+        if (!Number.isNaN(z) && z > best) best = z;
+      } catch (_e) {}
+      cur = cur.parentElement;
+      depth++;
+    }
+    return best;
+  }
+
+  function isNoticeModalText(rawText) {
+    const t = String(rawText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+    if (!t || t.length < 18 || t.length > 3500) return false;
+    if (
+      t.includes('enter otp') ||
+      t.includes('verification code') ||
+      t.includes('enter password') ||
+      t.includes('confirm payment')
+    ) {
+      return false;
+    }
+    return (
+      t.includes('important notice') ||
+      t.includes('visa undertaking form') ||
+      t.includes('mandatory submission of visa undertaking') ||
+      t.includes('appointment booking shall remain open') ||
+      t.includes('uploaded webfiles must be original') ||
+      t.includes('altered, edited, or tampered files') ||
+      (t.includes('advisory') &&
+        (t.includes('undertaking') || t.includes('mandatory') || t.includes('high commission') || t.includes('visa application'))) ||
+      (t.includes('notice') && (t.includes('12:00') || t.includes('webfile') || t.includes('undertaking')))
+    );
+  }
+
+  function findModalCloseButton(modalEl) {
+    if (!modalEl) return null;
+    const cardRect = modalEl.getBoundingClientRect();
+    const btns = Array.from(modalEl.querySelectorAll('button, [role="button"], a')).filter((el) => {
+      if (!isVisible(el)) return false;
+      if (el.closest('#slot-master-pro-hud')) return false;
+      const label = String(
+        el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || ''
+      )
+        .replace(/\\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+      const href = String(el.getAttribute('href') || '').toLowerCase();
+      if (
+        el.hasAttribute('download') ||
+        label.includes('download') ||
+        label.includes('undertaking') ||
+        label.includes('pdf') ||
+        label.includes('form') ||
+        href.includes('.pdf') ||
+        href.includes('download')
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    // Priority 1: Explicit close aria-label / title / symbol text
+    for (const btn of btns) {
+      const aria = String(btn.getAttribute('aria-label') || btn.getAttribute('title') || '').toLowerCase();
+      const txt = String(btn.innerText || btn.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (
+        /close|dismiss/.test(aria) ||
+        /^[×✕✖╳x]$/i.test(txt)
+      ) {
+        return btn;
+      }
+    }
+
+    // Priority 2: Icon-only (SVG) button in the top-right corner of the notice card
+    for (const btn of btns) {
+      const txt = String(btn.innerText || btn.textContent || '').replace(/\\s+/g, ' ').trim();
+      const hasIcon = Boolean(btn.querySelector('svg, i, path, img'));
+      const rect = btn.getBoundingClientRect();
+      const isSmall = rect.width <= 72 && rect.height <= 72;
+      const isTopRight =
+        cardRect.width > 0 &&
+        rect.top <= cardRect.top + 130 &&
+        rect.right >= cardRect.left + cardRect.width * 0.5;
+      if (!txt && hasIcon && isSmall && isTopRight) {
+        return btn;
+      }
+    }
+
+    // Priority 3: Explicit Close / OK / Got it button inside verified notice card
+    for (const btn of btns) {
+      const txt = String(btn.innerText || btn.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      if (/^(close|ok|okay|got it|i understand|dismiss)$/.test(txt)) {
+        return btn;
+      }
+    }
+
+    // Priority 4: Any small icon-only button inside modal
+    for (const btn of btns) {
+      const txt = String(btn.innerText || btn.textContent || '').replace(/\\s+/g, ' ').trim();
+      const rect = btn.getBoundingClientRect();
+      if (!txt && btn.querySelector('svg') && rect.width <= 64 && rect.height <= 64) {
+        return btn;
+      }
+    }
+
+    return null;
+  }
+
+  function findVisibleIvacNoticeModals() {
+    if (!isIvacSite) return [];
+    const seen = new Set();
+    const candidates = [];
+
+    const addCandidate = (el) => {
+      if (!el || el === document.body || el === document.documentElement || seen.has(el)) return;
+      if (el.closest('#slot-master-pro-hud')) return;
+      if (!isVisible(el)) return;
+      // Never dismiss modals containing user inputs, selects, or captchas
+      const hasInteractiveFields = Array.from(el.querySelectorAll('input, select, textarea')).some((f) =>
+        isVisible(f)
+      );
+      if (hasInteractiveFields) return;
+      if (el.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')) {
+        return;
+      }
+      const txt = String(el.innerText || el.textContent || '');
+      if (!isNoticeModalText(txt)) return;
+      const closeBtn = findModalCloseButton(el);
+      if (!closeBtn) return;
+      seen.add(el);
+      candidates.push({ el, closeBtn, z: getEffectiveZIndex(el) });
+    };
+
+    // 1. Standard modal/dialog/fixed overlay containers
+    const overlayNodes = document.querySelectorAll(
+      '[role="dialog"], [aria-modal="true"], .modal, [class*="modal" i], [class*="dialog" i], [class*="popup" i], [class*="overlay" i], div[class*="fixed"]'
+    );
+    for (const node of Array.from(overlayNodes)) {
+      addCandidate(node);
+    }
+
+    // 2. Fallback: locate notice/advisory headings and walk up to the card container
+    if (candidates.length === 0) {
+      const headings = document.querySelectorAll('h1, h2, h3, h4, strong, b, p, div');
+      for (const h of Array.from(headings)) {
+        if (h.closest('#slot-master-pro-hud')) continue;
+        const ht = String(h.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        if (
+          ht.length > 120 ||
+          !(
+            ht.includes('important notice') ||
+            ht.includes('advisory') ||
+            ht.includes('visa undertaking form')
+          )
+        ) {
+          continue;
+        }
+        let anc = h.parentElement;
+        for (let d = 0; d < 7 && anc && anc !== document.body; d++) {
+          const rect = anc.getBoundingClientRect();
+          const st = window.getComputedStyle(anc);
+          if (
+            rect.width >= 240 &&
+            rect.height >= 100 &&
+            (st.position === 'fixed' ||
+              st.position === 'absolute' ||
+              anc.getAttribute('role') === 'dialog' ||
+              anc.getAttribute('aria-modal') === 'true' ||
+              rect.width <= window.innerWidth * 0.94)
+          ) {
+            addCandidate(anc);
+          }
+          anc = anc.parentElement;
+        }
+      }
+    }
+
+    // Deduplicate nested wrappers: keep innermost card if both parent & child matched
+    const deduped = candidates.filter(
+      (item) => !candidates.some((other) => other !== item && item.el.contains(other.el))
+    );
+
+    // Sort topmost modal first (highest z-index, then later in DOM order)
+    deduped.sort((a, b) => {
+      if (b.z !== a.z) return b.z - a.z;
+      const pos = a.el.compareDocumentPosition(b.el);
+      return pos & Node.DOCUMENT_POSITION_FOLLOWING ? 1 : -1;
+    });
+    return deduped;
+  }
+
+  function dismissIvacNoticeModals() {
+    if (!isIvacSite || !isTopFrame || !appEnabled) return false;
+    if (!(autoAdvanceSteps || autoFillOnLoad || currentState === 'running')) return false;
+    if (Date.now() - lastModalDismissAt < 260) return false;
+
+    const modals = findVisibleIvacNoticeModals();
+    if (modals.length === 0) return false;
+
+    const topModal = modals[0];
+    try {
+      lastModalDismissAt = Date.now();
+      topModal.closeBtn.click();
+      flashHud('NOTICE CLOSED');
+      setHudHint('Auto-closed IVAC notice popup');
+      reportLiveStep(
+        'notice_closed',
+        'Auto-closed IVAC notice/advisory popup.',
+        'IVAC পোর্টালের নোটিশ/অ্যাডভাইজরি পপআপ স্বয়ংক্রিয়ভাবে বন্ধ করা হয়েছে।',
+        'info'
+      );
+      setTimeout(() => {
+        runAutoAssistPass(true).catch(() => {});
+      }, 320);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function isElementBlockedByOverlay(el) {
+    try {
+      const rect = el.getBoundingClientRect();
+      if (
+        rect.width <= 0 ||
+        rect.height <= 0 ||
+        rect.bottom < 0 ||
+        rect.top > window.innerHeight ||
+        rect.right < 0 ||
+        rect.left > window.innerWidth
+      ) {
+        return false;
+      }
+      const cx = Math.min(Math.max(rect.left + rect.width / 2, 1), window.innerWidth - 1);
+      const cy = Math.min(Math.max(rect.top + rect.height / 2, 1), window.innerHeight - 1);
+      const hit = document.elementFromPoint(cx, cy);
+      if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return false;
+      if (hit.closest('#slot-master-pro-hud')) return false;
+      const hitModal = hit.closest('[role="dialog"], [aria-modal="true"], .modal, [class*="modal" i], [class*="overlay" i], [class*="backdrop" i]');
+      if (hitModal) return true;
+      const st = window.getComputedStyle(hit);
+      if (st.position === 'fixed') return true;
+    } catch (_e) {}
+    return false;
   }
 
   function findActionButton(positiveKeywords) {
@@ -5128,12 +5690,33 @@ export function getExtensionContentJs(): string {
       'resend',
       'close',
       'edit',
+      'download',
+      'undertaking',
+      'choose file',
+      'select file',
+      'browse',
+      'click to upload',
+      'drag and drop',
+      'add file',
+      'add webfile',
+      'add more',
+      'add another',
+      'guideline',
+      'sample',
+      'template',
     ];
     const candidates = Array.from(
-      document.querySelectorAll('button, input[type="submit"], input[type="button"], a.btn, [role="button"]')
+      document.querySelectorAll(
+        'button, input[type="submit"], input[type="button"], a[href], a.btn, a[role="button"], [role="button"]'
+      )
     ).filter((el) => {
       if (!isVisible(el)) return false;
       if (el.closest('#slot-master-pro-hud')) return false;
+      if (el.hasAttribute('download')) return false;
+      if (el.querySelector('input[type="file"]')) return false;
+      const href = String(el.getAttribute('href') || '').toLowerCase();
+      if (href.includes('.pdf') || href.includes('download')) return false;
+      if (isElementBlockedByOverlay(el)) return false;
       return true;
     });
 
@@ -5143,7 +5726,7 @@ export function getExtensionContentJs(): string {
           .replace(/\\s+/g, ' ')
           .trim()
           .toLowerCase();
-        if (!txt || txt.length > 60) continue;
+        if (!txt || txt.length > 65) continue;
         if (negativeKeywords.some((neg) => txt.includes(neg))) continue;
         if (txt === kw || txt.includes(kw)) return { btn, label: txt };
       }
@@ -5156,7 +5739,11 @@ export function getExtensionContentJs(): string {
       if (!appEnabled || !autoAdvanceSteps) return false;
       if (activeProfile && activeProfile.autoFillOtp === false) return false;
     }
-    if (cleanOtp && lastSubmittedOtp === cleanOtp && !forceManual) return false;
+    // Strict cooldown lock prevents double/triple clicking Verify/Sign-In on the same OTP
+    if (Date.now() < otpSubmitLockUntil) return false;
+    if (cleanOtp && lastSubmittedOtp === cleanOtp && Date.now() - lastOtpSubmittedAt < 15000) {
+      return false;
+    }
     if (hasUnsolvedCaptcha()) {
       flashHud('SOLVE CAPTCHA');
       setHudHint('OTP filled — solve Captcha to auto-verify');
@@ -5182,12 +5769,19 @@ export function getExtensionContentJs(): string {
       'next',
     ];
 
+    otpSubmitLockUntil = Date.now() + 4500;
+
     const attemptClick = (delayMs, isRetry) => {
       setTimeout(() => {
         try {
+          if (!findOtpInputs()) {
+            clearOtpUiAfterSubmit('submitted');
+            return;
+          }
           const target = findActionButton(submitKeywords);
           if (!target) {
             if (!isRetry) attemptClick(520, true);
+            else otpSubmitLockUntil = 0;
             return;
           }
           const isDisabled =
@@ -5196,20 +5790,25 @@ export function getExtensionContentJs(): string {
             target.btn.classList.contains('disabled');
           if (isDisabled) {
             if (!isRetry) attemptClick(520, true);
+            else otpSubmitLockUntil = 0;
             return;
           }
           lastSubmittedOtp = cleanOtp || 'submitted';
+          lastOtpSubmittedAt = Date.now();
           lastAdvanceAt = Date.now();
           target.btn.click();
+          clearOtpUiAfterSubmit('submitted');
           flashHud('OTP SIGN-IN');
-          setHudHint(\`OTP filled · clicked "\${target.label}"\`);
+          setHudHint(\`OTP verified · clicked "\${target.label}"\`);
           reportLiveStep(
             'otp_submit',
             \`\${forceManual ? 'Manual' : 'Auto'} OTP filled on live IVAC page and clicked "\${target.label}".\`,
             \`\${forceManual ? 'ম্যানুয়াল' : 'অটো'} OTP লাইভ IVAC পেজে ফিলাপ করে "\${target.label}" বাটনে ক্লিক করা হয়েছে।\`,
             'otp'
           );
-        } catch (_e) {}
+        } catch (_e) {
+          otpSubmitLockUntil = 0;
+        }
       }, delayMs);
     };
 
@@ -5221,6 +5820,9 @@ export function getExtensionContentJs(): string {
     const cleanOtp = String(rawOtp || '').trim();
     if (!cleanOtp) return false;
     if (!forceManual && activeProfile && activeProfile.autoFillOtp === false) {
+      return false;
+    }
+    if (!forceManual && cleanOtp === lastSubmittedOtp && Date.now() - lastOtpSubmittedAt < 15000) {
       return false;
     }
 
@@ -5243,6 +5845,8 @@ export function getExtensionContentJs(): string {
     setHudHint(\`Filled OTP \${cleanOtp} (\${forceManual ? 'Manual' : 'Auto'})\`);
     if (allowAutoSubmit !== false) {
       tryClickOtpSubmit(cleanOtp, Boolean(forceManual));
+    } else {
+      clearOtpUiAfterSubmit('filled');
     }
     return true;
   }
@@ -5363,61 +5967,14 @@ export function getExtensionContentJs(): string {
   function scanLiveOtpTimerState() {
     const otpInputVisible = Boolean(findOtpInputs());
     const resendInfo = findResendOtpButton();
-    const bodyText = String(document.body?.innerText || '').slice(0, 6000);
-    const hasOtpScreenCue =
-      otpInputVisible ||
-      Boolean(resendInfo) ||
-      /enter\\s+otp|verify\\s+otp|sms\\s+(has\\s+been\\s+)?sent|otp\\s+(has\\s+been\\s+)?sent|sent\\s+to\\s+your\\s+(mobile|phone)|one[\\s-]time\\s+password|verification\\s+code|resend\\s+otp|ওটিপি/i.test(bodyText);
 
-    let bestSec = null;
-    let bestRaw = '';
-    let bestScore = -1;
-
-    if (resendInfo && resendInfo.embeddedSec !== null) {
-      bestSec = resendInfo.embeddedSec;
-      bestRaw = resendInfo.label;
-      bestScore = 100;
-    }
-
-    if (hasOtpScreenCue) {
-      const nodes = Array.from(
-        document.querySelectorAll(
-          '[class*="timer" i], [class*="countdown" i], [class*="expire" i], [class*="resend" i], [id*="timer" i], [id*="countdown" i], [id*="expire" i], form p, form span, form div, form small, form label, form button, form a, p, span, small, strong, b, label, div'
-        )
-      );
-      const visited = new Set();
-      for (const el of nodes) {
-        if (!el || visited.has(el) || el.closest('#slot-master-pro-hud')) continue;
-        visited.add(el);
-        if (!isVisible(el)) continue;
-        if (el.children && el.children.length > 4) continue;
-        const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
-        if (!txt || txt.length > 140) continue;
-
-        const cls = \`\${el.className || ''} \${el.id || ''}\`.toLowerCase();
-        const isTimerEl = /timer|countdown|expir|resend|otp|clock|valid/.test(cls);
-        const sec = parseOtpCountdownSeconds(txt, !isTimerEl && !otpInputVisible);
-        if (sec === null) continue;
-
-        const lower = txt.toLowerCase();
-        let score = 10;
-        if (isTimerEl) score += 30;
-        if (/expir|মেয়াদ/.test(lower)) score += 40;
-        if (/resend|রিসেন্ড/.test(lower)) score += 35;
-        if (/otp|sms|code|ওটিপি/.test(lower)) score += 20;
-        if (/remaining|left|valid|বাকি/.test(lower)) score += 15;
-        if (txt.length <= 45) score += 10;
-
-        if (score > bestScore) {
-          bestScore = score;
-          bestSec = sec;
-          bestRaw = txt;
-        }
+    // If user dismissed the OTP bar OR just submitted OTP, keep bar OFF until a fresh Sign-In / Resend
+    if (otpBarDismissed || Date.now() < otpBarSuppressedUntil) {
+      if (!otpInputVisible && !resendInfo) {
+        // Once the OTP screen itself disappears, reset dismissed flag cleanly for future OTPs
+        otpBarDismissed = false;
+        latestOtpCodeDisplay = '';
       }
-    }
-
-    const active = Boolean(hasOtpScreenCue && (otpInputVisible || resendInfo || bestSec !== null));
-    if (!active) {
       return {
         profileId: activeProfile?.id || '',
         active: false,
@@ -5429,6 +5986,70 @@ export function getExtensionContentJs(): string {
         portalUrl: location.href,
         updatedAt: Date.now(),
       };
+    }
+
+    // Require an actual visible OTP input box OR Resend OTP button — never trigger from stray body text!
+    if (!otpInputVisible && !resendInfo) {
+      if (latestOtpCodeDisplay) {
+        latestOtpCodeDisplay = '';
+        if (hudRefs?.liveOtpRow) hudRefs.liveOtpRow.style.display = 'none';
+      }
+      return {
+        profileId: activeProfile?.id || '',
+        active: false,
+        otpInputVisible: false,
+        remainingSec: 0,
+        expiresAt: null,
+        expired: false,
+        resendAvailable: false,
+        portalUrl: location.href,
+        updatedAt: Date.now(),
+      };
+    }
+
+    let bestSec = null;
+    let bestRaw = '';
+    let bestScore = -1;
+
+    if (resendInfo && resendInfo.embeddedSec !== null) {
+      bestSec = resendInfo.embeddedSec;
+      bestRaw = resendInfo.label;
+      bestScore = 100;
+    }
+
+    const nodes = Array.from(
+      document.querySelectorAll(
+        '[class*="timer" i], [class*="countdown" i], [class*="expire" i], [class*="resend" i], [id*="timer" i], [id*="countdown" i], [id*="expire" i], form p, form span, form div, form small, form label, form button, form a, p, span, small, strong, b, label, div'
+      )
+    );
+    const visited = new Set();
+    for (const el of nodes) {
+      if (!el || visited.has(el) || el.closest('#slot-master-pro-hud')) continue;
+      visited.add(el);
+      if (!isVisible(el)) continue;
+      if (el.children && el.children.length > 4) continue;
+      const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (!txt || txt.length > 140) continue;
+
+      const cls = \`\${el.className || ''} \${el.id || ''}\`.toLowerCase();
+      const isTimerEl = /timer|countdown|expir|resend|otp|clock|valid/.test(cls);
+      const sec = parseOtpCountdownSeconds(txt, !isTimerEl && !otpInputVisible);
+      if (sec === null) continue;
+
+      const lower = txt.toLowerCase();
+      let score = 10;
+      if (isTimerEl) score += 30;
+      if (/expir|মেয়াদ/.test(lower)) score += 40;
+      if (/resend|রিসেন্ড/.test(lower)) score += 35;
+      if (/otp|sms|code|ওটিপি/.test(lower)) score += 20;
+      if (/remaining|left|valid|বাকি/.test(lower)) score += 15;
+      if (txt.length <= 45) score += 10;
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestSec = sec;
+        bestRaw = txt;
+      }
     }
 
     const remainingSec = bestSec !== null ? bestSec : 0;
@@ -5454,7 +6075,7 @@ export function getExtensionContentJs(): string {
 
   function updateHudOtpBar(state) {
     if (!hudRefs?.otpBar || !hudRefs?.otpTimer || !hudRefs?.resendBtn) return;
-    if (!state || !state.active) {
+    if (!state || !state.active || otpBarDismissed || Date.now() < otpBarSuppressedUntil) {
       hudRefs.otpBar.style.display = 'none';
       return;
     }
@@ -5523,6 +6144,10 @@ export function getExtensionContentJs(): string {
     try {
       lastSubmittedOtp = '';
       lastUsedOtpId = '';
+      lastOtpSubmittedAt = 0;
+      otpSubmitLockUntil = 0;
+      otpBarDismissed = false;
+      otpBarSuppressedUntil = 0;
       smsSentNoticeAt = Date.now();
       resendInfo.btn.click();
       flashHud('RESEND HIT');
@@ -5857,37 +6482,560 @@ export function getExtensionContentJs(): string {
     return { filled, missingPassword };
   }
 
+  function base64ToPdfFile(fileName, base64) {
+    const bin = atob(String(base64 || ''));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new File([bytes], String(fileName || 'webfile.pdf'), {
+      type: 'application/pdf',
+      lastModified: Date.now(),
+    });
+  }
+
+  function assignFilesToInput(target, filesArray) {
+    const dt = new DataTransfer();
+    for (const f of filesArray) dt.items.add(f);
+    try {
+      const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files');
+      if (desc && desc.set) desc.set.call(target, dt.files);
+      else target.files = dt.files;
+    } catch (_e) {
+      target.files = dt.files;
+    }
+    target.dispatchEvent(new Event('input', { bubbles: true }));
+    target.dispatchEvent(new Event('change', { bubbles: true }));
+    const highlightTarget =
+      isVisible(target) ? target : target.closest('label, [class*="upload" i], [class*="drop" i], form') || target;
+    try {
+      highlightTarget.style.outline = '2px solid #10b981';
+      setTimeout(() => { highlightTarget.style.outline = ''; }, 2800);
+    } catch (_e) {}
+  }
+
+  function findPdfFileInputs() {
+    const allInputs = Array.from(document.querySelectorAll('input[type="file"]')).filter((el) => {
+      if (el.disabled || el.closest('#slot-master-pro-hud')) return false;
+      const accept = String(el.accept || '').toLowerCase();
+      // Skip image-only photo/avatar upload inputs
+      if (accept && accept.includes('image') && !accept.includes('pdf')) return false;
+      return true;
+    });
+    const pdfInputs = allInputs.filter((el) => {
+      const accept = String(el.accept || '').toLowerCase();
+      const ctx = getFieldContext(el);
+      return (
+        accept.includes('pdf') ||
+        ctx.includes('pdf') ||
+        ctx.includes('webfile') ||
+        ctx.includes('web file') ||
+        ctx.includes('application') ||
+        ctx.includes('document')
+      );
+    });
+    return pdfInputs.length > 0 ? pdfInputs : allInputs;
+  }
+
   function attachPdfToFileInput(slotIndex, fileName, base64) {
     try {
-      const bin = atob(String(base64 || ''));
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      const file = new File([bytes], String(fileName || 'webfile.pdf'), { type: 'application/pdf' });
-      const dt = new DataTransfer();
-      dt.items.add(file);
-
-      const allInputs = Array.from(document.querySelectorAll('input[type="file"]')).filter(
-        (el) => !el.disabled
-      );
-      const pdfInputs = allInputs.filter(
-        (el) =>
-          (el.accept || '').toLowerCase().includes('pdf') ||
-          (el.name || '').toLowerCase().includes('pdf') ||
-          (el.name || '').toLowerCase().includes('webfile')
-      );
-      const pool = pdfInputs.length > 0 ? pdfInputs : allInputs;
+      const file = base64ToPdfFile(fileName, base64);
+      const pool = findPdfFileInputs();
       if (pool.length === 0) return { ok: false, error: 'No PDF file upload input found on this page' };
 
       const target = pool[Number(slotIndex)] || pool[0];
-      target.files = dt.files;
-      target.dispatchEvent(new Event('input', { bubbles: true }));
-      target.dispatchEvent(new Event('change', { bubbles: true }));
-      target.style.outline = '2px solid #10b981';
-      setTimeout(() => { target.style.outline = ''; }, 2800);
+      assignFilesToInput(target, [file]);
+      lastPdfAttachedAt = Date.now();
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err?.message || 'PDF attach failed' };
     }
+  }
+
+  async function getSyncedPdfsForProfile(profile) {
+    const pid = String(profile?.id || '');
+    if (pid && cachedProfilePdfsMap && cachedProfilePdfsMap[pid]?.files) {
+      return cachedProfilePdfsMap[pid].files;
+    }
+    if (cachedProfilePdfs && (!pid || cachedProfilePdfs.profileId === pid) && Array.isArray(cachedProfilePdfs.files)) {
+      return cachedProfilePdfs.files;
+    }
+    const store = await safeStorageGet(['activeProfilePdfs', 'profilePdfsMap']);
+    if (store?.profilePdfsMap && typeof store.profilePdfsMap === 'object') {
+      cachedProfilePdfsMap = store.profilePdfsMap;
+    }
+    if (store?.activeProfilePdfs) {
+      cachedProfilePdfs = store.activeProfilePdfs;
+    }
+    if (pid && cachedProfilePdfsMap?.[pid]?.files) {
+      return cachedProfilePdfsMap[pid].files;
+    }
+    if (cachedProfilePdfs && (!pid || cachedProfilePdfs.profileId === pid) && Array.isArray(cachedProfilePdfs.files)) {
+      return cachedProfilePdfs.files;
+    }
+    return [];
+  }
+
+  async function autoAttachProfilePdfs(profile, forceManual) {
+    if (!isIvacSite || !profile) return { attached: 0, hasInputs: false };
+    if (!forceManual && (!appEnabled || !(autoFillOnLoad || currentState === 'running'))) {
+      return { attached: 0, hasInputs: false };
+    }
+
+    const pool = findPdfFileInputs();
+    if (pool.length === 0) return { attached: 0, hasInputs: false };
+
+    const pdfItems = (await getSyncedPdfsForProfile(profile)).filter((item) => item && item.base64);
+    if (pdfItems.length === 0) {
+      if (forceManual || Date.now() - lastNoPdfHintAt > 15000) {
+        lastNoPdfHintAt = Date.now();
+        setHudHint('Add Webfile PDF in Extension Profile for auto-upload');
+      }
+      return { attached: 0, hasInputs: true, noPdfStored: true };
+    }
+
+    const pageTextLower = String(document.body?.innerText || '').toLowerCase();
+    const pid = String(profile.id || 'default');
+    const pathKey = String(location.pathname || '/');
+    if (forceManual) {
+      for (const k of Array.from(attachedPdfKeys)) {
+        if (k.startsWith(\`\${pathKey}|\`)) attachedPdfKeys.delete(k);
+      }
+    }
+    let attached = 0;
+
+    // Case 1: Single multi-file upload input (e.g., React Dropzone with multiple attribute)
+    if (pool.length === 1 && pool[0].multiple) {
+      const target = pool[0];
+      const sig = \`\${pathKey}|\${pid}|multi|\${pdfItems.map((p) => p.fileId || p.fileName).join(',')}\`;
+      const alreadyOnPage =
+        !forceManual &&
+        pdfItems.every((p) => {
+          const fn = String(p.fileName || '').toLowerCase();
+          const bg = String(p.bgdrNo || '').toLowerCase();
+          return (fn && fn.length > 5 && pageTextLower.includes(fn)) || (bg && bg.length >= 6 && pageTextLower.includes(bg));
+        });
+      if (
+        (forceManual || !attachedPdfKeys.has(sig)) &&
+        (forceManual || !target.files || target.files.length === 0) &&
+        !alreadyOnPage
+      ) {
+        try {
+          const files = pdfItems.map((item) => base64ToPdfFile(item.fileName, item.base64));
+          assignFilesToInput(target, files);
+          attachedPdfKeys.add(sig);
+          attached += files.length;
+        } catch (_e) {}
+      }
+    } else {
+      // Case 2: One or more single-file inputs
+      for (let idx = 0; idx < pool.length; idx++) {
+        const target = pool[idx];
+        const pdfItem = pdfItems.find((p) => Number(p.slotIndex) === idx) || pdfItems[idx];
+        if (!pdfItem) continue;
+        const sig = \`\${pathKey}|\${pid}|\${idx}|\${pdfItem.fileId || pdfItem.fileName}\`;
+        if (!forceManual && attachedPdfKeys.has(sig)) continue;
+        if (!forceManual && target.files && target.files.length > 0) {
+          attachedPdfKeys.add(sig);
+          continue;
+        }
+        const fn = String(pdfItem.fileName || '').toLowerCase();
+        if (!forceManual && fn && fn.length > 5 && pageTextLower.includes(fn)) {
+          attachedPdfKeys.add(sig);
+          continue;
+        }
+        try {
+          const file = base64ToPdfFile(pdfItem.fileName, pdfItem.base64);
+          assignFilesToInput(target, [file]);
+          attachedPdfKeys.add(sig);
+          attached++;
+        } catch (_e) {}
+      }
+    }
+
+    if (attached > 0) {
+      lastPdfAttachedAt = Date.now();
+      flashHud(\`PDF UPLOADED (\${attached})\`);
+      setHudHint(\`Auto-uploaded \${attached} Webfile PDF(s)\`);
+      reportLiveStep(
+        'pdf_upload',
+        \`Auto-uploaded \${attached} Webfile PDF(s) on IVAC portal.\`,
+        \`লাইভ IVAC পেজে \${attached}টি Webfile PDF স্বয়ংক্রিয়ভাবে আপলোড করা হয়েছে।\`,
+        'success'
+      );
+    }
+
+    return { attached, hasInputs: true };
+  }
+
+  function playUrgentCaptchaBeep() {
+    if (captchaSoundMuted) return;
+    const now = Date.now();
+    if (now - lastCaptchaBeepAt < 6000) return;
+    lastCaptchaBeepAt = now;
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const pulses = [
+        { t: 0, f: 880, d: 0.14 },
+        { t: 0.18, f: 1175, d: 0.16 },
+        { t: 0.38, f: 988, d: 0.22 },
+      ];
+      for (const p of pulses) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(p.f, ctx.currentTime + p.t);
+        gain.gain.setValueAtTime(0.28, ctx.currentTime + p.t);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + p.t + p.d);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(ctx.currentTime + p.t);
+        osc.stop(ctx.currentTime + p.t + p.d + 0.02);
+      }
+      setTimeout(() => { try { ctx.close(); } catch (_e) {} }, 900);
+    } catch (_e) {}
+  }
+
+  function detectServerErrorCode() {
+    if (!isIvacSite || !isTopFrame) return '';
+    // Never treat an interactive Captcha screen as a reloadable error page
+    if (hasUnsolvedCaptcha()) return '';
+    const title = String(document.title || '').toLowerCase();
+    const bodyText = String(document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
+    const lower = \`\${title} \${bodyText.slice(0, 1200)}\`.toLowerCase();
+
+    if (/\\b502\\b|bad gateway/.test(lower)) return '502';
+    if (/\\b503\\b|service unavailable|temporarily unavailable/.test(lower)) return '503';
+    if (/\\b504\\b|gateway time[- ]?out/.test(lower)) return '504';
+    if (/\\b520\\b|\\b521\\b|\\b522\\b|\\b523\\b|\\b524\\b|cloudflare ray id|error 52\\d/.test(lower)) {
+      const m = lower.match(/\\b(52\\d)\\b/);
+      return m ? m[1] : 'CF-52X';
+    }
+    if (/application error: a client-side exception|500 internal server error/.test(lower)) {
+      return '500';
+    }
+    if (
+      (lower.includes('checking your browser') || lower.includes('just a moment')) &&
+      bodyText.length < 400
+    ) {
+      return 'CF-WAIT';
+    }
+    return '';
+  }
+
+  function checkAndRecoverServerError() {
+    if (!isIvacSite || !isTopFrame || !appEnabled) return false;
+    const code = detectServerErrorCode();
+    if (!code) {
+      serverErrorActiveCode = '';
+      if (serverErrorReloadTimer) {
+        clearTimeout(serverErrorReloadTimer);
+        serverErrorReloadTimer = null;
+      }
+      try {
+        if (sessionStorage.getItem('smp_err_retry_count')) {
+          sessionStorage.removeItem('smp_err_retry_count');
+        }
+      } catch (_e) {}
+      return false;
+    }
+
+    serverErrorActiveCode = code;
+    if (serverErrorReloadTimer) return true;
+
+    let retries = 0;
+    try {
+      retries = Number(sessionStorage.getItem('smp_err_retry_count') || '0');
+    } catch (_e) {}
+    if (retries >= 12) {
+      setHudHint(\`Error \${code} — max auto-reloads reached (click reload)\`);
+      reportLiveTabStage('error_recovery', code, retries);
+      return true;
+    }
+
+    const nextRetries = retries + 1;
+    const delayMs = code === 'CF-WAIT'
+      ? 14000
+      : Math.min(10000, 3200 + retries * 1400);
+    const delaySec = (delayMs / 1000).toFixed(1);
+    flashHud(\`ERR \${code}\`);
+    setHudHint(\`Error \${code} detected — auto-reloading in \${delaySec}s (#\${nextRetries})\`);
+    reportLiveTabStage('error_recovery', code, nextRetries);
+    reportLiveStep(
+      'error_recovery',
+      \`IVAC server returned \${code} — auto-reloading in \${delaySec}s (retry #\${nextRetries}/12).\`,
+      \`IVAC সার্ভারে \${code} এরর এসেছে — \${delaySec} সেকেন্ডে অটো রিলোড হচ্ছে (চেষ্টা #\${nextRetries}/১২)।\`,
+      'warn'
+    );
+    serverErrorReloadTimer = setTimeout(() => {
+      serverErrorReloadTimer = null;
+      try {
+        sessionStorage.setItem('smp_err_retry_count', String(nextRetries));
+      } catch (_e) {}
+      location.reload();
+    }, delayMs);
+    return true;
+  }
+
+  function computeCurrentTabStage() {
+    if (serverErrorActiveCode) return 'error_recovery';
+    if (hasUnsolvedCaptcha()) return 'captcha';
+    if (findOtpInputs()) return 'otp';
+    if (isSignInScreen()) return 'signin';
+    if (findVisibleIvacNoticeModals().length > 0) return 'notice';
+    if (findPdfFileInputs().length > 0) return 'pdf_upload';
+    const hostPath = \`\${location.hostname}\${location.pathname}\`.toLowerCase();
+    if (
+      hostPath.includes('payment') ||
+      hostPath.includes('bkash') ||
+      hostPath.includes('nagad') ||
+      hostPath.includes('sslcommerz') ||
+      /pay now|proceed to payment|bkash|nagad/.test(String(document.body?.innerText || '').slice(0, 1500).toLowerCase())
+    ) {
+      return 'payment';
+    }
+    if (findActionButton(['take your appointment', 'take appointment', 'book your appointment'])) {
+      return 'landing';
+    }
+    if (/slot|time|appointment date|select date/.test(String(document.body?.innerText || '').slice(0, 2000).toLowerCase())) {
+      return 'slot_check';
+    }
+    return 'form_fill';
+  }
+
+  function reportLiveTabStage(stageOverride, errorCode, retryCount) {
+    if (!isIvacSite || !isTopFrame || !isContextValid()) return;
+    const stage = stageOverride || computeCurrentTabStage();
+    currentTabStage = stage;
+    const pid = String(activeProfile?.id || '');
+    const pLabel = String(activeProfile?.label || '');
+    const sig = \`\${stage}|\${pid}|\${location.pathname}|\${errorCode || ''}|\${captchaPaused ? 1 : 0}\`;
+    const now = Date.now();
+    if (sig === lastTabStageSig && now - lastTabStageSentAt < 4500) {
+      updateHudStepTracker(stage);
+      return;
+    }
+    lastTabStageSig = sig;
+    lastTabStageSentAt = now;
+    updateHudStepTracker(stage);
+    // Track authenticated session state to detect sudden pre-drop logouts
+    if (
+      stage === 'notice' ||
+      stage === 'landing' ||
+      stage === 'pdf_upload' ||
+      stage === 'form_fill' ||
+      stage === 'slot_check' ||
+      stage === 'payment'
+    ) {
+      try {
+        sessionStorage.setItem('smp_was_authed', '1');
+      } catch (_e) {}
+      if (sessionLogoutNotifiedAt > 0) {
+        sessionLogoutNotifiedAt = 0;
+        safeSendMessage({ type: 'CLEAR_SESSION_LOGOUT_ALERT' });
+      }
+    } else if (stage === 'signin') {
+      let wasAuthed = false;
+      try {
+        wasAuthed = sessionStorage.getItem('smp_was_authed') === '1';
+      } catch (_e) {}
+      if (wasAuthed && now - sessionLogoutNotifiedAt > 15000) {
+        sessionLogoutNotifiedAt = now;
+        try {
+          sessionStorage.removeItem('smp_was_authed');
+        } catch (_e) {}
+        playUrgentCaptchaBeep();
+        flashHud('SESSION OUT!');
+        setHudHint('Session logged out — click Sign-In now!');
+        safeSendMessage({
+          type: 'SESSION_LOGOUT_DETECTED',
+          profileId: pid,
+          profileLabel: pLabel,
+          url: location.href,
+          reason: 'IVAC session expired and returned to Sign-In screen',
+        });
+        reportLiveStep(
+          'session_logout',
+          \`Session logged out on "\${pLabel || 'IVAC Tab'}" — re-sign-in immediately before drop!\`,
+          \`"\${pLabel || 'IVAC ট্যাব'}"-এ সেশন লগআউট হয়ে গেছে — ড্রপের আগে এখনই পুনরায় সাইন-ইন করুন!\`,
+          'warn'
+        );
+      }
+    }
+    safeSendMessage({
+      type: 'REPORT_TAB_STAGE',
+      profileId: pid,
+      profileLabel: pLabel,
+      stage,
+      url: location.href,
+      hostname: location.hostname,
+      hint: lastHudHint,
+      captchaActive: Boolean(captchaPaused || stage === 'captcha'),
+      errorCode: errorCode || '',
+      retryCount: retryCount || 0,
+    });
+  }
+
+  // ---- Live bKash / Nagad / SSLCommerz Checkout Auto-Fill & 3:00 Session Countdown HUD ----
+  function autoFillPaymentWalletNumber(force) {
+    if (!isPaymentGatewaySite && computeCurrentTabStage() !== 'payment') return false;
+    if (paymentWalletFilled && !force) return false;
+    const rawNum = String(activeProfile?.paymentWalletNumber || activeProfile?.phone || '')
+      .replace(/[^\\d]/g, '');
+    const wallet11 = rawNum.length >= 11 ? rawNum.slice(-11) : rawNum;
+    if (wallet11.length < 10) return false;
+
+    const inputs = Array.from(
+      document.querySelectorAll('input[type="tel"], input[type="text"], input[type="number"], input:not([type])')
+    ).filter((el) => {
+      if (!isVisible(el) || el.disabled || el.readOnly) return false;
+      const ctx = getFieldContext(el).toLowerCase();
+      if (/otp|code|pin|password|pass|cvv|captcha/.test(ctx)) return false;
+      return /bkash|nagad|wallet|account|mobile|phone|number|01x|017|018|019|016|015|013|014/.test(ctx);
+    });
+
+    if (inputs.length === 0) return false;
+    const target = inputs[0];
+    if (!force && String(target.value || '').trim().length >= 10) {
+      paymentWalletFilled = true;
+      return false;
+    }
+    setInputValue(target, wallet11);
+    target.focus();
+    paymentWalletFilled = true;
+    reportLiveStep(
+      'payment_autofill',
+      \`Auto-filled \${location.hostname} wallet number (\${wallet11.slice(0, 5)}****\${wallet11.slice(-2)}).\`,
+      \`\${location.hostname} পেমেন্ট পেজে ওয়ালেট নাম্বার (\${wallet11.slice(0, 5)}****\${wallet11.slice(-2)}) অটো বসানো হয়েছে।\`,
+      'payment'
+    );
+    return true;
+  }
+
+  function mountPaymentCheckoutHud() {
+    if (!isTopFrame || !isPaymentGatewaySite || paymentHudMounted) return;
+    if (document.getElementById('smp-pay-hud')) return;
+    paymentHudMounted = true;
+    paymentCountdownStartedAt = Date.now();
+    const providerLabel = /bkash|bka\\.sh/i.test(location.hostname)
+      ? 'bKash Checkout'
+      : /nagad/i.test(location.hostname)
+      ? 'Nagad Checkout'
+      : 'Payment Checkout';
+
+    const box = document.createElement('div');
+    box.id = 'smp-pay-hud';
+    box.style.cssText =
+      'position:fixed;top:14px;right:14px;z-index:2147483647;background:#0b1322;color:#f8fafc;border:1px solid rgba(16,185,129,0.65);border-radius:12px;padding:10px 13px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;font-size:12px;box-shadow:0 12px 28px rgba(0,0,0,0.45);min-width:235px;';
+    box.innerHTML = \`
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;">
+        <span style="font-weight:800;color:#34d399;letter-spacing:0.2px;">\${providerLabel}</span>
+        <span id="smp-pay-timer" style="font-family:ui-monospace,monospace;font-variant-numeric:tabular-nums;font-weight:800;font-size:13px;color:#38bdf8;">03:00</span>
+      </div>
+      <div id="smp-pay-status" style="font-size:11px;color:#cbd5e1;margin-bottom:8px;">Ready · Auto wallet & OTP active</div>
+      <div style="display:flex;gap:6px;">
+        <button id="smp-pay-fill-btn" type="button" style="flex:1;background:#10b981;color:#022c22;border:none;border-radius:7px;padding:5px 8px;font-size:11px;font-weight:800;cursor:pointer;">Fill Number</button>
+        <button id="smp-pay-otp-btn" type="button" style="flex:1;background:#0284c7;color:#ffffff;border:none;border-radius:7px;padding:5px 8px;font-size:11px;font-weight:800;cursor:pointer;">Fill OTP</button>
+      </div>
+    \`;
+    document.documentElement.appendChild(box);
+
+    const fillBtn = box.querySelector('#smp-pay-fill-btn');
+    const otpBtn = box.querySelector('#smp-pay-otp-btn');
+    const timerEl = box.querySelector('#smp-pay-timer');
+    const statusEl = box.querySelector('#smp-pay-status');
+
+    fillBtn?.addEventListener('click', () => {
+      const ok = autoFillPaymentWalletNumber(true);
+      if (statusEl) {
+        statusEl.textContent = ok
+          ? 'Wallet number filled!'
+          : 'No empty wallet input detected on this step.';
+      }
+    });
+    otpBtn?.addEventListener('click', () => {
+      if (latestOtpCodeDisplay) {
+        const ok = fillOtpInDom(latestOtpCodeDisplay, false);
+        if (statusEl) {
+          statusEl.textContent = ok
+            ? \`Filled OTP \${latestOtpCodeDisplay}\`
+            : \`OTP \${latestOtpCodeDisplay} ready — focus OTP box\`;
+        }
+      } else if (statusEl) {
+        statusEl.textContent = 'Waiting for incoming payment SMS OTP...';
+      }
+    });
+
+    const totalSec = 180;
+    paymentCountdownTimer = setInterval(() => {
+      if (!contextAlive || !document.getElementById('smp-pay-hud')) {
+        if (paymentCountdownTimer) clearInterval(paymentCountdownTimer);
+        return;
+      }
+      const elapsed = Math.floor((Date.now() - paymentCountdownStartedAt) / 1000);
+      const rem = Math.max(0, totalSec - elapsed);
+      const mm = String(Math.floor(rem / 60)).padStart(2, '0');
+      const ss = String(rem % 60).padStart(2, '0');
+      if (timerEl) {
+        timerEl.textContent = \`\${mm}:\${ss}\`;
+        timerEl.style.color = rem <= 20 ? '#fb7185' : rem <= 45 ? '#fbbf24' : '#38bdf8';
+      }
+      if (rem === 30) {
+        playUrgentCaptchaBeep();
+        if (statusEl) statusEl.textContent = 'Hurry — 30s left before payment timeout!';
+      }
+    }, 1000);
+
+    setTimeout(() => {
+      const filled = autoFillPaymentWalletNumber(false);
+      if (filled && statusEl) {
+        statusEl.textContent = 'Wallet number auto-filled · Enter PIN / Wait OTP';
+      }
+    }, 600);
+  }
+
+  function handleCaptchaSafeguard() {
+    if (!isIvacSite || !isTopFrame) return false;
+    const hasCap = hasUnsolvedCaptcha();
+    if (hasCap) {
+      const newlyDetected = !captchaPaused;
+      captchaPaused = true;
+      playUrgentCaptchaBeep();
+      setHudHint('CAPTCHA PAUSED — Solve now, auto-resumes instantly!');
+      if (newlyDetected || Date.now() - lastCaptchaNoticeAt > 12000) {
+        lastCaptchaNoticeAt = Date.now();
+        flashHud('CAPTCHA!');
+        safeSendMessage({
+          type: 'CAPTCHA_ALERT',
+          profileId: activeProfile?.id || '',
+          profileLabel: activeProfile?.label || '',
+          url: location.href,
+        });
+        reportLiveStep(
+          'captcha',
+          'CAPTCHA detected — auto-paused with audio alert. Solve once and automation resumes automatically.',
+          'ক্যাপচা এসেছে — অটোমেশন পজ করা হয়েছে ও অ্যালার্ট বাজেছে। ক্যাপচা সমাধান করলেই আবার অটো চালু হবে।',
+          'warn'
+        );
+      }
+      reportLiveTabStage('captcha');
+      updateHud();
+      return true;
+    } else if (captchaPaused) {
+      captchaPaused = false;
+      flashHud('CAPTCHA OK!');
+      setHudHint('Captcha solved — resuming automation...');
+      safeSendMessage({
+        type: 'CAPTCHA_CLEARED',
+        profileId: activeProfile?.id || '',
+        profileLabel: activeProfile?.label || '',
+      });
+      updateHud();
+      setTimeout(() => {
+        runAutoAssistPass(true).catch(() => {});
+      }, 250);
+    }
+    return false;
   }
 
   function selectAvailableTimeSlot() {
@@ -5979,13 +7127,15 @@ export function getExtensionContentJs(): string {
 
   async function tryConsumeStoredOtp() {
     if (!hasEmptyOtpField()) return false;
+    if (otpBarDismissed || Date.now() < otpBarSuppressedUntil) return false;
     const store = await safeStorageGet(['lastReceivedOtp']);
     if (!store || !store.lastReceivedOtp || !store.lastReceivedOtp.otpCode) return false;
     const rec = store.lastReceivedOtp;
+    if (rec.consumed) return false;
     const forceManual = Boolean(rec.forceManual);
     if (!forceManual && activeProfile && activeProfile.autoFillOtp === false) return false;
     const ageMs = Date.now() - Number(rec.receivedAt || 0);
-    if (ageMs > 3 * 60 * 1000) return false;
+    if (ageMs > 2 * 60 * 1000) return false;
     const recId = rec.id || \`\${rec.otpCode}-\${rec.receivedAt || 0}\`;
     if (recId === lastUsedOtpId) return false;
 
@@ -6097,6 +7247,10 @@ export function getExtensionContentJs(): string {
     if (signInBtn) {
       try {
         lastSubmittedOtp = '';
+        lastOtpSubmittedAt = 0;
+        otpSubmitLockUntil = 0;
+        otpBarDismissed = false;
+        otpBarSuppressedUntil = 0;
         smsSentNoticeAt = Date.now();
         signInBtn.btn.click();
         flashHud('SIGN-IN HIT');
@@ -6120,20 +7274,20 @@ export function getExtensionContentJs(): string {
 
   function tryAutoAdvanceStep(profile) {
     if (!appEnabled || !autoAdvanceSteps || !isTopFrame) return false;
-    if (Date.now() - lastAdvanceAt < 2500) return false;
+    if (Date.now() - lastAdvanceAt < 2200) return false;
+    // Wait briefly right after attaching a PDF so IVAC finishes parsing/uploading before Next is clicked
+    if (Date.now() - lastPdfAttachedAt < 1100) return false;
 
-    // NEVER auto-hit Sign-In on login/signin screen! Sign-In happens ONLY when user clicks Hit Sign-In.
-    // Exception: once an OTP box is visible AND already filled by Android webhook, allow Verify OTP.
-    if (isSignInScreen()) {
-      const otpInputFilled = Array.from(document.querySelectorAll('input')).some((el) => {
-        if (!isVisible(el) || el.closest('#slot-master-pro-hud')) return false;
-        const ctx = getFieldContext(el);
-        const isOtp = el.hasAttribute('data-input-otp') || ctx.includes('otp') || ctx.includes('verification code') || el.getAttribute('maxlength') === '1';
-        return isOtp && String(el.value || '').trim().length > 0;
-      });
-      if (!otpInputFilled) {
-        return false;
-      }
+    // Only apply post-OTP submit cooldown while still on Sign-In or while an OTP box is visible
+    // (once redirected to the post-login landing/booking page, proceed immediately!)
+    if (isSignInScreen() || Boolean(findOtpInputs())) {
+      if (Date.now() < otpSubmitLockUntil || Date.now() - lastOtpSubmittedAt < 10000) return false;
+      return false;
+    }
+
+    // Do not click background buttons while an Important Notice / Advisory popup is still visible
+    if (findVisibleIvacNoticeModals().length > 0) {
+      return false;
     }
 
     if (hasUnsolvedCaptcha()) {
@@ -6166,6 +7320,20 @@ export function getExtensionContentJs(): string {
     }
 
     const target = findActionButton([
+      'take your appointment',
+      'take appointment',
+      'book your appointment',
+      'get appointment',
+      'start appointment',
+      'new appointment',
+      'apply for appointment',
+      'continue booking',
+      'start booking',
+      'verify webfile',
+      'upload & continue',
+      'upload and continue',
+      'upload & next',
+      'upload and next',
       'verify otp',
       'submit otp',
       'verify & sign in',
@@ -6256,6 +7424,16 @@ export function getExtensionContentJs(): string {
     try {
       const prof = await ensureActiveProfileLoaded();
 
+      // Detect SPA route transitions (e.g. /signin -> /dashboard) and immediately clear any leftover OTP bar
+      const curPath = String(location.pathname || '');
+      if (curPath !== lastKnownPathname) {
+        lastKnownPathname = curPath;
+        attachedPdfKeys.clear();
+        if (!findOtpInputs()) {
+          clearOtpUiAfterSubmit('route_changed');
+        }
+      }
+
       // 1. Always check pending or freshly received OTP first & fill live server (respecting Auto vs Manual)!
       if (pendingOtp && Date.now() < pendingOtpExpiresAt) {
         if (fillOtpInDocument(pendingOtp, true, pendingOtpForceManual)) {
@@ -6269,9 +7447,21 @@ export function getExtensionContentJs(): string {
       }
 
       if (!isIvacSite) return;
-      // Report real live IVAC date-server status & SMS OTP expiry countdown to background.js
+
+      // 0. Auto-recover from 502 / 503 / 504 / Cloudflare gateway stalls
+      if (checkAndRecoverServerError()) {
+        return;
+      }
+
+      // 0.5 Auto-pause with loud audio alert & pulsing HUD banner if Captcha is active
+      if (handleCaptchaSafeguard()) {
+        return;
+      }
+
+      // Report real live IVAC date-server status, SMS OTP expiry countdown & per-tab stage to background.js
       pushLiveDateServerReport(false);
       pushLiveOtpTimerState(false);
+      reportLiveTabStage();
       if (!prof) {
         setHudHint('Open Extension once to sync profile');
         return;
@@ -6279,11 +7469,18 @@ export function getExtensionContentJs(): string {
 
       // NEVER auto-sign-in on login/signin screen! Wait for user to click "Hit Sign-In" in Extension.
       if (isSignInScreen()) {
-        if (hasEmptyOtpField()) {
+        if (Date.now() - lastOtpSubmittedAt < 10000) {
+          setHudHint('OTP submitted · completing sign-in...');
+        } else if (hasEmptyOtpField()) {
           setHudHint(\`Waiting Android OTP\${activePairingCode ? ' (' + activePairingCode + ')' : ''}...\`);
         } else {
           setHudHint('Manual Sign-In — Click "Hit Sign-In" in Extension');
         }
+        return;
+      }
+
+      // 1.5 Auto-close Important Notice & Advisory popups on post-login IVAC screens (never clicks Download)
+      if (dismissIvacNoticeModals()) {
         return;
       }
 
@@ -6302,6 +7499,16 @@ export function getExtensionContentJs(): string {
         }
       }
 
+      // 2.5 Auto-upload active profile's stored Webfile PDF(s) on upload pages
+      const pdfRes = await autoAttachProfilePdfs(prof, false);
+      if (pdfRes.attached > 0) {
+        reportLiveTabStage('pdf_upload');
+        setTimeout(() => {
+          runAutoAssistPass(true).catch(() => {});
+        }, 1150);
+        return;
+      }
+
       // 3. Check for open appointment dates & time slots
       const foundSlot = checkForAvailableSlots(prof);
       if (foundSlot) {
@@ -6312,13 +7519,14 @@ export function getExtensionContentJs(): string {
         safeSendMessage({ type: 'SLOT_FOUND', date: foundSlot });
         flashHud('SLOT HIT!');
         setHudHint(\`Slot hit: \${foundSlot}\`);
+        reportLiveTabStage('slot_check');
         if (prof.autoJumpToPayment !== false) {
           setTimeout(() => tryAutoAdvanceStep(prof), 300);
         }
         return;
       }
 
-      // 4. Auto-progress to next step after Sign-In when enabled
+      // 4. Auto-progress to next step after Sign-In when enabled (including "Take Your Appointment")
       if (autoAdvanceSteps && (currentState === 'running' || autoFillOnLoad)) {
         tryAutoAdvanceStep(prof);
       }
@@ -6526,7 +7734,9 @@ export function getExtensionContentJs(): string {
   function startLoop() {
     if (!appEnabled || !isTopFrame || !isIvacSite || !isContextValid()) return;
     stopLoop();
-    const intervalMs = Math.max(800, Math.min(60000, (Number(activeProfile?.retryIntervalSec) || 1.5) * 1000));
+    const rawMs = (Number(activeProfile?.retryIntervalSec) || (turboMode ? 0.7 : 1.5)) * 1000;
+    const minMs = turboMode ? 650 : 900;
+    const intervalMs = Math.max(minMs, Math.min(60000, turboMode ? Math.min(rawMs, 800) : rawMs));
     runCheckCycle().catch(() => {});
     checkTimer = setInterval(() => {
       runCheckCycle().catch(() => {});
@@ -6547,6 +7757,59 @@ export function getExtensionContentJs(): string {
     hudFlashTimer = setTimeout(() => updateHud(), 2200);
   }
 
+  function updateHudStepTracker(stage) {
+    if (!hudRefs?.steps || hudRefs.steps.length === 0) return;
+    const stageIdxMap = {
+      signin: 0,
+      otp: 0,
+      notice: 1,
+      landing: 1,
+      pdf_upload: 2,
+      form_fill: 2,
+      captcha: 3,
+      slot_check: 3,
+      payment: 4,
+      error_recovery: -1,
+    };
+    const activeIdx = stageIdxMap[stage] ?? 0;
+    hudRefs.steps.forEach((node, i) => {
+      node.classList.remove('done', 'active', 'warn');
+      if (stage === 'error_recovery') {
+        if (i === 0) node.classList.add('warn');
+      } else if (i < activeIdx) {
+        node.classList.add('done');
+      } else if (i === activeIdx) {
+        node.classList.add(stage === 'captcha' ? 'warn' : 'active');
+      }
+    });
+  }
+
+  function syncHudProfileDropdown() {
+    if (!hudRefs?.profSelect || !hudRefs?.profile) return;
+    if (cachedProfiles.length > 1) {
+      hudRefs.profSelect.style.display = 'inline-block';
+      hudRefs.profile.style.display = 'none';
+      const sig = cachedProfiles.map((p) => \`\${p.id}:\${p.label}\`).join('|');
+      if (hudRefs.profSelect.dataset.sig !== sig) {
+        hudRefs.profSelect.dataset.sig = sig;
+        hudRefs.profSelect.innerHTML = '';
+        cachedProfiles.forEach((p) => {
+          const opt = document.createElement('option');
+          opt.value = String(p.id || '');
+          opt.textContent = String(p.label || p.applicantName || 'Profile');
+          hudRefs.profSelect.appendChild(opt);
+        });
+      }
+      if (activeProfile?.id) {
+        hudRefs.profSelect.value = String(activeProfile.id);
+      }
+    } else {
+      hudRefs.profSelect.style.display = 'none';
+      hudRefs.profile.style.display = 'inline';
+      hudRefs.profile.textContent = activeProfile?.label || 'Slot Master Pro';
+    }
+  }
+
   function updateHud(attemptsCount) {
     if (!hudHost) return;
     hudHost.style.display = showFloatingHud ? 'block' : 'none';
@@ -6558,8 +7821,12 @@ export function getExtensionContentJs(): string {
     }
     hudRefs.dot.style.background = !appEnabled
       ? '#f43f5e'
+      : captchaPaused
+      ? '#f59e0b'
+      : serverErrorActiveCode
+      ? '#f43f5e'
       : currentState === 'running'
-      ? '#10b981'
+      ? (turboMode ? '#f59e0b' : '#10b981')
       : currentState === 'paused'
       ? '#f59e0b'
       : autoAdvanceSteps
@@ -6567,20 +7834,50 @@ export function getExtensionContentJs(): string {
       : '#64748b';
     hudRefs.status.textContent = !appEnabled
       ? 'OFF'
+      : captchaPaused
+      ? 'CAPTCHA!'
+      : serverErrorActiveCode
+      ? \`ERR \${serverErrorActiveCode}\`
       : currentState === 'running'
-      ? (attemptsCount ? \`RUN #\${attemptsCount}\` : 'RUNNING')
+      ? (attemptsCount ? (turboMode ? \`⚡#\${attemptsCount}\` : \`RUN #\${attemptsCount}\`) : (turboMode ? 'TURBO' : 'RUNNING'))
       : currentState === 'paused'
       ? 'PAUSED'
       : currentState === 'stopped'
       ? 'STOPPED'
       : autoAdvanceSteps
-      ? 'AUTO ON'
+      ? (turboMode ? 'TURBO READY' : 'AUTO ON')
       : 'READY';
-    hudRefs.profile.textContent = activeProfile?.label || 'Slot Master Pro';
+    syncHudProfileDropdown();
+    updateHudStepTracker(currentTabStage);
+    if (hudRefs.captchaBanner) {
+      hudRefs.captchaBanner.style.display = captchaPaused ? 'flex' : 'none';
+    }
+    if (hudRefs.captchaMuteBtn) {
+      hudRefs.captchaMuteBtn.textContent = captchaSoundMuted ? '🔇' : '🔊';
+    }
     if (hudRefs.autoBtn) {
       hudRefs.autoBtn.textContent = autoAdvanceSteps ? 'Auto: ON' : 'Auto: OFF';
       hudRefs.autoBtn.style.borderColor = autoAdvanceSteps ? '#10b981' : '#334155';
       hudRefs.autoBtn.style.color = autoAdvanceSteps ? '#34d399' : '#94a3b8';
+    }
+    if (hudRefs.turboBtn) {
+      hudRefs.turboBtn.textContent = turboMode ? '⚡ Turbo: ON' : '⚡ Turbo';
+      hudRefs.turboBtn.style.borderColor = turboMode ? '#f59e0b' : '#334155';
+      hudRefs.turboBtn.style.background = turboMode ? 'rgba(245,158,11,.2)' : '#111c2b';
+      hudRefs.turboBtn.style.color = turboMode ? '#fcd34d' : '#94a3b8';
+    }
+    if (hudRefs.liveOtpRow && hudRefs.liveOtpVal) {
+      const showLiveOtp =
+        Boolean(latestOtpCodeDisplay) &&
+        !otpBarDismissed &&
+        Date.now() >= otpBarSuppressedUntil &&
+        Boolean(findOtpInputs());
+      if (showLiveOtp) {
+        hudRefs.liveOtpRow.style.display = 'flex';
+        hudRefs.liveOtpVal.textContent = latestOtpCodeDisplay;
+      } else {
+        hudRefs.liveOtpRow.style.display = 'none';
+      }
     }
     if (hudRefs.hint && lastHudHint) {
       hudRefs.hint.textContent = lastHudHint;
@@ -6594,47 +7891,90 @@ export function getExtensionContentJs(): string {
 
     hudHost = document.createElement('div');
     hudHost.id = 'slot-master-pro-hud';
-    hudHost.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;';
+    hudHost.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;will-change:transform;';
     const shadow = hudHost.attachShadow({ mode: 'open' });
     shadow.innerHTML = \`
       <style>
-        .box{font-family:system-ui,sans-serif;background:#0b1524;color:#f1f5f9;border:1px solid #1e3a5f;border-radius:14px;padding:10px 12px;box-shadow:0 12px 30px rgba(0,0,0,.45);min-width:280px;max-width:340px;font-size:12px;}
-        .top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;}
-        .title{display:flex;align-items:center;gap:6px;font-weight:700;font-size:12px;}
-        .dot{width:8px;height:8px;border-radius:999px;background:#64748b;}
-        .badge{font-size:10px;font-weight:700;padding:2px 7px;border-radius:999px;background:rgba(16,185,129,.18);color:#34d399;}
-        .hint{font-size:10.5px;color:#94a3b8;margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-        .otpbar{display:none;align-items:center;justify-content:space-between;gap:6px;margin-bottom:7px;padding:5px 8px;border-radius:8px;background:rgba(15,23,42,.85);border:1px solid #1e3a5f;}
+        .box{font-family:system-ui,sans-serif;background:rgba(11,21,36,.96);backdrop-filter:blur(8px);color:#f1f5f9;border:1px solid #26456d;border-radius:14px;padding:9px 11px;box-shadow:0 12px 30px rgba(0,0,0,.5);min-width:292px;max-width:360px;font-size:12px;}
+        .top{display:flex;align-items:center;justify-content:space-between;gap:7px;margin-bottom:6px;cursor:move;user-select:none;}
+        .title{display:flex;align-items:center;gap:6px;font-weight:700;font-size:12px;min-width:0;flex:1;}
+        .pname{max-width:155px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+        .pselect{display:none;max-width:160px;background:#0f1d31;color:#e2e8f0;border:1px solid #335580;border-radius:7px;padding:2px 6px;font-size:11px;font-weight:700;cursor:pointer;outline:none;}
+        .pselect:focus{border-color:#10b981;}
+        .dot{width:8px;height:8px;border-radius:999px;background:#64748b;flex-shrink:0;}
+        .badge{font-size:10px;font-weight:800;padding:2px 7px;border-radius:999px;background:rgba(16,185,129,.18);color:#34d399;white-space:nowrap;}
+        .steps{display:grid;grid-template-columns:repeat(5,1fr);gap:3px;margin-bottom:6px;}
+        .step{text-align:center;font-size:9.5px;font-weight:700;padding:2.5px 3px;border-radius:6px;background:rgba(30,41,59,.7);color:#64748b;border:1px solid rgba(51,65,85,.6);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+        .step.done{background:rgba(16,185,129,.16);color:#6ee7b7;border-color:rgba(16,185,129,.4);}
+        .step.active{background:rgba(14,165,233,.22);color:#7dd3fc;border-color:#38bdf8;}
+        .step.warn{background:rgba(245,158,11,.24);color:#fde68a;border-color:#f59e0b;}
+        .capbar{display:none;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;padding:6px 8px;border-radius:8px;background:rgba(245,158,11,.22);border:1px solid #f59e0b;color:#fef3c7;font-size:11px;font-weight:800;animation:capPulse 1.1s infinite;}
+        @keyframes capPulse{0%,100%{box-shadow:0 0 0 0 rgba(245,158,11,.45);}50%{box-shadow:0 0 0 5px rgba(245,158,11,0);}}
+        .hint{font-size:10.5px;color:#94a3b8;margin-bottom:7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+        .otpbar{display:none;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;padding:5px 8px;border-radius:8px;background:rgba(15,23,42,.85);border:1px solid #1e3a5f;}
+        .liveotp{display:none;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;padding:5px 8px;border-radius:8px;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.4);}
+        .otpcode{font-family:ui-monospace,monospace;font-size:13px;font-weight:800;letter-spacing:.12em;color:#6ee7b7;}
         .otptime{font-family:ui-monospace,monospace;font-size:11px;font-weight:700;color:#38bdf8;}
         .resend{padding:3px 8px;font-size:10px;border-radius:6px;}
-        .btns{display:flex;gap:5px;flex-wrap:wrap;}
-        button{border:1px solid #334155;background:#111c2b;color:#e2e8f0;border-radius:999px;padding:5px 9px;font-size:11px;font-weight:700;cursor:pointer;}
+        .xbtn{padding:2px 6px;font-size:11px;line-height:1;border-radius:6px;border-color:#334155;color:#94a3b8;background:transparent;}
+        .xbtn:hover{border-color:#f43f5e;color:#fda4af;}
+        .btns{display:flex;gap:4.5px;flex-wrap:wrap;}
+        button{border:1px solid #334155;background:#111c2b;color:#e2e8f0;border-radius:8px;padding:4.5px 7.5px;font-size:11px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:4px;}
         button:hover:not(:disabled){border-color:#10b981;color:#fff;}
         button:disabled{cursor:not-allowed;opacity:.45;}
         .run{background:#059669;border-color:#34d399;color:#fff;}
         .stop{background:rgba(244,63,94,.16);border-color:#f43f5e;color:#fda4af;}
+        .pdfbtn{background:rgba(14,165,233,.16);border-color:#0ea5e9;color:#7dd3fc;}
         .min{padding:2px 7px;font-size:11px;}
-        .collapsed .btns,.collapsed .hint,.collapsed .otpbar{display:none!important;}
+        .collapsed .btns,.collapsed .hint,.collapsed .otpbar,.collapsed .liveotp,.collapsed .steps{display:none!important;}
+        .collapsed{min-width:220px;}
       </style>
       <div class="box" id="hudBox">
-        <div class="top">
-          <div class="title"><span class="dot" id="hudDot"></span><span id="hudProfile">Slot Master Pro</span></div>
+        <div class="top" id="hudDragHandle" title="Drag to move HUD">
+          <div class="title">
+            <span class="dot" id="hudDot"></span>
+            <span class="pname" id="hudProfile">Slot Master Pro</span>
+            <select class="pselect" id="hudProfSelect" title="Switch active profile"></select>
+          </div>
           <div style="display:flex;align-items:center;gap:5px;">
             <span class="badge" id="hudStatus">AUTO ON</span>
-            <button type="button" class="min" id="hudMin">−</button>
+            <button type="button" class="min" id="hudMin" title="Compact mode">−</button>
           </div>
         </div>
+        <div class="capbar" id="hudCaptchaBanner">
+          <span>⚠️ CAPTCHA! Solve now · Auto-resumes</span>
+          <button type="button" class="xbtn" id="hudCapMute" title="Mute Captcha beep">🔊</button>
+        </div>
+        <div class="steps" id="hudSteps">
+          <span class="step" data-step="0">Login</span>
+          <span class="step" data-step="1">Notice</span>
+          <span class="step" data-step="2">PDF</span>
+          <span class="step" data-step="3">Slot</span>
+          <span class="step" data-step="4">Pay</span>
+        </div>
         <div class="hint" id="hudHint">Ready on \${location.hostname}</div>
+        <div class="liveotp" id="hudLiveOtpRow">
+          <span style="font-size:10.5px;color:#a7f3d0;font-weight:700;">LIVE OTP: <span class="otpcode" id="hudLiveOtpVal">------</span></span>
+          <div style="display:flex;align-items:center;gap:4px;">
+            <button type="button" class="resend run" id="hudInstantOtpBtn">Fill OTP</button>
+            <button type="button" class="xbtn" id="hudCloseLiveOtp" title="Hide OTP bar">×</button>
+          </div>
+        </div>
         <div class="otpbar" id="hudOtpBar">
           <span class="otptime" id="hudOtpTimer">OTP মেয়াদ: --:--</span>
-          <button type="button" class="resend" id="hudResendBtn" disabled>Resend OTP</button>
+          <div style="display:flex;align-items:center;gap:4px;">
+            <button type="button" class="resend" id="hudResendBtn" disabled>Resend OTP</button>
+            <button type="button" class="xbtn" id="hudCloseOtpBar" title="Hide OTP timer bar">×</button>
+          </div>
         </div>
         <div class="btns">
           <button type="button" class="run" id="hudStart">Start</button>
           <button type="button" id="hudPause">Pause</button>
           <button type="button" class="stop" id="hudStop">Stop</button>
-          <button type="button" id="hudFill">Fill Form</button>
-          <button type="button" id="hudOtp">Fill OTP</button>
+          <button type="button" class="pdfbtn" id="hudPdfBtn" title="Attach stored Webfile PDF immediately">PDF ↑</button>
+          <button type="button" id="hudFill">Fill</button>
+          <button type="button" id="hudOtp">OTP</button>
+          <button type="button" id="hudTurbo">⚡ Turbo</button>
           <button type="button" id="hudAuto">Auto: ON</button>
         </div>
       </div>
@@ -6645,17 +7985,114 @@ export function getExtensionContentJs(): string {
     hudRefs = {
       dot: shadow.getElementById('hudDot'),
       profile: shadow.getElementById('hudProfile'),
+      profSelect: shadow.getElementById('hudProfSelect'),
       status: shadow.getElementById('hudStatus'),
       hint: shadow.getElementById('hudHint'),
       autoBtn: shadow.getElementById('hudAuto'),
+      turboBtn: shadow.getElementById('hudTurbo'),
+      captchaBanner: shadow.getElementById('hudCaptchaBanner'),
+      captchaMuteBtn: shadow.getElementById('hudCapMute'),
+      steps: Array.from(shadow.querySelectorAll('#hudSteps .step')),
+      liveOtpRow: shadow.getElementById('hudLiveOtpRow'),
+      liveOtpVal: shadow.getElementById('hudLiveOtpVal'),
       otpBar: shadow.getElementById('hudOtpBar'),
       otpTimer: shadow.getElementById('hudOtpTimer'),
       resendBtn: shadow.getElementById('hudResendBtn'),
     };
 
-    shadow.getElementById('hudMin').addEventListener('click', () => box.classList.toggle('collapsed'));
+    // Lightweight drag support so HUD never blocks IVAC buttons or CAPTCHA
+    const dragHandle = shadow.getElementById('hudDragHandle');
+    let dragging = false;
+    let dragStartX = 0;
+    let dragStartY = 0;
+    let offsetX = 0;
+    let offsetY = 0;
+    if (dragHandle) {
+      dragHandle.addEventListener('pointerdown', (ev) => {
+        if (ev.target && (ev.target.tagName === 'BUTTON' || ev.target.tagName === 'SELECT' || ev.target.tagName === 'OPTION')) return;
+        dragging = true;
+        dragStartX = ev.clientX - offsetX;
+        dragStartY = ev.clientY - offsetY;
+        try { dragHandle.setPointerCapture(ev.pointerId); } catch (_e) {}
+      });
+      dragHandle.addEventListener('pointermove', (ev) => {
+        if (!dragging || !hudHost) return;
+        offsetX = ev.clientX - dragStartX;
+        offsetY = ev.clientY - dragStartY;
+        hudHost.style.transform = \`translate3d(\${offsetX}px, \${offsetY}px, 0)\`;
+      });
+      const stopDrag = () => { dragging = false; };
+      dragHandle.addEventListener('pointerup', stopDrag);
+      dragHandle.addEventListener('pointercancel', stopDrag);
+    }
+
+    shadow.getElementById('hudMin').addEventListener('click', () => {
+      box.classList.toggle('collapsed');
+      const minBtn = shadow.getElementById('hudMin');
+      if (minBtn) minBtn.textContent = box.classList.contains('collapsed') ? '+' : '−';
+    });
+    shadow.getElementById('hudCapMute').addEventListener('click', () => {
+      captchaSoundMuted = !captchaSoundMuted;
+      updateHud();
+    });
+    shadow.getElementById('hudProfSelect').addEventListener('change', (ev) => {
+      const targetId = String(ev.target.value || '');
+      const chosen = cachedProfiles.find((p) => p && p.id === targetId);
+      if (chosen) {
+        activeProfile = chosen;
+        attachedPdfKeys.clear();
+        safeStorageSet({ activeProfile: chosen, activeProfileId: chosen.id });
+        flashHud('SWITCHED');
+        setHudHint(\`Profile: \${chosen.label}\`);
+        updateHud();
+        reportLiveTabStage();
+        scheduleAutoPass();
+      }
+    });
+    shadow.getElementById('hudCloseLiveOtp').addEventListener('click', () => {
+      clearOtpUiAfterSubmit('user_dismissed');
+    });
+    shadow.getElementById('hudCloseOtpBar').addEventListener('click', () => {
+      clearOtpUiAfterSubmit('user_dismissed');
+    });
     shadow.getElementById('hudResendBtn').addEventListener('click', () => {
       executeResendOtpOnPage();
+    });
+    shadow.getElementById('hudPdfBtn').addEventListener('click', async () => {
+      const prof = await ensureActiveProfileLoaded();
+      if (!prof) {
+        flashHud('NO PROFILE');
+        return;
+      }
+      const res = await autoAttachProfilePdfs(prof, true);
+      if (res.attached > 0) {
+        flashHud(\`PDF OK (\${res.attached})\`);
+      } else if (!res.hasInputs) {
+        flashHud('NO UPLOAD BOX');
+        setHudHint('No PDF upload input found on this page');
+      } else if (res.noPdfStored) {
+        flashHud('NO PDF');
+        setHudHint('Add Webfile PDF in Extension Profile first');
+      } else {
+        flashHud('PDF READY');
+      }
+    });
+    shadow.getElementById('hudTurbo').addEventListener('click', () => {
+      turboMode = !turboMode;
+      safeStorageSet({ turboMode });
+      flashHud(turboMode ? '⚡ TURBO ON' : 'NORMAL');
+      setHudHint(turboMode ? 'Turbo Speed ON (0.7s + 900ms OTP sync)' : 'Normal speed mode');
+      if (appEnabled && currentState === 'running') startLoop();
+      updateHud();
+    });
+    shadow.getElementById('hudInstantOtpBtn').addEventListener('click', () => {
+      if (!latestOtpCodeDisplay) return;
+      const ok = fillOtpInDocument(latestOtpCodeDisplay, true, true);
+      flashHud(ok ? 'OTP FILLED' : 'COPIED');
+      if (!ok) {
+        try { navigator.clipboard.writeText(latestOtpCodeDisplay); } catch (_e) {}
+        setHudHint(\`OTP \${latestOtpCodeDisplay} copied — click OTP box\`);
+      }
     });
     shadow.getElementById('hudStart').addEventListener('click', async () => {
       autoAdvanceSteps = true;
@@ -6665,7 +8102,7 @@ export function getExtensionContentJs(): string {
       if (!safeSendMessage({ type: 'START_ASSISTANT', profile: prof })) {
         flashHud('RELOAD TAB');
       } else {
-        runAutoAssistPass().catch(() => {});
+        runAutoAssistPass(true).catch(() => {});
       }
     });
     shadow.getElementById('hudPause').addEventListener('click', () => {
@@ -6701,9 +8138,11 @@ export function getExtensionContentJs(): string {
           return;
         }
         if (s.lastReceivedOtp?.otpCode) {
-          const ok = fillOtpInDocument(s.lastReceivedOtp.otpCode, true, true);
+          latestOtpCodeDisplay = String(s.lastReceivedOtp.otpCode).trim();
+          updateHud();
+          const ok = fillOtpInDocument(latestOtpCodeDisplay, true, true);
           flashHud(ok ? 'OTP OK' : 'NO OTP BOX');
-          if (!ok) setHudHint(\`Last OTP \${s.lastReceivedOtp.otpCode} — no OTP box visible\`);
+          if (!ok) setHudHint(\`Last OTP \${latestOtpCodeDisplay} — no OTP box visible\`);
         } else {
           flashHud('NO OTP');
           setHudHint(\`No SMS OTP yet\${activePairingCode ? ' (Pair: ' + activePairingCode + ')' : ''}\`);
@@ -6725,9 +8164,12 @@ export function getExtensionContentJs(): string {
     if (!contextAlive || !appEnabled) return;
     if (document.hidden && currentState !== 'running') return;
     if (mutationDebounceTimer) clearTimeout(mutationDebounceTimer);
+    const delayMs = turboMode
+      ? (currentState === 'running' ? 75 : 160)
+      : (currentState === 'running' ? 180 : 450);
     mutationDebounceTimer = setTimeout(() => {
       runAutoAssistPass(false).catch(() => {});
-    }, currentState === 'running' ? 180 : 450);
+    }, delayMs);
   }
 
   observer = new MutationObserver((mutations) => {
@@ -6756,15 +8198,54 @@ export function getExtensionContentJs(): string {
       chrome.storage?.onChanged?.addListener((changes, areaName) => {
         if (!contextAlive || areaName !== 'local') return;
         if (changes.activeProfile?.newValue) {
+          if (changes.activeProfile.newValue.id !== activeProfile?.id) {
+            attachedPdfKeys.clear();
+          }
           activeProfile = changes.activeProfile.newValue;
           updateHud();
           scheduleAutoPass();
+        }
+        if (changes.activeProfilePdfs?.newValue) {
+          cachedProfilePdfs = changes.activeProfilePdfs.newValue;
+          scheduleAutoPass();
+        }
+        if (changes.profilePdfsMap?.newValue && typeof changes.profilePdfsMap.newValue === 'object') {
+          cachedProfilePdfsMap = changes.profilePdfsMap.newValue;
+          scheduleAutoPass();
+        }
+        if (Array.isArray(changes.profiles?.newValue)) {
+          cachedProfiles = changes.profiles.newValue;
+          updateHud();
+        }
+        if (changes.turboMode) {
+          turboMode = Boolean(changes.turboMode.newValue);
+          if (appEnabled && currentState === 'running') startLoop();
+          updateHud();
         }
         if (changes.pairingCode?.newValue) {
           activePairingCode = String(changes.pairingCode.newValue);
         }
         if (changes.lastReceivedOtp?.newValue?.otpCode) {
           const rec = changes.lastReceivedOtp.newValue;
+          if (rec.consumed) {
+            latestOtpCodeDisplay = '';
+            updateHud();
+            return;
+          }
+          const ageMs = Date.now() - Number(rec.receivedAt || 0);
+          if (ageMs > 2 * 60 * 1000) return;
+
+          // Fresh incoming OTP clears previous dismissal if an OTP box is visible
+          if (findOtpInputs()) {
+            otpBarDismissed = false;
+            otpBarSuppressedUntil = 0;
+          }
+          latestOtpCodeDisplay = String(rec.otpCode).trim();
+          updateHud();
+
+          // When dispatched via direct EXT_FILL_OTP message, skip duplicate storage-listener auto-fill
+          if (rec.skipAutoListener) return;
+
           const forceManual = Boolean(rec.forceManual);
           if (!forceManual && activeProfile && activeProfile.autoFillOtp === false) {
             return;
@@ -6783,6 +8264,46 @@ export function getExtensionContentJs(): string {
         }
       });
     } catch (_e) {}
+
+    // Detect when user manually submits OTP on the IVAC page (click Verify/Submit or press Enter inside OTP box)
+    if (isIvacSite) {
+      document.addEventListener(
+        'click',
+        (ev) => {
+          if (!contextAlive || !findOtpInputs()) return;
+          const btn = ev.target && ev.target.closest
+            ? ev.target.closest('button, input[type="submit"], [role="button"]')
+            : null;
+          if (!btn || btn.closest('#slot-master-pro-hud')) return;
+          const label = String(btn.innerText || btn.textContent || btn.value || '').toLowerCase();
+          if (label.includes('resend') || label.includes('রিসেন্ড')) {
+            otpBarDismissed = false;
+            otpBarSuppressedUntil = 0;
+            lastSubmittedOtp = '';
+            return;
+          }
+          if (
+            !hasEmptyOtpField() &&
+            /verify|submit|confirm|sign\\s*in|log\\s*in|continue|proceed/.test(label)
+          ) {
+            setTimeout(() => clearOtpUiAfterSubmit('manual_page_submit'), 250);
+          }
+        },
+        true
+      );
+      document.addEventListener(
+        'keydown',
+        (ev) => {
+          if (!contextAlive || ev.key !== 'Enter') return;
+          const found = findOtpInputs();
+          if (!found) return;
+          if (found.inputs.includes(ev.target) && !hasEmptyOtpField()) {
+            setTimeout(() => clearOtpUiAfterSubmit('manual_page_submit'), 250);
+          }
+        },
+        true
+      );
+    }
 
     try {
       chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -6898,23 +8419,43 @@ export function getExtensionContentJs(): string {
       'appEnabled',
       'ivacState',
       'activeProfile',
+      'activeProfilePdfs',
+      'profilePdfsMap',
       'profiles',
       'pairingCode',
       'showFloatingHud',
       'autoFillOnLoad',
       'autoAdvanceSteps',
+      'turboMode',
       'lastReceivedOtp',
     ]);
     if (!store) return;
     appEnabled = store.appEnabled !== false;
     currentState = store.ivacState || 'idle';
-    activeProfile = store.activeProfile || (Array.isArray(store.profiles) ? store.profiles[0] : null) || null;
+    cachedProfiles = Array.isArray(store.profiles) ? store.profiles : [];
+    activeProfile = store.activeProfile || cachedProfiles[0] || null;
+    cachedProfilePdfs = store.activeProfilePdfs || null;
+    cachedProfilePdfsMap = store.profilePdfsMap && typeof store.profilePdfsMap === 'object' ? store.profilePdfsMap : {};
     activePairingCode = String(store.pairingCode || activeProfile?.androidPairingCode || '');
     showFloatingHud = store.showFloatingHud !== false;
     autoFillOnLoad = store.autoFillOnLoad !== false;
     autoAdvanceSteps = store.autoAdvanceSteps !== false;
+    turboMode = Boolean(store.turboMode);
+    if (
+      store.lastReceivedOtp?.otpCode &&
+      !store.lastReceivedOtp.consumed &&
+      Date.now() - Number(store.lastReceivedOtp.receivedAt || 0) < 2 * 60 * 1000 &&
+      findOtpInputs()
+    ) {
+      latestOtpCodeDisplay = String(store.lastReceivedOtp.otpCode).trim();
+    } else {
+      latestOtpCodeDisplay = '';
+    }
 
     mountFloatingHud();
+    if (isPaymentGatewaySite) {
+      mountPaymentCheckoutHud();
+    }
     if (isIvacSite) {
       setTimeout(() => {
         pushLiveDateServerReport(true);
@@ -6955,14 +8496,14 @@ export function getExtensionContentJs(): string {
 }
 
 export function getExtensionReadmeMd(): string {
-  return `# Slot Master Pro 3.26.2 (Chrome Extension — Manifest V3)
+  return `# Slot Master Pro 3.26.5 (Chrome Extension — Manifest V3)
 
 ## Browser Installation
 1. Unzip this archive to a permanent folder on your computer.
 2. Open \`chrome://extensions\` (or \`edge://extensions\`, \`brave://extensions\`).
 3. Turn ON **Developer mode**.
 4. Click **Load unpacked** and select the extracted folder (containing \`manifest.json\`).
-5. Pin **Slot Master Pro 3.26.2** to your toolbar and reload \`payment.ivacbd.com\`.
+5. Pin **Slot Master Pro 3.26.5** to your toolbar and reload \`payment.ivacbd.com\`.
 6. Tip: You can open the extension from the toolbar icon, Chrome Side Panel, or Extension Options (full tab).
 
 ## Developer Details
@@ -6993,7 +8534,7 @@ export async function exportAndroidKotlinZip(
     'README.md',
     `# Slot Master OTP Bridge — Android App (Kotlin / Gradle)
 
-Complete Android Studio project built to forward **IVAC** and **Mobile Banking (bKash / Nagad / Rocket / Upay)** OTP codes directly from your Android phone to **Slot Master Pro 3.26.2** (both the Web App and Chrome Extension).
+Complete Android Studio project built to forward **IVAC** and **Mobile Banking (bKash / Nagad / Rocket / Upay)** OTP codes directly from your Android phone to **Slot Master Pro 3.26.5** (both the Web App and Chrome Extension).
 
 ## Pre-Configured Settings
 - **Pairing Code:** \`${pairingCode}\`
@@ -7077,7 +8618,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = 1
-        versionName = "3.26.2"
+        versionName = "3.26.5"
     }
 
     buildTypes {
@@ -7615,7 +9156,7 @@ class MainActivity : AppCompatActivity() {
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="v3.26.2 · Auto SMS &amp; Payment OTP Forwarder"
+            android:text="v3.26.5 · Auto SMS &amp; Payment OTP Forwarder"
             android:textColor="@color/emerald"
             android:textSize="12sp" />
 

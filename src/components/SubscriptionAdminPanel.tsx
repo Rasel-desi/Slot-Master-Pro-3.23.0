@@ -9,6 +9,7 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  ClipboardList,
   Copy,
   CreditCard,
   Crown,
@@ -17,13 +18,18 @@ import {
   EyeOff,
   ExternalLink,
   FlaskConical,
+  Keyboard,
   KeyRound,
   Landmark,
   Laptop,
   Layers,
   LayoutDashboard,
   Lock,
+  LogOut,
   Mail,
+  Megaphone,
+  MessageCircle,
+  Monitor,
   Package,
   Plus,
   Puzzle,
@@ -43,10 +49,13 @@ import type {Language} from '../types';
 import {
   adminApproveRequest,
   adminApproveWithDuration,
+  adminCreateBulkLicenseKeys,
   adminCreateLicenseKey,
   adminDeleteSubscription,
   adminExtendSubscription,
   adminExtendSubscriptionByDuration,
+  adminForceRemoteLogout,
+  adminPublishBroadcastNotice,
   adminPublishVersionUpdate,
   adminRejectRequest,
   adminRevokeLicenseKey,
@@ -54,6 +63,7 @@ import {
   adminUpdateSubscriberPermissions,
   DEFAULT_PAYMENT_METHODS,
   DEFAULT_SUBSCRIPTION_PACKAGES,
+  fetchAdminAuditLogs,
   fetchAllLicenseKeys,
   fetchAllSubscriptionRequests,
   fetchAllSubscriptions,
@@ -68,6 +78,7 @@ import {
   normalizeDirectApkUrl,
   normalizeLicenseKeyInput,
   PLAN_DURATION_DAYS,
+  recordAdminAuditLog,
   redeemLicenseKey,
   sanitizePaymentMethodId,
   sanitizePlanId,
@@ -76,6 +87,8 @@ import {
   subscribeAllLicenseKeys,
   subscribeAllSubscriptionRequests,
   subscribeAllSubscriptions,
+  type AdminAuditAction,
+  type AdminAuditLogRecord,
   type LicenseKeyRecord,
   type PaymentMethodConfig,
   type SubscriptionAppConfig,
@@ -87,8 +100,10 @@ import {
 } from '../utils/subscriptionService';
 import {
   BUILD_APP_VERSION,
+  compareSemver,
   formatBrandTitle,
   incrementPatchVersion,
+  isValidSemver,
   resolveHighestVersion,
 } from '../utils/appVersion';
 
@@ -150,7 +165,7 @@ export function SubscriptionAdminPanel({
   const currentVersion = resolveHighestVersion(BUILD_APP_VERSION, config.appVersion, appVersion);
   const nextAutoVersion = incrementPatchVersion(currentVersion);
   const [adminTab, setAdminTab] = useState<
-    'overview' | 'requests' | 'subscribers' | 'keys' | 'config'
+    'overview' | 'requests' | 'subscribers' | 'keys' | 'config' | 'broadcast' | 'shortcuts'
   >('overview');
   const [requests, setRequests] = useState<SubscriptionRequestRecord[]>([]);
   const [subscribers, setSubscribers] = useState<UserSubscriptionRecord[]>([]);
@@ -159,12 +174,27 @@ export function SubscriptionAdminPanel({
   const [publishingVersion, setPublishingVersion] = useState(false);
   const [versionNoteEn, setVersionNoteEn] = useState('');
   const [versionNoteBn, setVersionNoteBn] = useState('');
+  const [broadcastLevel, setBroadcastLevel] = useState<'info' | 'warning' | 'urgent'>(
+    config.broadcastLevel || 'info'
+  );
+  const [broadcastTitleEn, setBroadcastTitleEn] = useState(config.broadcastTitleEn || '');
+  const [broadcastTitleBn, setBroadcastTitleBn] = useState(config.broadcastTitleBn || '');
+  const [broadcastMessageEn, setBroadcastMessageEn] = useState(config.broadcastMessageEn || '');
+  const [broadcastMessageBn, setBroadcastMessageBn] = useState(config.broadcastMessageBn || '');
+  const [publishingBroadcast, setPublishingBroadcast] = useState(false);
+  const [auditLogs, setAuditLogs] = useState<AdminAuditLogRecord[]>([]);
+  const [loadingAudit, setLoadingAudit] = useState(false);
+  const [auditFilterAction, setAuditFilterAction] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [versionFilter, setVersionFilter] = useState<'all' | 'outdated' | 'latest' | 'unknown'>('all');
   const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
 
   // Per-subscriber permission editor & custom duration extension drafts
   const [permDrafts, setPermDrafts] = useState<Record<string, SubPermDraft>>({});
   const [savingPermUid, setSavingPermUid] = useState<string | null>(null);
+  const [expandedDevicesUid, setExpandedDevicesUid] = useState<string | null>(null);
+  const [confirmForceLogoutUid, setConfirmForceLogoutUid] = useState<string | null>(null);
+  const [forcingLogoutUid, setForcingLogoutUid] = useState<string | null>(null);
   const [reqTrialDrafts, setReqTrialDrafts] = useState<Record<string, DurationDraft>>({});
   const [subDurationDrafts, setSubDurationDrafts] = useState<Record<string, DurationDraft>>({});
 
@@ -179,8 +209,10 @@ export function SubscriptionAdminPanel({
   const [newKeyMaxTabs, setNewKeyMaxTabs] = useState<number>(1);
   const [newKeyEmail, setNewKeyEmail] = useState('');
   const [newKeyLabel, setNewKeyLabel] = useState('');
+  const [newKeyQuantity, setNewKeyQuantity] = useState<number>(1);
   const [creatingKey, setCreatingKey] = useState(false);
   const [lastCreatedKey, setLastCreatedKey] = useState<string | null>(null);
+  const [lastCreatedBatchKeys, setLastCreatedBatchKeys] = useState<string[]>([]);
 
   // Dynamic Package, Trial & Payment Config editor form
   const [draftConfig, setDraftConfig] = useState<SubscriptionAppConfig>(config);
@@ -379,6 +411,26 @@ export function SubscriptionAdminPanel({
     return `mailto:${encodeURIComponent(toEmail)}?subject=${sub}&body=${body}`;
   };
 
+  const logAudit = useCallback(
+    async (
+      action: AdminAuditAction,
+      targetId: string,
+      targetLabel: string,
+      summary: string
+    ) => {
+      if (!user || !user.email) return;
+      await recordAdminAuditLog({
+        action,
+        actorUid: user.uid,
+        actorEmail: user.email,
+        targetId,
+        targetLabel,
+        summary,
+      });
+    },
+    [user]
+  );
+
   const handlePublishNextVersion = async () => {
     if (!user || publishingVersion) return;
     setPublishingVersion(true);
@@ -405,6 +457,12 @@ export function SubscriptionAdminPanel({
         `Published version update v${res.previousVersion} → v${res.nextVersion}.`,
         `ভার্সন আপডেট প্রকাশ হয়েছে: v${res.previousVersion} → v${res.nextVersion}।`
       );
+      void logAudit(
+        'publish_version',
+        res.nextVersion,
+        `v${res.nextVersion}`,
+        `Published v${res.nextVersion} (from v${res.previousVersion})`
+      );
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -412,6 +470,98 @@ export function SubscriptionAdminPanel({
       });
     } finally {
       setPublishingVersion(false);
+    }
+  };
+
+  const loadAuditLogs = useCallback(async () => {
+    if (!isAdmin || !user || !user.emailVerified) return;
+    setLoadingAudit(true);
+    try {
+      const list = await fetchAdminAuditLogs(60);
+      setAuditLogs(list);
+    } catch (err) {
+      console.warn('[SlotMasterPro] Failed to load admin audit logs:', err);
+    } finally {
+      setLoadingAudit(false);
+    }
+  }, [isAdmin, user]);
+
+  useEffect(() => {
+    setBroadcastLevel(config.broadcastLevel || 'info');
+    setBroadcastTitleEn(config.broadcastTitleEn || '');
+    setBroadcastTitleBn(config.broadcastTitleBn || '');
+    setBroadcastMessageEn(config.broadcastMessageEn || '');
+    setBroadcastMessageBn(config.broadcastMessageBn || '');
+  }, [
+    config.broadcastLevel,
+    config.broadcastMessageBn,
+    config.broadcastMessageEn,
+    config.broadcastTitleBn,
+    config.broadcastTitleEn,
+  ]);
+
+  useEffect(() => {
+    if (adminTab === 'broadcast' && isAdmin && user?.emailVerified) {
+      void loadAuditLogs();
+    }
+  }, [adminTab, isAdmin, loadAuditLogs, user?.emailVerified]);
+
+  const handlePublishBroadcast = async (active: boolean) => {
+    if (!user || publishingBroadcast) return;
+    if (active && !broadcastTitleEn.trim() && !broadcastTitleBn.trim() && !broadcastMessageEn.trim() && !broadcastMessageBn.trim()) {
+      setFeedback({
+        type: 'err',
+        text:
+          lang === 'en'
+            ? 'Please enter a title or message before broadcasting.'
+            : 'লাইভ নোটিশ পাঠাতে অন্তত শিরোনাম বা বার্তা লিখুন।',
+      });
+      return;
+    }
+    setPublishingBroadcast(true);
+    setFeedback(null);
+    try {
+      const saved = await adminPublishBroadcastNotice(draftConfig, user.uid, {
+        active,
+        level: broadcastLevel,
+        titleEn: broadcastTitleEn,
+        titleBn: broadcastTitleBn,
+        messageEn: broadcastMessageEn,
+        messageBn: broadcastMessageBn,
+      });
+      onConfigUpdated(saved);
+      setDraftConfig(saved);
+      await logAudit(
+        'publish_broadcast',
+        'subscriptionSettings',
+        active ? `[${broadcastLevel.toUpperCase()}] ${broadcastTitleEn || broadcastTitleBn || 'Notice'}` : 'Cleared',
+        active
+          ? `Broadcasted live ${broadcastLevel} notice to all users.`
+          : 'Cleared active live broadcast notice.'
+      );
+      void loadAuditLogs();
+      setFeedback({
+        type: 'ok',
+        text: active
+          ? lang === 'en'
+            ? 'Live notice broadcasted to all active users immediately.'
+            : 'সব ইউজারের প্যানেলে লাইভ নোটিশ তাৎক্ষণিকভাবে পাঠানো হয়েছে।'
+          : lang === 'en'
+          ? 'Active broadcast notice cleared.'
+          : 'চলমান লাইভ নোটিশ বন্ধ করা হয়েছে।',
+      });
+      onLog(
+        'info',
+        active ? 'Broadcasted live admin notice to all users.' : 'Cleared live admin broadcast notice.',
+        active ? 'সব ইউজারের জন্য লাইভ অ্যাডমিন নোটিশ প্রকাশ করা হয়েছে।' : 'লাইভ অ্যাডমিন নোটিশ বন্ধ করা হয়েছে।'
+      );
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Broadcast update failed.',
+      });
+    } finally {
+      setPublishingBroadcast(false);
     }
   };
 
@@ -530,6 +680,12 @@ export function SubscriptionAdminPanel({
         `Approved ${reqItem.email} (${days}d · ${maxBrowsers} browser, ${maxTabs} tab).`,
         `${reqItem.email}-এর ${days} দিনের সাবস্ক্রিপশন (${maxBrowsers} ব্রাউজার, ${maxTabs} ট্যাব) অনুমোদন করা হয়েছে।`
       );
+      void logAudit(
+        'approve_request',
+        reqItem.id,
+        reqItem.email,
+        `Approved ${reqItem.planName || reqItem.planId} (${days}d · ${maxBrowsers}B/${maxTabs}T · BDT ${reqItem.amountBdt || 0})`
+      );
       const emailRes = await triggerApprovalEmailNotification({
         reqItem,
         durationLabel: approvalRes.durationLabel,
@@ -593,6 +749,12 @@ export function SubscriptionAdminPanel({
         `Granted ${labelEn} experimental trial to ${reqItem.email}.`,
         `${reqItem.email}-কে ${labelBn}-এর পরীক্ষামূলক ট্রায়াল অ্যাক্সেস দেওয়া হয়েছে।`
       );
+      void logAudit(
+        'grant_trial',
+        reqItem.uid,
+        reqItem.email,
+        `Granted ${labelEn} experimental trial.`
+      );
       const emailRes = await triggerApprovalEmailNotification({
         reqItem,
         durationLabel: approvalRes.durationLabel,
@@ -632,6 +794,12 @@ export function SubscriptionAdminPanel({
         'warn',
         `Rejected request from ${reqItem.email}.`,
         `${reqItem.email}-এর রিকোয়েস্ট বাতিল করা হয়েছে।`
+      );
+      void logAudit(
+        'reject_request',
+        reqItem.id,
+        reqItem.email,
+        `Rejected ${reqItem.planName || reqItem.planId} request.`
       );
     } catch (err) {
       setFeedback({
@@ -738,6 +906,14 @@ export function SubscriptionAdminPanel({
           ? `${sub.email}-এর পিসি/ব্রাউজার বাইন্ডিং রিসেট হয়েছে।`
           : `${sub.email}-এর ব্রাউজার ও ট্যাব পারমিশন আপডেট হয়েছে।`
       );
+      void logAudit(
+        resetDeviceBinding ? 'reset_device' : 'activate_subscription',
+        sub.uid,
+        sub.email,
+        resetDeviceBinding
+          ? `Reset bound PC/browser lock for ${sub.email}.`
+          : `Updated quotas to ${draft.allowMultiBrowser ? draft.maxBrowsers : 1}B / ${draft.allowMultiTab ? draft.maxTabs : 1}T.`
+      );
       await loadAdminData();
     } catch (err) {
       setFeedback({
@@ -763,6 +939,12 @@ export function SubscriptionAdminPanel({
           ? `${sub.email}-এর অ্যাক্সেস স্থগিত করা হয়েছে।`
           : `${sub.email}-এর অ্যাক্সেস পুনরায় চালু করা হয়েছে।`
       );
+      void logAudit(
+        nextStatus === 'suspended' ? 'suspend_user' : 'reactivate_user',
+        sub.uid,
+        sub.email,
+        nextStatus === 'suspended' ? `Suspended ${sub.email}.` : `Reactivated ${sub.email}.`
+      );
       await loadAdminData();
     } catch (err) {
       setFeedback({type: 'err', text: err instanceof Error ? err.message : 'Status update failed.'});
@@ -781,6 +963,195 @@ export function SubscriptionAdminPanel({
     } catch (err) {
       setFeedback({type: 'err', text: err instanceof Error ? err.message : 'Delete failed.'});
     }
+  };
+
+  const handleForceRemoteLogout = async (sub: UserSubscriptionRecord) => {
+    if (!user) return;
+    setForcingLogoutUid(sub.uid);
+    setFeedback(null);
+    try {
+      await adminForceRemoteLogout(sub, user.uid);
+      setConfirmForceLogoutUid(null);
+      setFeedback({
+        type: 'ok',
+        text:
+          lang === 'en'
+            ? `Remotely logged out all active sessions for ${sub.email}.`
+            : `${sub.email}-এর সব সক্রিয় ওয়েব ও এক্সটেনশন সেশন রিমোটলি লগআউট করা হয়েছে।`,
+      });
+      onLog(
+        'warn',
+        `Triggered remote logout for ${sub.email}.`,
+        `${sub.email}-এর সব সেশন রিমোট লগআউট করা হয়েছে।`
+      );
+      void logAudit(
+        'force_logout',
+        sub.uid,
+        sub.email,
+        `Remotely logged out all web & Chrome extension sessions for ${sub.email}.`
+      );
+      await loadAdminData();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Remote logout failed.',
+      });
+    } finally {
+      setForcingLogoutUid(null);
+    }
+  };
+
+  const escapeCsvCell = (raw: unknown): string => {
+    const str = String(raw ?? '').replace(/\r?\n/g, ' ').trim();
+    const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+    return `"${safe.replace(/"/g, '""')}"`;
+  };
+
+  const triggerCsvDownload = (filename: string, headers: string[], rows: Array<Array<unknown>>) => {
+    const lines = [
+      headers.map(escapeCsvCell).join(','),
+      ...rows.map((row) => row.map(escapeCsvCell).join(',')),
+    ];
+    const blob = new Blob([`\uFEFF${lines.join('\r\n')}`], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
+  const handleExportSubscribersCsv = () => {
+    const stamp = new Date().toISOString().slice(0, 10);
+    const rows = subscribers.map((s) => {
+      const remDays = Math.max(0, Math.ceil((s.expiresAtMs - nowTickMs) / 86_400_000));
+      const verState = !s.lastExtVersion
+        ? 'Not Reported'
+        : isValidSemver(s.lastExtVersion) && compareSemver(s.lastExtVersion, currentVersion) < 0
+        ? 'Outdated'
+        : 'Latest';
+      return [
+        s.displayName || '',
+        s.email,
+        s.planName || s.planId,
+        s.isTrial ? 'Trial' : 'Paid',
+        s.status,
+        s.maxBrowsers || 1,
+        s.maxTabs || 1,
+        formatShortDate(s.expiresAtMs, 'en'),
+        remDays,
+        s.boundDeviceLabel || '',
+        s.lastExtVersion ? `v${s.lastExtVersion}` : '',
+        s.lastClientMode || '',
+        verState,
+      ];
+    });
+    triggerCsvDownload(
+      `slot-master-subscribers-${stamp}.csv`,
+      [
+        'Name',
+        'Email',
+        'Package',
+        'Type',
+        'Status',
+        'Max Browsers',
+        'Max Tabs',
+        'Expires Date',
+        'Remaining Days',
+        'Bound PC',
+        'Ext Version',
+        'Client Mode',
+        'Version Status',
+      ],
+      rows
+    );
+    onLog(
+      'success',
+      `Exported ${subscribers.length} subscriber records to CSV.`,
+      `${subscribers.length} জন সাবস্ক্রাইবারের রিপোর্ট CSV ফাইলে ডাউনলোড হয়েছে।`
+    );
+  };
+
+  const handleExportRevenueCsv = () => {
+    const stamp = new Date().toISOString().slice(0, 10);
+    const paymentReqs = requests.filter(
+      (r) => r.requestType !== 'login_approval' && r.requestType !== 'trial_request'
+    );
+    const rows = paymentReqs.map((r) => [
+      r.createdAt?.toDate ? r.createdAt.toDate().toISOString().slice(0, 10) : '',
+      r.displayName || '',
+      r.email,
+      r.phone || '',
+      r.planName || r.planId,
+      r.amountBdt || 0,
+      getPaymentMethodLabel(r.paymentMethod, config.paymentMethods, 'en'),
+      r.transactionId || '',
+      r.status,
+    ]);
+    triggerCsvDownload(
+      `slot-master-payments-${stamp}.csv`,
+      [
+        'Date',
+        'Name',
+        'Email',
+        'Phone',
+        'Package',
+        'Amount (BDT)',
+        'Payment Method',
+        'Transaction ID',
+        'Status',
+      ],
+      rows
+    );
+    onLog(
+      'success',
+      `Exported ${paymentReqs.length} payment/revenue records to CSV.`,
+      `${paymentReqs.length}টি পেমেন্ট ও আয়ের রিপোর্ট CSV ফাইলে ডাউনলোড হয়েছে।`
+    );
+  };
+
+  const getSubscriberPhone = (sub: UserSubscriptionRecord): string => {
+    const match = requests.find(
+      (r) =>
+        (r.uid === sub.uid || r.email.toLowerCase() === sub.email.toLowerCase()) &&
+        Boolean(r.phone?.trim())
+    );
+    return match?.phone?.trim() || '';
+  };
+
+  const buildExpiryReminderWhatsAppUrl = (sub: UserSubscriptionRecord): string => {
+    const expDate = formatShortDate(sub.expiresAtMs, lang);
+    const isAlreadyExpired = sub.expiresAtMs <= nowTickMs;
+    const brand = formatBrandTitle(currentVersion);
+    const text =
+      lang === 'en'
+        ? `Hello ${sub.displayName || sub.email},\nYour ${brand} (${sub.planName || sub.planId}) subscription ${isAlreadyExpired ? 'expired on' : 'will expire on'} ${expDate}.\nTo continue uninterrupted IVAC slot booking, please renew with Admin (${config.whatsappNumber}).`
+        : `আসসালামু আলাইকুম ${sub.displayName || sub.email},\nআপনার ${brand} (${sub.planName || sub.planId}) সাবস্ক্রিপশনের মেয়াদ ${expDate} তারিখে ${isAlreadyExpired ? 'শেষ হয়েছে' : 'শেষ হবে'}।\nনিরবচ্ছিন্নভাবে IVAC স্লট বুকিং চালু রাখতে অনুগ্রহ করে রিনিউ করুন (অ্যাডমিন হোয়াটসঅ্যাপ: ${config.whatsappNumber})।`;
+    const rawPhone = getSubscriberPhone(sub).replace(/[^\d]/g, '');
+    if (rawPhone.length >= 10) {
+      const intl = rawPhone.startsWith('88') ? rawPhone : `88${rawPhone}`;
+      return `https://wa.me/${intl}?text=${encodeURIComponent(text)}`;
+    }
+    return `https://wa.me/?text=${encodeURIComponent(text)}`;
+  };
+
+  const buildExpiryReminderMailtoUrl = (sub: UserSubscriptionRecord): string => {
+    const expDate = formatShortDate(sub.expiresAtMs, lang);
+    const isAlreadyExpired = sub.expiresAtMs <= nowTickMs;
+    const brand = formatBrandTitle(currentVersion);
+    const subject =
+      lang === 'en'
+        ? `${brand} — Subscription Renewal Reminder`
+        : `${brand} — সাবস্ক্রিপশন মেয়াদ রিমাইন্ডার`;
+    const body =
+      lang === 'en'
+        ? `Hello ${sub.displayName || sub.email},\n\nYour ${brand} subscription (${sub.planName || sub.planId}) ${isAlreadyExpired ? 'expired on' : 'is expiring on'} ${expDate}.\n\nPlease renew to keep uninterrupted access.\nSupport WhatsApp: ${config.whatsappNumber}\n\nThank you,\nমোঃ মনিরুজ্জামান রাসেল`
+        : `আসসালামু আলাইকুম ${sub.displayName || sub.email},\n\nআপনার ${brand} (${sub.planName || sub.planId}) সাবস্ক্রিপশনের মেয়াদ ${expDate} তারিখে ${isAlreadyExpired ? 'শেষ হয়ে গেছে' : 'শেষ হতে যাচ্ছে'}।\n\nনিরবচ্ছিন্ন ব্যবহার চালু রাখতে অনুগ্রহ করে রিনিউ করুন।\nসাপোর্ট হোয়াটসঅ্যাপ: ${config.whatsappNumber}\n\nধন্যবাদান্তে,\nমোঃ মনিরুজ্জামান রাসেল`;
+    return `mailto:${encodeURIComponent(sub.email)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
   };
 
   const handleCreateLicenseKey = async (e: React.FormEvent) => {
@@ -802,8 +1173,9 @@ export function SubscriptionAdminPanel({
     const durLabelEn = formatDurationLabel(newKeyDurationValue, newKeyDurationUnit, 'en');
     const durLabelBn = formatDurationLabel(newKeyDurationValue, newKeyDurationUnit, 'bn');
     const isTrialKey = Boolean(newKeyIsTrial || newKeyPlan === 'trial');
+    const qty = Math.max(1, Math.min(50, newKeyQuantity || 1));
     try {
-      const created = await adminCreateLicenseKey(user.uid, {
+      const commonOpts = {
         planId: isTrialKey ? 'trial' : newKeyPlan,
         planName: isTrialKey
           ? `Experimental Trial (${durLabelEn})`
@@ -813,18 +1185,55 @@ export function SubscriptionAdminPanel({
         isTrial: isTrialKey,
         maxBrowsers: newKeyMaxBrowsers,
         maxTabs: newKeyMaxTabs,
-        assignedEmail: newKeyEmail,
+        assignedEmail: qty === 1 ? newKeyEmail : '',
         label: newKeyLabel,
-      });
-      setLastCreatedKey(created.keyCode);
-      setNewKeyEmail('');
-      setNewKeyLabel('');
-      await copyWithFeedback(created.keyCode, 'new-key');
-      onLog(
-        'success',
-        `Generated ${isTrialKey ? 'trial ' : ''}license key ${created.keyCode} (${durLabelEn} · ${created.maxBrowsers}B/${created.maxTabs}T).`,
-        `নতুন ${isTrialKey ? 'ট্রায়াল ' : ''}লাইসেন্স কী তৈরি হয়েছে: ${created.keyCode} (${durLabelBn} · ${created.maxBrowsers} ব্রাউজার / ${created.maxTabs} ট্যাব)।`
-      );
+      };
+
+      if (qty > 1) {
+        const createdList = await adminCreateBulkLicenseKeys(user.uid, commonOpts, qty);
+        const codes = createdList.map((k) => k.keyCode);
+        setLastCreatedBatchKeys(codes);
+        setLastCreatedKey(codes[0] || null);
+        setNewKeyEmail('');
+        setNewKeyLabel('');
+        await copyWithFeedback(codes.join('\n'), 'bulk-keys');
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'en'
+              ? `Generated ${codes.length} license keys at once and copied all to clipboard!`
+              : `একসাথে ${codes.length}টি লাইসেন্স কী তৈরি হয়েছে এবং সবগুলো কপি করা হয়েছে!`,
+        });
+        onLog(
+          'success',
+          `Bulk-generated ${codes.length} ${isTrialKey ? 'trial ' : ''}license keys (${durLabelEn} · ${newKeyMaxBrowsers}B/${newKeyMaxTabs}T).`,
+          `একসাথে ${codes.length}টি নতুন ${isTrialKey ? 'ট্রায়াল ' : ''}লাইসেন্স কী তৈরি হয়েছে (${durLabelBn} · ${newKeyMaxBrowsers} ব্রাউজার / ${newKeyMaxTabs} ট্যাব)।`
+        );
+        void logAudit(
+          'bulk_license_keys',
+          codes[0] || '',
+          `${codes.length} keys`,
+          `Bulk-generated ${codes.length} ${isTrialKey ? 'trial ' : ''}keys (${durLabelEn} · ${newKeyMaxBrowsers}B/${newKeyMaxTabs}T).`
+        );
+      } else {
+        const created = await adminCreateLicenseKey(user.uid, commonOpts);
+        setLastCreatedBatchKeys([]);
+        setLastCreatedKey(created.keyCode);
+        setNewKeyEmail('');
+        setNewKeyLabel('');
+        await copyWithFeedback(created.keyCode, 'new-key');
+        onLog(
+          'success',
+          `Generated ${isTrialKey ? 'trial ' : ''}license key ${created.keyCode} (${durLabelEn} · ${created.maxBrowsers}B/${created.maxTabs}T).`,
+          `নতুন ${isTrialKey ? 'ট্রায়াল ' : ''}লাইসেন্স কী তৈরি হয়েছে: ${created.keyCode} (${durLabelBn} · ${created.maxBrowsers} ব্রাউজার / ${created.maxTabs} ট্যাব)।`
+        );
+        void logAudit(
+          'create_license_key',
+          created.keyCode,
+          created.keyCode,
+          `Created ${isTrialKey ? 'trial ' : ''}key (${durLabelEn} · ${created.maxBrowsers}B/${created.maxTabs}T).`
+        );
+      }
     } catch (err) {
       setFeedback({type: 'err', text: err instanceof Error ? err.message : 'Key creation failed.'});
     } finally {
@@ -836,6 +1245,7 @@ export function SubscriptionAdminPanel({
     try {
       await adminRevokeLicenseKey(keyCode);
       onLog('warn', `Revoked license key ${keyCode}.`, `লাইসেন্স কী বাতিল করা হয়েছে: ${keyCode}`);
+      void logAudit('revoke_license_key', keyCode, keyCode, `Revoked license key ${keyCode}.`);
       await loadAdminData();
     } catch (err) {
       setFeedback({type: 'err', text: err instanceof Error ? err.message : 'Revoke failed.'});
@@ -987,6 +1397,12 @@ export function SubscriptionAdminPanel({
         `Updated subscription package system (${saved.packages.length} packages).`,
         `সাবস্ক্রিপশন প্যাকেজ সিস্টেম আপডেট করা হয়েছে (${saved.packages.length}টি প্যাকেজ)।`
       );
+      void logAudit(
+        'update_config',
+        'subscriptionSettings',
+        `${saved.packages.length} packages`,
+        `Saved packages (${saved.packages.length}), payment methods (${saved.paymentMethods.length}), and config.`
+      );
     } catch (err) {
       setFeedback({type: 'err', text: err instanceof Error ? err.message : 'Save failed.'});
     } finally {
@@ -1045,14 +1461,120 @@ export function SubscriptionAdminPanel({
     .reduce((sum, r) => sum + (Number(r.amountBdt) || 0), 0);
   const enabledPackagesCount = config.packages.filter((p) => p.enabled !== false).length;
 
+  // Real 6-month subscription revenue & subscriber health analytics (derived strictly from live Firestore docs)
+  const monthlySubAnalytics = (() => {
+    const now = new Date(nowMs);
+    const months: Array<{key: string; label: string; revenue: number; count: number}> = [];
+    const byKey = new Map<string, {key: string; label: string; revenue: number; count: number}>();
+    for (let i = 5; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      let label = key;
+      try {
+        label = d.toLocaleDateString(lang === 'bn' ? 'bn-BD' : 'en-US', {
+          month: 'short',
+          year: '2-digit',
+        });
+      } catch {
+        label = key;
+      }
+      const entry = {key, label, revenue: 0, count: 0};
+      months.push(entry);
+      byKey.set(key, entry);
+    }
+
+    for (const r of requests) {
+      if (r.status !== 'approved') continue;
+      if (r.requestType === 'login_approval' || r.requestType === 'trial_request') continue;
+      const amt = Math.max(0, Number(r.amountBdt) || 0);
+      if (amt <= 0) continue;
+      const dt = r.updatedAt?.toDate?.() || r.createdAt?.toDate?.() || null;
+      if (!dt) continue;
+      const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+      const bucket = byKey.get(key);
+      if (bucket) {
+        bucket.revenue += amt;
+        bucket.count += 1;
+      }
+    }
+
+    const maxRevenue = Math.max(1, ...months.map((m) => m.revenue));
+    const total6mRevenue = months.reduce((s, m) => s + m.revenue, 0);
+    const currentMonthRevenue = months[months.length - 1]?.revenue || 0;
+    const activePaidCount = Math.max(0, activeSubCount - activeTrialCount);
+    const expiring72hCount = activeSubscribers.filter(
+      (s) => s.expiresAtMs - nowMs <= 72 * 3600_000
+    ).length;
+    const expiredSubCount = subscribers.filter(
+      (s) => s.status !== 'suspended' && s.expiresAtMs <= nowMs
+    ).length;
+
+    return {
+      months,
+      maxRevenue,
+      total6mRevenue,
+      currentMonthRevenue,
+      activePaidCount,
+      expiring72hCount,
+      expiredSubCount,
+    };
+  })();
+
+  const getSubscriberVersionStatus = (
+    s: UserSubscriptionRecord
+  ): 'outdated' | 'latest' | 'unknown' => {
+    if (!s.lastExtVersion) return 'unknown';
+    if (isValidSemver(s.lastExtVersion) && compareSemver(s.lastExtVersion, currentVersion) < 0) {
+      return 'outdated';
+    }
+    return 'latest';
+  };
+
+  const outdatedExtSubs = subscribers.filter((s) => getSubscriberVersionStatus(s) === 'outdated');
+  const latestExtSubCount = subscribers.filter((s) => getSubscriberVersionStatus(s) === 'latest').length;
+  const unknownExtSubCount = subscribers.filter((s) => getSubscriberVersionStatus(s) === 'unknown').length;
+
+  const copyOutdatedUpdateNotice = async (targetSub?: UserSubscriptionRecord) => {
+    const brand = formatBrandTitle(currentVersion);
+    const msg =
+      lang === 'en'
+        ? targetSub
+          ? `Hello ${targetSub.displayName || targetSub.email}, you are using an older extension version (${targetSub.lastExtVersion ? `v${targetSub.lastExtVersion}` : 'old'}). Please download & reload ${brand} from the Extension tab for faster live IVAC automation.`
+          : `Update Notice: Please update your Chrome extension to ${brand} from the Extension tab and reload it in chrome://extensions for live IVAC fixes and captcha alerts.`
+        : targetSub
+        ? `আসসালামু আলাইকুম ${targetSub.displayName || targetSub.email}, আপনি পুরোনো এক্সটেনশন (${targetSub.lastExtVersion ? `v${targetSub.lastExtVersion}` : 'পুরোনো ভার্সন'}) চালাচ্ছেন। দ্রুত লাইভ IVAC অটোমেশনের জন্য অনুগ্রহ করে Extension ট্যাব থেকে নতুন ${brand} ডাউনলোড করে রিলোড করুন।`
+        : `আপডেট নোটিশ: অনুগ্রহ করে Extension ট্যাব থেকে নতুন ${brand} ডাউনলোড করে chrome://extensions থেকে রিলোড করে নিন — লাইভ IVAC অটোমেশন ও ক্যাপচা অ্যালার্ট আপডেট করা হয়েছে।`;
+    try {
+      await navigator.clipboard.writeText(msg);
+      const cid = targetSub ? `upd-${targetSub.uid}` : 'upd-bulk';
+      setCopiedId(cid);
+      window.setTimeout(() => setCopiedId((prev) => (prev === cid ? null : prev)), 2000);
+      onLog(
+        'info',
+        targetSub
+          ? `Copied extension update reminder for ${targetSub.email}.`
+          : `Copied bulk extension update notice for ${outdatedExtSubs.length} outdated subscriber(s).`,
+        targetSub
+          ? `${targetSub.email}-এর জন্য এক্সটেনশন আপডেট মেসেজ কপি হয়েছে।`
+          : `${outdatedExtSubs.length} জন পুরোনো ভার্সনের সাবস্ক্রাইবারের জন্য আপডেট মেসেজ কপি হয়েছে।`
+      );
+    } catch {
+      // Ignore clipboard denial
+    }
+  };
+
   const filteredSubs = subscribers.filter((s) => {
+    if (versionFilter !== 'all' && getSubscriberVersionStatus(s) !== versionFilter) {
+      return false;
+    }
     const q = searchQuery.trim().toLowerCase();
     if (!q) return true;
     return (
       s.email.toLowerCase().includes(q) ||
       s.displayName.toLowerCase().includes(q) ||
       s.planId.toLowerCase().includes(q) ||
-      (s.planName || '').toLowerCase().includes(q)
+      (s.planName || '').toLowerCase().includes(q) ||
+      (s.lastExtVersion || '').toLowerCase().includes(q)
     );
   });
 
@@ -1439,11 +1961,11 @@ export function SubscriptionAdminPanel({
               </button>
             </div>
 
-            {/* Standard Modern 5-Tab Bordered Navigation Cards */}
+            {/* Standard Modern 7-Tab Bordered Navigation Cards */}
             <div
               role="tablist"
               aria-label={lang === 'en' ? 'Admin sections' : 'অ্যাডমিন মেনু'}
-              className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5"
+              className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5"
             >
               {(
                 [
@@ -1500,6 +2022,28 @@ export function SubscriptionAdminPanel({
                     activeBorder: 'border-teal-500/75 dark:border-teal-400/70',
                     iconColor: 'text-teal-600 dark:text-teal-400',
                     count: enabledPackagesCount,
+                    alert: false,
+                  },
+                  {
+                    id: 'broadcast' as const,
+                    label: lang === 'en' ? 'Notice & Audit' : 'নোটিশ ও অডিট লগ',
+                    sub: lang === 'en' ? 'Broadcast & logs' : 'লাইভ বার্তা ও রেকর্ড',
+                    icon: Megaphone,
+                    accentBar: 'bg-rose-500',
+                    activeBorder: 'border-rose-500/75 dark:border-rose-400/70',
+                    iconColor: 'text-rose-600 dark:text-rose-400',
+                    count: config.broadcastActive ? 1 : null,
+                    alert: Boolean(config.broadcastActive),
+                  },
+                  {
+                    id: 'shortcuts' as const,
+                    label: lang === 'en' ? 'Shortcut Keys' : 'শর্টকাট কী',
+                    sub: lang === 'en' ? 'All hotkeys list' : 'সকল শর্টকাট তালিকা',
+                    icon: Keyboard,
+                    accentBar: 'bg-violet-500',
+                    activeBorder: 'border-violet-500/75 dark:border-violet-400/70',
+                    iconColor: 'text-violet-600 dark:text-violet-400',
+                    count: 10,
                     alert: false,
                   },
                 ] as const
@@ -1698,6 +2242,196 @@ export function SubscriptionAdminPanel({
                   </div>
                 </button>
               </div>
+
+              {/* Monthly Subscription Revenue & Active User Analytics Chart */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#08101C] overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <TrendingUp className="h-4 w-4 text-emerald-500 shrink-0" />
+                    <div>
+                      <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                        {lang === 'en'
+                          ? 'Monthly Subscription Revenue & Active Users (Last 6 Months)'
+                          : 'মাসিক সাবস্ক্রিপশন আয় ও সক্রিয় ইউজার চার্ট (গত ৬ মাস)'}
+                      </h4>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {lang === 'en'
+                          ? 'Computed live from approved payment requests and subscriber status'
+                          : 'অনুমোদিত পেমেন্ট রিকোয়েস্ট ও সাবস্ক্রাইবার স্ট্যাটাস থেকে লাইভ হিসাব'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-4 text-xs font-mono tabular-nums">
+                    <span className="text-slate-600 dark:text-slate-300">
+                      {lang === 'en' ? 'This Month:' : 'এই মাস:'}{' '}
+                      <strong className="text-emerald-600 dark:text-emerald-400">
+                        ৳{monthlySubAnalytics.currentMonthRevenue.toLocaleString()}
+                      </strong>
+                    </span>
+                    <span className="text-slate-600 dark:text-slate-300">
+                      {lang === 'en' ? '6M Total:' : '৬ মাস মোট:'}{' '}
+                      <strong className="text-slate-900 dark:text-slate-100">
+                        ৳{monthlySubAnalytics.total6mRevenue.toLocaleString()}
+                      </strong>
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
+                  {/* 6-Month Approved Payment Revenue Bars */}
+                  <div className="lg:col-span-7 p-4">
+                    {monthlySubAnalytics.total6mRevenue === 0 ? (
+                      <div className="h-36 flex items-center justify-center text-xs text-slate-400 dark:text-slate-500 text-center px-4">
+                        {lang === 'en'
+                          ? 'Approved payment revenue bars will populate automatically as requests are approved.'
+                          : 'পেমেন্ট রিকোয়েস্ট অনুমোদন হলে গত ৬ মাসের আয়ের চার্ট এখানে স্বয়ংক্রিয়ভাবে দেখা যাবে।'}
+                      </div>
+                    ) : (
+                      <div className="h-36 flex items-end justify-between gap-2 pt-3">
+                        {monthlySubAnalytics.months.map((m) => {
+                          const pct = Math.round(
+                            (m.revenue / monthlySubAnalytics.maxRevenue) * 100
+                          );
+                          return (
+                            <div
+                              key={m.key}
+                              title={`${m.label}: ৳${m.revenue.toLocaleString()} (${m.count} ${lang === 'en' ? 'approved' : 'অনুমোদিত'})`}
+                              className="flex-1 flex flex-col items-center gap-1"
+                            >
+                              <span className="text-[10px] font-mono tabular-nums text-emerald-700 dark:text-emerald-400 font-semibold">
+                                {m.revenue > 0
+                                  ? m.revenue >= 1000
+                                    ? `৳${(m.revenue / 1000).toFixed(1)}k`
+                                    : `৳${m.revenue}`
+                                  : '৳0'}
+                              </span>
+                              <div className="w-full h-20 flex items-end justify-center">
+                                <div
+                                  className="w-6 max-w-full rounded-t-sm bg-emerald-500 dark:bg-emerald-400 transition-all"
+                                  style={{height: `${m.revenue > 0 ? Math.max(8, pct) : 3}%`}}
+                                />
+                              </div>
+                              <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate max-w-full">
+                                {m.label}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Subscriber Status Breakdown */}
+                  <div className="lg:col-span-5 p-4 space-y-2.5 flex flex-col justify-center">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      {lang === 'en' ? 'Subscriber Health Breakdown' : 'সাবস্ক্রাইবার স্ট্যাটাস বিভাজন'}
+                    </div>
+                    {[
+                      {
+                        label: lang === 'en' ? 'Active Paid' : 'সক্রিয় পেইড',
+                        count: monthlySubAnalytics.activePaidCount,
+                        bar: 'bg-emerald-500',
+                        text: 'text-emerald-600 dark:text-emerald-400',
+                      },
+                      {
+                        label: lang === 'en' ? 'Active Trial' : 'সক্রিয় ট্রায়াল',
+                        count: activeTrialCount,
+                        bar: 'bg-indigo-500',
+                        text: 'text-indigo-600 dark:text-indigo-400',
+                      },
+                      {
+                        label: lang === 'en' ? 'Expiring ≤ 72h' : '৩ দিনে মেয়াদ শেষ',
+                        count: monthlySubAnalytics.expiring72hCount,
+                        bar: 'bg-amber-500',
+                        text: 'text-amber-600 dark:text-amber-400',
+                      },
+                      {
+                        label: lang === 'en' ? 'Expired' : 'মেয়াদোত্তীর্ণ',
+                        count: monthlySubAnalytics.expiredSubCount,
+                        bar: 'bg-slate-400',
+                        text: 'text-slate-600 dark:text-slate-400',
+                      },
+                      {
+                        label: lang === 'en' ? 'Suspended' : 'স্থগিত',
+                        count: suspendedSubCount,
+                        bar: 'bg-rose-500',
+                        text: 'text-rose-600 dark:text-rose-400',
+                      },
+                    ].map((row) => {
+                      const total = Math.max(1, subscribers.length);
+                      const widthPct = Math.round((row.count / total) * 100);
+                      return (
+                        <div key={row.label} className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-slate-600 dark:text-slate-300 font-medium">
+                              {row.label}
+                            </span>
+                            <span className={`font-mono font-bold tabular-nums ${row.text}`}>
+                              {row.count}
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full ${row.bar}`}
+                              style={{width: `${row.count > 0 ? Math.max(4, widthPct) : 0}%`}}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Outdated Extension Version Alert Card (Overview) */}
+              {outdatedExtSubs.length > 0 && (
+                <div className="rounded-xl border border-amber-500/50 bg-amber-500/10 dark:bg-amber-950/35 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/20 text-amber-700 dark:text-amber-300 shrink-0">
+                      <AlertTriangle className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                        {lang === 'en'
+                          ? `${outdatedExtSubs.length} subscriber(s) still running an older extension version (< v${currentVersion})`
+                          : `${outdatedExtSubs.length} জন সাবস্ক্রাইবার এখনো পুরোনো ভার্সনের এক্সটেনশন (< v${currentVersion}) চালাচ্ছেন`}
+                      </div>
+                      <p className="text-[11px] text-amber-800/85 dark:text-amber-300/85 truncate">
+                        {outdatedExtSubs
+                          .slice(0, 4)
+                          .map((s) => `${s.displayName || s.email} (v${s.lastExtVersion})`)
+                          .join(', ')}
+                        {outdatedExtSubs.length > 4 ? ` +${outdatedExtSubs.length - 4}` : ''}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void copyOutdatedUpdateNotice()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-500/50 bg-white/80 dark:bg-[#0D1624] px-2.5 py-1.5 text-[11px] font-bold text-amber-800 dark:text-amber-200 hover:bg-amber-500/15 cursor-pointer"
+                    >
+                      {copiedId === 'upd-bulk' ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      <span>{lang === 'en' ? 'Copy Notice' : 'আপডেট মেসেজ কপি'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVersionFilter('outdated');
+                        setAdminTab('subscribers');
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-amber-500 hover:bg-amber-400 px-3 py-1.5 text-[11px] font-bold text-slate-950 cursor-pointer"
+                    >
+                      <span>{lang === 'en' ? 'View List' : 'তালিকা দেখুন'}</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Clean Quick Command Strip */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
@@ -1912,17 +2646,60 @@ export function SubscriptionAdminPanel({
                               {formatShortDate(sub.expiresAtMs, lang)}
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => void handleExtendSubscriber(sub, 30)}
-                            className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 text-[11px] font-bold text-white shrink-0 cursor-pointer"
-                          >
-                            +30d
-                          </button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <a
+                              href={buildExpiryReminderWhatsAppUrl(sub)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={lang === 'en' ? 'Send WhatsApp renewal reminder' : 'হোয়াটসঅ্যাপ রিমাইন্ডার পাঠান'}
+                              className="inline-flex items-center justify-center rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 p-1.5 text-emerald-700 dark:text-emerald-300"
+                            >
+                              <MessageCircle className="h-3.5 w-3.5" />
+                            </a>
+                            <a
+                              href={buildExpiryReminderMailtoUrl(sub)}
+                              title={lang === 'en' ? 'Send Email renewal reminder' : 'ইমেইল রিমাইন্ডার পাঠান'}
+                              className="inline-flex items-center justify-center rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 p-1.5 text-sky-700 dark:text-sky-300"
+                            >
+                              <Mail className="h-3.5 w-3.5" />
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => void handleExtendSubscriber(sub, 30)}
+                              className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 text-[11px] font-bold text-white shrink-0 cursor-pointer"
+                            >
+                              +30d
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>
                   )}
+
+                  {/* Quick CSV / Excel Business Reports Strip */}
+                  <div className="border-t border-slate-200 dark:border-slate-800 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-slate-50/50 dark:bg-[#09121F]">
+                    <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                      {lang === 'en' ? 'Excel / CSV Reports:' : 'এক্সেল / CSV রিপোর্ট:'}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleExportSubscribersCsv}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] hover:border-emerald-500 px-2.5 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        <Download className="h-3 w-3 text-emerald-500" />
+                        <span>{lang === 'en' ? 'Subscribers CSV' : 'সাবস্ক্রাইবার CSV'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleExportRevenueCsv}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] hover:border-sky-500 px-2.5 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        <Download className="h-3 w-3 text-sky-500" />
+                        <span>{lang === 'en' ? 'Revenue CSV' : 'আয় / পেমেন্ট CSV'}</span>
+                      </button>
+                    </div>
+                  </div>
 
                   {/* Active Packages Snapshot */}
                   <div className="border-t border-slate-200 dark:border-slate-800 mt-auto">
@@ -2305,11 +3082,103 @@ export function SubscriptionAdminPanel({
                   }
                   className="w-full sm:max-w-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] px-3 py-2 text-xs"
                 />
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                  {lang === 'en'
-                    ? 'Default: 1 PC · 1 Browser · 1 Tab. Toggle below to grant Multi-Browser / Multi-Tab permission.'
-                    : 'ডিফল্ট: ১ পিসি · ১ ব্রাউজার · ১ ট্যাব। নিচে থেকে মাল্টি-ব্রাউজার বা মাল্টি-ট্যাব পারমিশন দিন।'}
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleExportSubscribersCsv}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3 py-1.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>{lang === 'en' ? 'Export Subscribers CSV' : 'সাবস্ক্রাইবার CSV ডাউনলোড'}</span>
+                  </button>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {lang === 'en'
+                      ? 'Default: 1 PC · 1 Browser · 1 Tab.'
+                      : 'ডিফল্ট: ১ পিসি · ১ ব্রাউজার · ১ ট্যাব।'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Extension Version Compliance Filter Bar */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#08101C] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-600 dark:text-slate-300 mr-1">
+                    <Puzzle className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                    <span>
+                      {lang === 'en'
+                        ? `Extension Version (Latest v${currentVersion}):`
+                        : `এক্সটেনশন ভার্সন (সর্বশেষ v${currentVersion}):`}
+                    </span>
+                  </span>
+                  {(
+                    [
+                      {
+                        id: 'all' as const,
+                        label: lang === 'en' ? `All (${subscribers.length})` : `সব (${subscribers.length})`,
+                        activeCls: 'border-slate-500 bg-slate-200 dark:bg-slate-700 text-slate-900 dark:text-white',
+                      },
+                      {
+                        id: 'outdated' as const,
+                        label:
+                          lang === 'en'
+                            ? `Outdated (${outdatedExtSubs.length})`
+                            : `পুরোনো ভার্সন (${outdatedExtSubs.length})`,
+                        activeCls: 'border-rose-500 bg-rose-500/20 text-rose-700 dark:text-rose-200',
+                      },
+                      {
+                        id: 'latest' as const,
+                        label:
+                          lang === 'en'
+                            ? `Up-to-date (${latestExtSubCount})`
+                            : `আপডেটেড (${latestExtSubCount})`,
+                        activeCls: 'border-emerald-500 bg-emerald-500/20 text-emerald-700 dark:text-emerald-200',
+                      },
+                      {
+                        id: 'unknown' as const,
+                        label:
+                          lang === 'en'
+                            ? `Not Reported (${unknownExtSubCount})`
+                            : `তথ্য নেই (${unknownExtSubCount})`,
+                        activeCls: 'border-slate-400 bg-slate-500/15 text-slate-700 dark:text-slate-200',
+                      },
+                    ] as const
+                  ).map((chip) => {
+                    const active = versionFilter === chip.id;
+                    const highlightOutdated = chip.id === 'outdated' && outdatedExtSubs.length > 0 && !active;
+                    return (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        onClick={() => setVersionFilter(chip.id)}
+                        className={`rounded-md border px-2.5 py-1 text-[11px] font-bold transition-colors cursor-pointer ${
+                          active
+                            ? chip.activeCls
+                            : highlightOutdated
+                            ? 'border-rose-500/50 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/15'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1624] text-slate-600 dark:text-slate-300 hover:border-slate-400'
+                        }`}
+                      >
+                        {chip.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {outdatedExtSubs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void copyOutdatedUpdateNotice()}
+                    className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/12 hover:bg-amber-500/20 px-2.5 py-1 text-[11px] font-bold text-amber-800 dark:text-amber-200 cursor-pointer"
+                  >
+                    {copiedId === 'upd-bulk' ? (
+                      <Check className="h-3 w-3 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    <span>
+                      {lang === 'en' ? 'Copy Update Notice' : 'আপডেট রিমাইন্ডার কপি'}
+                    </span>
+                  </button>
+                )}
               </div>
 
               {filteredSubs.length === 0 ? (
@@ -2379,6 +3248,56 @@ export function SubscriptionAdminPanel({
                                   {sub.boundDeviceLabel || (lang === 'en' ? 'Not bound yet' : 'এখনো বাইন্ড হয়নি')}
                                 </strong>
                               </span>
+                              {(() => {
+                                const vStat = getSubscriberVersionStatus(sub);
+                                const modeTag =
+                                  sub.lastClientMode === 'extension'
+                                    ? 'Ext'
+                                    : sub.lastClientMode === 'web'
+                                    ? 'Web'
+                                    : 'App';
+                                if (vStat === 'outdated') {
+                                  return (
+                                    <span className="inline-flex items-center gap-1.5">
+                                      <span className="inline-flex items-center gap-1 rounded border border-rose-500/50 bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-extrabold text-rose-700 dark:text-rose-300">
+                                        <AlertTriangle className="h-3 w-3 shrink-0" />
+                                        <span>
+                                          {modeTag} v{sub.lastExtVersion}{' '}
+                                          {lang === 'en' ? '· Outdated' : '· পুরোনো'}
+                                        </span>
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => void copyOutdatedUpdateNotice(sub)}
+                                        className="inline-flex items-center gap-1 rounded border border-amber-500/45 bg-amber-500/10 hover:bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 dark:text-amber-200 cursor-pointer"
+                                      >
+                                        {copiedId === `upd-${sub.uid}` ? (
+                                          <Check className="h-2.5 w-2.5 text-emerald-500" />
+                                        ) : (
+                                          <Copy className="h-2.5 w-2.5" />
+                                        )}
+                                        <span>{lang === 'en' ? 'Update Msg' : 'আপডেট মেসেজ'}</span>
+                                      </button>
+                                    </span>
+                                  );
+                                }
+                                if (vStat === 'latest') {
+                                  return (
+                                    <span className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                                      <CheckCircle2 className="h-3 w-3 shrink-0" />
+                                      <span>
+                                        {modeTag} v{sub.lastExtVersion}{' '}
+                                        {lang === 'en' ? '· Latest' : '· আপডেটেড'}
+                                      </span>
+                                    </span>
+                                  );
+                                }
+                                return (
+                                  <span className="inline-flex items-center rounded border border-slate-300/70 dark:border-slate-700 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                    {lang === 'en' ? 'Ext: Not reported yet' : 'এক্সটেনশন: এখনো লগইন করেনি'}
+                                  </span>
+                                );
+                              })()}
                             </div>
                           </div>
 
@@ -2415,6 +3334,23 @@ export function SubscriptionAdminPanel({
                             >
                               +90d
                             </button>
+                            <a
+                              href={buildExpiryReminderWhatsAppUrl(sub)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={lang === 'en' ? 'Send WhatsApp renewal reminder' : 'হোয়াটসঅ্যাপে রিমাইন্ডার পাঠান'}
+                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-2 py-1.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300"
+                            >
+                              <MessageCircle className="h-3 w-3" />
+                              <span>{lang === 'en' ? 'Remind' : 'WA'}</span>
+                            </a>
+                            <a
+                              href={buildExpiryReminderMailtoUrl(sub)}
+                              title={lang === 'en' ? 'Send Email renewal reminder' : 'ইমেইলে রিমাইন্ডার পাঠান'}
+                              className="inline-flex items-center justify-center rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 p-1.5 text-sky-700 dark:text-sky-300"
+                            >
+                              <Mail className="h-3.5 w-3.5" />
+                            </a>
                             <button
                               type="button"
                               onClick={() => void handleToggleSuspend(sub)}
@@ -2637,8 +3573,123 @@ export function SubscriptionAdminPanel({
                               <RotateCcw className="h-3 w-3" />
                               <span>{lang === 'en' ? 'Reset PC' : 'পিসি রিসেট'}</span>
                             </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedDevicesUid((prev) =>
+                                  prev === sub.uid ? null : sub.uid
+                                )
+                              }
+                              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer ${
+                                expandedDevicesUid === sub.uid
+                                  ? 'border-sky-500 bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                                  : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              <Monitor className="h-3 w-3" />
+                              <span>
+                                {lang === 'en' ? 'Devices' : 'ডিভাইস'} (
+                                {sub.recentDevices?.length || 0})
+                              </span>
+                            </button>
+                            {confirmForceLogoutUid === sub.uid ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={forcingLogoutUid === sub.uid}
+                                  onClick={() => void handleForceRemoteLogout(sub)}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 px-2.5 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                                >
+                                  <LogOut className="h-3 w-3" />
+                                  <span>
+                                    {forcingLogoutUid === sub.uid
+                                      ? lang === 'en'
+                                        ? 'Logging out...'
+                                        : 'লগআউট হচ্ছে...'
+                                      : lang === 'en'
+                                      ? 'Confirm Logout'
+                                      : 'নিশ্চিত লগআউট'}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmForceLogoutUid(null)}
+                                  className="rounded-lg border border-slate-300 dark:border-slate-700 px-2 py-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
+                                >
+                                  {lang === 'en' ? 'Cancel' : 'বাতিল'}
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmForceLogoutUid(sub.uid)}
+                                title={
+                                  lang === 'en'
+                                    ? 'Immediately log out all active Web & Chrome Extension sessions for this subscriber'
+                                    : 'এই সাবস্ক্রাইবারের সব সক্রিয় ওয়েব ও এক্সটেনশন সেশন সাথে সাথে লগআউট করুন'
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/45 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 py-1.5 text-[11px] font-bold text-rose-700 dark:text-rose-300 cursor-pointer"
+                              >
+                                <LogOut className="h-3 w-3" />
+                                <span>
+                                  {lang === 'en' ? 'Remote Logout' : 'রিমোট লগআউট'}
+                                </span>
+                              </button>
+                            )}
                           </div>
                         </div>
+
+                        {/* Expandable Subscriber Login Device History */}
+                        {expandedDevicesUid === sub.uid && (
+                          <div className="pt-2.5 border-t border-slate-200/70 dark:border-slate-800/80 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                              <span className="font-bold text-slate-700 dark:text-slate-200">
+                                {lang === 'en'
+                                  ? 'Recent Login Device History (Max 8)'
+                                  : 'সাম্প্রতিক লগইন ডিভাইস হিস্ট্রি (সর্বোচ্চ ৮টি)'}
+                              </span>
+                              {sub.forceLogoutAtMs ? (
+                                <span className="font-mono text-[10px] text-rose-600 dark:text-rose-400">
+                                  {lang === 'en' ? 'Last remote logout:' : 'শেষ রিমোট লগআউট:'}{' '}
+                                  {new Date(sub.forceLogoutAtMs).toLocaleString(
+                                    lang === 'bn' ? 'bn-BD' : 'en-GB'
+                                  )}
+                                </span>
+                              ) : null}
+                            </div>
+                            {!sub.recentDevices || sub.recentDevices.length === 0 ? (
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {lang === 'en'
+                                  ? 'No device sign-in history recorded yet. Devices appear here automatically when the user opens the web app or Chrome extension.'
+                                  : 'এখনো কোনো ডিভাইস হিস্ট্রি রেকর্ড হয়নি। ইউজার ওয়েব বা এক্সটেনশনে লগইন করলেই ডিভাইসগুলো এখানে দেখা যাবে।'}
+                              </p>
+                            ) : (
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                                {sub.recentDevices.map((dev) => (
+                                  <div
+                                    key={`${dev.deviceId}-${dev.clientMode}`}
+                                    className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="font-semibold text-slate-800 dark:text-slate-200 truncate">
+                                        {dev.deviceLabel || dev.deviceId}
+                                      </div>
+                                      <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                        {dev.clientMode === 'extension' ? 'Chrome Ext' : 'Web'} ·{' '}
+                                        {dev.deviceId.slice(0, 14)}
+                                      </div>
+                                    </div>
+                                    <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400 shrink-0 tabular-nums">
+                                      {new Date(dev.seenAtMs).toLocaleString(
+                                        lang === 'bn' ? 'bn-BD' : 'en-GB'
+                                      )}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -2776,6 +3827,23 @@ export function SubscriptionAdminPanel({
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
+                  <div className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs">
+                    <span className="font-bold text-slate-600 dark:text-slate-300">
+                      {lang === 'en' ? 'Bulk Qty:' : 'সংখ্যা:'}
+                    </span>
+                    <select
+                      value={newKeyQuantity}
+                      onChange={(e) => setNewKeyQuantity(Number(e.target.value) || 1)}
+                      aria-label="Bulk license key quantity"
+                      className="bg-transparent font-mono font-bold text-indigo-600 dark:text-indigo-400 focus:outline-none cursor-pointer"
+                    >
+                      <option value={1}>1</option>
+                      <option value={5}>5</option>
+                      <option value={10}>10</option>
+                      <option value={20}>20</option>
+                      <option value={50}>50</option>
+                    </select>
+                  </div>
                   <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300 cursor-pointer">
                     <input
                       type="checkbox"
@@ -2790,7 +3858,15 @@ export function SubscriptionAdminPanel({
                     maxLength={120}
                     value={newKeyLabel}
                     onChange={(e) => setNewKeyLabel(e.target.value)}
-                    placeholder={lang === 'en' ? 'Client note / phone (optional)' : 'গ্রাহকের নাম / ফোন (ঐচ্ছিক)'}
+                    placeholder={
+                      newKeyQuantity > 1
+                        ? lang === 'en'
+                          ? 'Batch / Reseller label (optional)'
+                          : 'ব্যাচ / রিসেলারের নাম (ঐচ্ছিক)'
+                        : lang === 'en'
+                        ? 'Client note / phone (optional)'
+                        : 'গ্রাহকের নাম / ফোন (ঐচ্ছিক)'
+                    }
                     className="flex-1 min-w-[200px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-3 py-2 text-xs"
                   />
                   <button
@@ -2804,12 +3880,16 @@ export function SubscriptionAdminPanel({
                         ? lang === 'en'
                           ? 'Generating...'
                           : 'তৈরি হচ্ছে...'
+                        : newKeyQuantity > 1
+                        ? lang === 'en'
+                          ? `Generate ${newKeyQuantity} Keys`
+                          : `একসাথে ${newKeyQuantity}টি কী তৈরি`
                         : lang === 'en'
                         ? 'Generate License Key'
                         : 'লাইসেন্স কী তৈরি করুন'}
                     </span>
                   </button>
-                  {lastCreatedKey && (
+                  {lastCreatedKey && lastCreatedBatchKeys.length === 0 && (
                     <span className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 px-3 py-1.5 text-xs font-mono font-bold text-emerald-700 dark:text-emerald-300">
                       <span>{lastCreatedKey}</span>
                       <button
@@ -2822,6 +3902,66 @@ export function SubscriptionAdminPanel({
                     </span>
                   )}
                 </div>
+
+                {/* Bulk Generated License Keys Output Box */}
+                {lastCreatedBatchKeys.length > 0 && (
+                  <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/[0.06] p-3.5 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-emerald-800 dark:text-emerald-300">
+                        {lang === 'en'
+                          ? `Generated Batch (${lastCreatedBatchKeys.length} keys ready)`
+                          : `বাল্ক ব্যাচ তৈরি হয়েছে (${lastCreatedBatchKeys.length}টি কী প্রস্তুত)`}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void copyWithFeedback(lastCreatedBatchKeys.join('\n'), 'bulk-keys')
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1 text-[11px] font-bold text-white cursor-pointer"
+                        >
+                          {copiedId === 'bulk-keys' ? (
+                            <Check className="h-3 w-3" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          <span>
+                            {copiedId === 'bulk-keys'
+                              ? lang === 'en'
+                                ? 'Copied All'
+                                : 'সব কপি হয়েছে'
+                              : lang === 'en'
+                              ? 'Copy All Keys'
+                              : 'সবগুলো কপি করুন'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            triggerCsvDownload(
+                              `slot-master-license-keys-${new Date().toISOString().slice(0, 10)}.csv`,
+                              ['#', 'License Key', 'Plan', 'Browsers', 'Tabs'],
+                              lastCreatedBatchKeys.map((code, i) => [
+                                i + 1,
+                                code,
+                                newKeyPlan,
+                                newKeyMaxBrowsers,
+                                newKeyMaxTabs,
+                              ])
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-white dark:bg-[#0D1624] px-3 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer"
+                        >
+                          <Download className="h-3 w-3" />
+                          <span>{lang === 'en' ? 'Download CSV' : 'CSV ডাউনলোড'}</span>
+                        </button>
+                      </div>
+                    </div>
+                    <div className="max-h-36 overflow-y-auto rounded-lg bg-slate-950/90 text-emerald-300 p-2.5 text-[11px] font-mono leading-relaxed select-all">
+                      {lastCreatedBatchKeys.join('\n')}
+                    </div>
+                  </div>
+                )}
               </form>
 
               <div className="space-y-2">
@@ -3918,6 +5058,460 @@ export function SubscriptionAdminPanel({
                 </span>
               </button>
             </form>
+          )}
+
+          {/* Tab 6: Live Broadcast Notice & Admin Activity Audit Log */}
+          {adminTab === 'broadcast' && (
+            <div className="space-y-6">
+              {/* Live Broadcast Composer */}
+              <div className="rounded-xl border border-rose-500/35 bg-rose-500/[0.04] dark:bg-[#0A1320] p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Megaphone className="h-4 w-4 text-rose-500" />
+                    <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      {lang === 'en'
+                        ? 'Live Broadcast Notice (All Active Users)'
+                        : 'লাইভ নোটিশ ব্রডকাস্ট (সব ইউজারের প্যানেলে)'}
+                    </h4>
+                  </div>
+                  <span
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-bold ${
+                      config.broadcastActive
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35'
+                        : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    {config.broadcastActive
+                      ? lang === 'en'
+                        ? 'LIVE NOW'
+                        : 'এখন চালু আছে'
+                      : lang === 'en'
+                      ? 'OFF'
+                      : 'বন্ধ আছে'}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {(
+                    [
+                      {id: 'info' as const, en: 'Info (Blue)', bn: 'সাধারণ (নীল)'},
+                      {id: 'warning' as const, en: 'Important (Amber)', bn: 'গুরুত্বপূর্ণ (কমলা)'},
+                      {id: 'urgent' as const, en: 'Urgent (Red)', bn: 'জরুরি (লাল)'},
+                    ] as const
+                  ).map((lvl) => (
+                    <button
+                      key={lvl.id}
+                      type="button"
+                      onClick={() => setBroadcastLevel(lvl.id)}
+                      className={`rounded-lg border px-3 py-1.5 text-xs font-bold cursor-pointer transition-colors ${
+                        broadcastLevel === lvl.id
+                          ? lvl.id === 'urgent'
+                            ? 'border-rose-500 bg-rose-600 text-white'
+                            : lvl.id === 'warning'
+                            ? 'border-amber-500 bg-amber-500 text-slate-950'
+                            : 'border-sky-500 bg-sky-600 text-white'
+                          : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      {lang === 'en' ? lvl.en : lvl.bn}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      {lang === 'en' ? 'Headline (Bengali)' : 'শিরোনাম (বাংলা)'}
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={120}
+                      value={broadcastTitleBn}
+                      onChange={(e) => setBroadcastTitleBn(e.target.value)}
+                      placeholder="যেমন: আজ রাত ৮টায় IVAC স্লট ওপেন হতে পারে"
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      {lang === 'en' ? 'Headline (English)' : 'শিরোনাম (ইংরেজি)'}
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={120}
+                      value={broadcastTitleEn}
+                      onChange={(e) => setBroadcastTitleEn(e.target.value)}
+                      placeholder="e.g., IVAC Slot Drop Alert Tonight at 8:00 PM"
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      {lang === 'en' ? 'Message (Bengali)' : 'বিস্তারিত বার্তা (বাংলা)'}
+                    </label>
+                    <textarea
+                      rows={2}
+                      maxLength={400}
+                      value={broadcastMessageBn}
+                      onChange={(e) => setBroadcastMessageBn(e.target.value)}
+                      placeholder="সব ইউজারদের উদ্দেশ্যে জরুরি নির্দেশনা লিখুন..."
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      {lang === 'en' ? 'Message (English)' : 'বিস্তারিত বার্তা (ইংরেজি)'}
+                    </label>
+                    <textarea
+                      rows={2}
+                      maxLength={400}
+                      value={broadcastMessageEn}
+                      onChange={(e) => setBroadcastMessageEn(e.target.value)}
+                      placeholder="Write an announcement that appears immediately on all user screens..."
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] px-3 py-2 text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  {config.broadcastActive && (
+                    <button
+                      type="button"
+                      disabled={publishingBroadcast}
+                      onClick={() => void handlePublishBroadcast(false)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] hover:bg-slate-100 dark:hover:bg-slate-800 px-3.5 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 disabled:opacity-50 cursor-pointer"
+                    >
+                      <XCircle className="h-3.5 w-3.5 text-rose-500" />
+                      <span>{lang === 'en' ? 'Clear Active Notice' : 'নোটিশ বন্ধ করুন'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={publishingBroadcast}
+                    onClick={() => void handlePublishBroadcast(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 px-4 py-2 text-xs font-bold text-white disabled:opacity-50 cursor-pointer"
+                  >
+                    <Megaphone className="h-3.5 w-3.5" />
+                    <span>
+                      {publishingBroadcast
+                        ? lang === 'en'
+                          ? 'Broadcasting...'
+                          : 'পাঠানো হচ্ছে...'
+                        : lang === 'en'
+                        ? 'Broadcast Live Notice to All Users'
+                        : 'সব ইউজারকে লাইভ নোটিশ পাঠান'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Immutable Admin Activity Audit Log */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0A1320] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ClipboardList className="h-4 w-4 text-sky-500" />
+                    <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      {lang === 'en'
+                        ? `Admin Activity Audit Log (${auditLogs.length})`
+                        : `অ্যাডমিন অ্যাক্টিভিটি অডিট লগ (${auditLogs.length})`}
+                    </h4>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={auditFilterAction}
+                      onChange={(e) => setAuditFilterAction(e.target.value)}
+                      className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] px-2.5 py-1.5 text-xs"
+                    >
+                      <option value="all">{lang === 'en' ? 'All Actions' : 'সব অ্যাকশন'}</option>
+                      <option value="approve_request">Approve Request</option>
+                      <option value="grant_trial">Grant Trial</option>
+                      <option value="reject_request">Reject Request</option>
+                      <option value="suspend_user">Suspend User</option>
+                      <option value="reactivate_user">Reactivate User</option>
+                      <option value="reset_device">Reset Device</option>
+                      <option value="force_logout">Remote Logout</option>
+                      <option value="create_license_key">Create Key</option>
+                      <option value="bulk_license_keys">Bulk Keys</option>
+                      <option value="revoke_license_key">Revoke Key</option>
+                      <option value="publish_version">Publish Version</option>
+                      <option value="publish_broadcast">Publish Broadcast</option>
+                      <option value="update_config">Update Config</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={loadingAudit}
+                      onClick={() => void loadAuditLogs()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs font-semibold cursor-pointer"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${loadingAudit ? 'animate-spin' : ''}`} />
+                      <span>{lang === 'en' ? 'Refresh' : 'রিফ্রেশ'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={auditLogs.length === 0}
+                      onClick={() => {
+                        const stamp = new Date().toISOString().slice(0, 10);
+                        triggerCsvDownload(
+                          `Slot-Master-Pro-Audit-Log-${stamp}.csv`,
+                          ['Time', 'Action', 'Admin Email', 'Target', 'Summary'],
+                          auditLogs.map((entry) => [
+                            entry.createdAt?.toDate ? entry.createdAt.toDate().toISOString() : '',
+                            entry.action,
+                            entry.actorEmail,
+                            entry.targetLabel || entry.targetId,
+                            entry.summary,
+                          ])
+                        );
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>{lang === 'en' ? 'Audit CSV' : 'অডিট CSV'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {auditLogs.filter((l) => auditFilterAction === 'all' || l.action === auditFilterAction).length === 0 ? (
+                  <p className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                    {loadingAudit
+                      ? lang === 'en'
+                        ? 'Loading audit trail...'
+                        : 'অডিট লগ লোড হচ্ছে...'
+                      : lang === 'en'
+                      ? 'No audit records yet. Approvals, suspensions, keys, broadcasts & version updates are recorded automatically.'
+                      : 'এখনো কোনো অডিট রেকর্ড নেই। অনুমোদন, সাসপেন্ড, লাইসেন্স কী, নোটিশ ও ভার্সন আপডেট স্বয়ংক্রিয়ভাবে এখানে সংরক্ষিত হবে।'}
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-[420px] overflow-y-auto">
+                    {auditLogs
+                      .filter((l) => auditFilterAction === 'all' || l.action === auditFilterAction)
+                      .map((entry) => {
+                        const when = entry.createdAt?.toDate
+                          ? entry.createdAt.toDate().toLocaleString(lang === 'bn' ? 'bn-BD' : 'en-GB')
+                          : '';
+                        return (
+                          <div
+                            key={entry.id}
+                            className="py-2.5 flex flex-wrap items-start justify-between gap-2 text-xs"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-slate-700 dark:text-slate-200">
+                                  {entry.action}
+                                </span>
+                                {entry.targetLabel && (
+                                  <span className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[260px]">
+                                    {entry.targetLabel}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-slate-600 dark:text-slate-300">{entry.summary}</p>
+                            </div>
+                            <div className="text-right text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+                              <div>{when}</div>
+                              <div className="text-[10.5px] opacity-80">{entry.actorEmail}</div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Tab 6: Dedicated Admin Shortcut Keys Sub-Menu */}
+          {adminTab === 'shortcuts' && (
+            <div className="space-y-4">
+              <div className="rounded-xl border border-violet-500/30 bg-white dark:bg-[#0A1320] p-4 sm:p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-violet-500/35 bg-violet-500/12 text-violet-600 dark:text-violet-400">
+                      <Keyboard className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                        {lang === 'en'
+                          ? 'All Keyboard Shortcuts List (10 Shortcuts)'
+                          : 'সকল কীবোর্ড শর্টকাট কী-এর তালিকা (১০টি শর্টকাট)'}
+                      </h4>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {lang === 'en'
+                          ? 'Complete hotkey directory for fast live IVAC slot drops — automatically ignored while typing inside inputs.'
+                          : 'স্লট ছাড়ার ব্যস্ত সময়ে দ্রুত কাজের সম্পূর্ণ শর্টকাট তালিকা — ইনপুট বক্সে টাইপ করার সময় স্বয়ংক্রিয়ভাবে বন্ধ থাকে।'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const lines =
+                        lang === 'en'
+                          ? [
+                              'Slot Master Pro — All Keyboard Shortcuts:',
+                              '• Alt + S : Start / Pause selected profiles',
+                              '• Alt + T : Toggle Turbo (0.7s) / Balanced speed',
+                              '• Alt + M : Quick Mute / Unmute sound & Stop Emergency Siren',
+                              '• Alt + N : Switch to Next Profile in queue',
+                              '• Alt + L : Multi Sign-In across all selected profiles',
+                              '• Alt + R : Check Live IVAC Date Server immediately',
+                              '• Alt + 1 : Switch to Detailed Cards View',
+                              '• Alt + 2 : Switch to Live Status Grid View',
+                              '• Alt + 3 : Switch to Split Console View (Runners + OTP)',
+                              '• Enter (in OTP box) : Push OTP & Auto Sign-In immediately',
+                            ]
+                          : [
+                              'Slot Master Pro — সকল কীবোর্ড শর্টকাট লিস্ট:',
+                              '• Alt + S : নির্বাচিত প্রোফাইল স্টার্ট / পজ',
+                              '• Alt + T : টার্বো (০.৭সে.) ও ব্যালেন্সড স্পিড পরিবর্তন',
+                              '• Alt + M : দ্রুত সাউন্ড মিউট/আনমিউট ও সাইরেন বন্ধ',
+                              '• Alt + N : দ্রুত পরের প্রোফাইলে যান',
+                              '• Alt + L : নির্বাচিত সব প্রোফাইলে একসাথে মাল্টি সাইন-ইন হিট',
+                              '• Alt + R : লাইভ IVAC ডেট সার্ভার তাৎক্ষণিক চেক',
+                              '• Alt + 1 : কার্ড ভিউ মোড চালু',
+                              '• Alt + 2 : লাইভ স্ট্যাটাস গ্রিড মোড চালু',
+                              '• Alt + 3 : স্প্লিট কনসোল মোড (রানার + লাইভ OTP)',
+                              '• Enter (OTP বক্সে) : OTP পাঠিয়ে সাথে সাথে অটো সাইন-ইন',
+                            ];
+                      void copyWithFeedback(lines.join('\n'), 'admin-shortcuts-list');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/10 hover:bg-violet-500/20 px-3 py-1.5 text-xs font-bold text-violet-700 dark:text-violet-300 cursor-pointer whitespace-nowrap"
+                  >
+                    {copiedId === 'admin-shortcuts-list' ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    <span>
+                      {copiedId === 'admin-shortcuts-list'
+                        ? lang === 'en'
+                          ? 'Copied!'
+                          : 'কপি হয়েছে!'
+                        : lang === 'en'
+                        ? 'Copy Full List'
+                        : 'সম্পূর্ণ তালিকা কপি'}
+                    </span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {[
+                    {
+                      keys: 'Alt + S',
+                      catEn: 'Runner',
+                      catBn: 'রানার',
+                      titleEn: 'Start / Pause Selected',
+                      titleBn: 'নির্বাচিত প্রোফাইল স্টার্ট / পজ',
+                      descEn: 'Starts all selected profiles, or pauses them if any selected profile is running.',
+                      descBn: 'নির্বাচিত সব প্রোফাইল চালু করে অথবা চালু থাকলে পজ করে।',
+                    },
+                    {
+                      keys: 'Alt + T',
+                      catEn: 'Speed',
+                      catBn: 'স্পিড',
+                      titleEn: 'Turbo (0.7s) ↔ Balanced',
+                      titleBn: 'টার্বো (০.৭সে.) ↔ ব্যালেন্সড',
+                      descEn: 'Instantly toggles high-speed Turbo 0.7s mode and Balanced 1.5s retry preset.',
+                      descBn: 'এক চাপে দ্রুতগতির টার্বো (০.৭সে.) ও ব্যালেন্সড মোড বদলান।',
+                    },
+                    {
+                      keys: 'Alt + M',
+                      catEn: 'Audio',
+                      catBn: 'সাউন্ড',
+                      titleEn: 'Mute Sound & Stop Siren',
+                      titleBn: 'সাউন্ড মিউট ও সাইরেন বন্ধ',
+                      descEn: 'Quickly mutes/unmutes all alert audio and silences the slot-found emergency siren.',
+                      descBn: 'সব অ্যালার্ট সাউন্ড মিউট/আনমিউট করে এবং সাইরেন বন্ধ করে।',
+                    },
+                    {
+                      keys: 'Alt + N',
+                      catEn: 'Profile',
+                      catBn: 'প্রোফাইল',
+                      titleEn: 'Switch to Next Profile',
+                      titleBn: 'পরের প্রোফাইলে যান',
+                      descEn: 'Cycles immediately to the next profile in your active queue.',
+                      descBn: 'কিউতে থাকা পরবর্তী প্রোফাইলে সাথে সাথে সুইচ করে।',
+                    },
+                    {
+                      keys: 'Alt + L',
+                      catEn: 'Sign-In',
+                      catBn: 'সাইন-ইন',
+                      titleEn: 'Multi Sign-In Hit',
+                      titleBn: 'মাল্টি সাইন-ইন হিট',
+                      descEn: 'Triggers simultaneous live IVAC Sign-In across all selected profiles.',
+                      descBn: 'নির্বাচিত সব প্রোফাইলের লাইভ ট্যাবে একসাথে সাইন-ইন হিট করে।',
+                    },
+                    {
+                      keys: 'Alt + R',
+                      catEn: 'Server',
+                      catBn: 'সার্ভার',
+                      titleEn: 'Check Live Date Server',
+                      titleBn: 'লাইভ ডেট সার্ভার চেক',
+                      descEn: 'Probes the live IVAC date server immediately for open slots.',
+                      descBn: 'তাৎক্ষণিকভাবে লাইভ IVAC ডেট সার্ভার স্ট্যাটাস চেক করে।',
+                    },
+                    {
+                      keys: 'Alt + 1',
+                      catEn: 'View',
+                      catBn: 'ভিউ',
+                      titleEn: 'Detailed Cards View',
+                      titleBn: 'বিস্তারিত কার্ড ভিউ',
+                      descEn: 'Switches Run Console layout to full profile runner cards.',
+                      descBn: 'রান কনসোলকে বিস্তারিত প্রোফাইল কার্ড ভিউতে নেয়।',
+                    },
+                    {
+                      keys: 'Alt + 2',
+                      catEn: 'View',
+                      catBn: 'ভিউ',
+                      titleEn: 'Live Status Grid View',
+                      titleBn: 'লাইভ স্ট্যাটাস গ্রিড',
+                      descEn: 'Switches Run Console to the compact tabular status matrix & tab launcher.',
+                      descBn: 'সব প্রোফাইলের কম্প্যাক্ট টেবিল স্ট্যাটাস গ্রিড চালু করে।',
+                    },
+                    {
+                      keys: 'Alt + 3',
+                      catEn: 'View',
+                      catBn: 'ভিউ',
+                      titleEn: 'Split Console View',
+                      titleBn: 'স্প্লিট কনসোল ভিউ',
+                      descEn: 'Opens side-by-side Split Console with Active Runners & Live OTP hub.',
+                      descBn: 'পাশাপাশি সক্রিয় রানার ও লাইভ OTP স্প্লিট কনসোল দেখায়।',
+                    },
+                    {
+                      keys: 'Enter',
+                      catEn: 'OTP Box',
+                      catBn: 'OTP বক্স',
+                      titleEn: 'Push OTP & Auto Sign-In',
+                      titleBn: 'OTP পাঠিয়ে অটো সাইন-ইন',
+                      descEn: 'Press Enter inside any profile OTP field (4+ digits) to push & sign in live.',
+                      descBn: 'প্রোফাইলের OTP বক্সে ৪+ সংখ্যা লিখে Enter চাপলে সাথে সাথে সাইন-ইন হয়।',
+                    },
+                  ].map((sc) => (
+                    <div
+                      key={sc.keys}
+                      className="flex items-start justify-between gap-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#08101C] px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                            {lang === 'en' ? sc.titleEn : sc.titleBn}
+                          </span>
+                          <span className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-1.5 py-0.5 text-[9.5px] font-semibold text-slate-600 dark:text-slate-300 leading-none">
+                            {lang === 'en' ? sc.catEn : sc.catBn}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-snug">
+                          {lang === 'en' ? sc.descEn : sc.descBn}
+                        </p>
+                      </div>
+                      <kbd className="shrink-0 rounded-md border border-violet-500/40 bg-violet-500/10 px-2.5 py-1 font-mono text-[11px] font-bold text-violet-700 dark:text-violet-300 whitespace-nowrap">
+                        {sc.keys}
+                      </kbd>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
           )}
           </div>
         </section>

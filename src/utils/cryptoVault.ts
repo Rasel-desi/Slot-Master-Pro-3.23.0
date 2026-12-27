@@ -130,6 +130,22 @@ export async function unlockEncryptedVault(passphrase: string): Promise<VaultCre
   return JSON.parse(dec.decode(decrypted)) as VaultCredential[];
 }
 
+export function restoreRawEncryptedVaultBlob(blob: {
+  salt: string;
+  iv: string;
+  ciphertext: string;
+  updatedAt?: string;
+}): EncryptedVaultBlob {
+  const clean: EncryptedVaultBlob = {
+    salt: blob.salt,
+    iv: blob.iv,
+    ciphertext: blob.ciphertext,
+    updatedAt: blob.updatedAt || new Date().toISOString(),
+  };
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(clean));
+  return clean;
+}
+
 export function clearEncryptedVault(): void {
   localStorage.removeItem(STORAGE_KEY);
 }

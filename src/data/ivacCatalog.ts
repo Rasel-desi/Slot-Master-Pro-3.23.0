@@ -1,4 +1,4 @@
-import type {PaymentProvider, ProfileSettings, WebfileSlot} from '../types';
+import type {PaymentProvider, ProfileSettings, WebfileSlot} from '../types.ts';
 
 export interface IvacCenter {
   id: string;

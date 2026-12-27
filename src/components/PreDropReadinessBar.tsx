@@ -12,6 +12,7 @@ import {
 import {useMemo} from 'react';
 import type {Language, ProfileSettings, VaultCredential} from '../types';
 import {analyzeProfileCookies} from '../utils/cookieHealth';
+import {normalizeDateToIso} from '../utils/pdfExtractor';
 
 export interface ProfileReadinessItem {
   profile: ProfileSettings;
@@ -19,7 +20,201 @@ export interface ProfileReadinessItem {
   warnings: {key: string; en: string; bn: string}[];
   cookieStatus: 'missing' | 'fresh' | 'expiring_soon' | 'expired';
   cookieLabel: string;
+  pdfAgeStatus: 'none' | 'ok' | 'aging' | 'expired';
+  oldestPdfAgeDays: number | null;
   isFullyReady: boolean;
+}
+
+export function getPdfSlotAgeDays(
+  uploadedAt: string | null | undefined,
+  extractedAt: string | null | undefined,
+  nowMs: number
+): number | null {
+  const raw = uploadedAt || extractedAt;
+  if (!raw) return null;
+  const ts = Date.parse(raw);
+  if (Number.isNaN(ts) || ts <= 0) return null;
+  return Math.max(0, Math.floor((nowMs - ts) / (24 * 60 * 60 * 1000)));
+}
+
+export interface DuplicateIdentifierConflict {
+  kind: 'passport' | 'bgdr';
+  value: string;
+  otherProfileId: string;
+  otherProfileLabel: string;
+}
+
+export function findDuplicateProfileIdentifiers(
+  profiles: ProfileSettings[]
+): Record<string, DuplicateIdentifierConflict[]> {
+  const real = profiles.filter((p) => !p.isDemo);
+  const bgdrOwners = new Map<string, {id: string; label: string}[]>();
+  const passportOwners = new Map<string, {id: string; label: string}[]>();
+
+  const register = (
+    map: Map<string, {id: string; label: string}[]>,
+    rawVal: string | null | undefined,
+    p: ProfileSettings
+  ) => {
+    const norm = String(rawVal || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '');
+    if (norm.length < 5) return;
+    const list = map.get(norm) || [];
+    if (!list.some((item) => item.id === p.id)) {
+      list.push({id: p.id, label: p.label});
+      map.set(norm, list);
+    }
+  };
+
+  for (const p of real) {
+    register(bgdrOwners, p.extractedApplicant?.bgdrNo, p);
+    register(passportOwners, p.extractedApplicant?.passportNo, p);
+    for (const slot of p.webfiles || []) {
+      register(bgdrOwners, slot.extractedApplicant?.bgdrNo, p);
+      register(passportOwners, slot.extractedApplicant?.passportNo, p);
+    }
+  }
+
+  const conflicts: Record<string, DuplicateIdentifierConflict[]> = {};
+  const addConflicts = (
+    map: Map<string, {id: string; label: string}[]>,
+    kind: 'passport' | 'bgdr'
+  ) => {
+    for (const [val, owners] of map.entries()) {
+      if (owners.length < 2) continue;
+      for (const owner of owners) {
+        const others = owners.filter((o) => o.id !== owner.id);
+        for (const other of others) {
+          if (!conflicts[owner.id]) conflicts[owner.id] = [];
+          conflicts[owner.id].push({
+            kind,
+            value: val,
+            otherProfileId: other.id,
+            otherProfileLabel: other.label,
+          });
+        }
+      }
+    }
+  };
+
+  addConflicts(bgdrOwners, 'bgdr');
+  addConflicts(passportOwners, 'passport');
+  return conflicts;
+}
+
+export interface ProfileIdentityMismatch {
+  field: 'dob' | 'passport';
+  profileValue: string;
+  pdfValue: string;
+  reasonEn: string;
+  reasonBn: string;
+  canAutoSyncFromPdf: boolean;
+}
+
+export function findProfileIdentityMismatches(
+  profile: ProfileSettings
+): ProfileIdentityMismatch[] {
+  if (profile.isDemo) return [];
+  const mainSlot = profile.webfiles?.[0];
+  const hasMainPdf = Boolean(mainSlot?.fileName || mainSlot?.fileId);
+  const mainApplicant =
+    mainSlot?.extractedApplicant ||
+    (profile.extractedApplicant?.sourceSlotIndex === 0
+      ? profile.extractedApplicant
+      : profile.extractedApplicant);
+
+  if (!hasMainPdf || !mainApplicant) return [];
+
+  const mismatches: ProfileIdentityMismatch[] = [];
+
+  // 1. Date of Birth cross-check against Main PDF
+  const rawProfDob = (profile.dateOfBirth || '').trim();
+  const rawPdfDob = (mainApplicant.dateOfBirth || '').trim();
+  const profDob = normalizeDateToIso(rawProfDob);
+  const pdfDob = normalizeDateToIso(rawPdfDob);
+
+  if (pdfDob) {
+    if (!profDob) {
+      mismatches.push({
+        field: 'dob',
+        profileValue: rawProfDob || '—',
+        pdfValue: pdfDob,
+        reasonEn: `Profile Date of Birth is missing/invalid while PDF #1 shows ${pdfDob}.`,
+        reasonBn: `প্রোফাইলের জন্মতারিখ খালি বা ভুল, কিন্তু PDF #1-এ ${pdfDob} আছে।`,
+        canAutoSyncFromPdf: true,
+      });
+    } else if (profDob !== pdfDob) {
+      mismatches.push({
+        field: 'dob',
+        profileValue: profDob,
+        pdfValue: pdfDob,
+        reasonEn: `Date of Birth mismatch: Profile has ${profDob} vs PDF #1 has ${pdfDob}.`,
+        reasonBn: `জন্মতারিখ গরমিল: প্রোফাইলে ${profDob} কিন্তু PDF #1-এ ${pdfDob}।`,
+        canAutoSyncFromPdf: true,
+      });
+    }
+  } else if (rawProfDob && !profDob) {
+    mismatches.push({
+      field: 'dob',
+      profileValue: rawProfDob,
+      pdfValue: '—',
+      reasonEn: `Invalid Date of Birth format (${rawProfDob}). Use YYYY-MM-DD.`,
+      reasonBn: `জন্মতারিখের ফরম্যাট সঠিক নয় (${rawProfDob})। YYYY-MM-DD দিন।`,
+      canAutoSyncFromPdf: false,
+    });
+  }
+
+  // 2. Passport format & cross-check against profile note / PDF
+  const pdfPassport = String(mainApplicant.passportNo || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+  const notePassMatch = (profile.portalUserNote || '').match(
+    /passport\s*[:#\-]?\s*([A-Za-z0-9]{4,20})/i
+  );
+  const notePassport = notePassMatch ? notePassMatch[1].toUpperCase() : '';
+
+  if (pdfPassport && !/^[A-Z0-9]{6,15}$/.test(pdfPassport)) {
+    mismatches.push({
+      field: 'passport',
+      profileValue: notePassport || '—',
+      pdfValue: pdfPassport,
+      reasonEn: `PDF #1 passport number "${pdfPassport}" looks invalid (expected 6–15 alphanumeric characters).`,
+      reasonBn: `PDF #1-এর পাসপোর্ট নম্বর "${pdfPassport}" সঠিক নয় (৬–১৫ অক্ষরের হতে হবে)।`,
+      canAutoSyncFromPdf: false,
+    });
+  } else if (pdfPassport && notePassport && notePassport !== pdfPassport) {
+    mismatches.push({
+      field: 'passport',
+      profileValue: notePassport,
+      pdfValue: pdfPassport,
+      reasonEn: `Passport mismatch: Profile note has ${notePassport} vs PDF #1 has ${pdfPassport}.`,
+      reasonBn: `পাসপোর্ট গরমিল: প্রোফাইলে ${notePassport} কিন্তু PDF #1-এ ${pdfPassport}।`,
+      canAutoSyncFromPdf: true,
+    });
+  }
+
+  // Also check additional slots for malformed passport numbers
+  for (const slot of (profile.webfiles || []).slice(1)) {
+    const extraPass = String(slot.extractedApplicant?.passportNo || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '');
+    if (extraPass && !/^[A-Z0-9]{6,15}$/.test(extraPass)) {
+      mismatches.push({
+        field: 'passport',
+        profileValue: `PDF #${slot.slotIndex + 1}`,
+        pdfValue: extraPass,
+        reasonEn: `PDF #${slot.slotIndex + 1} passport "${extraPass}" is malformed.`,
+        reasonBn: `PDF #${slot.slotIndex + 1}-এর পাসপোর্ট নম্বর "${extraPass}" সঠিক নয়।`,
+        canAutoSyncFromPdf: false,
+      });
+    }
+  }
+
+  return mismatches;
 }
 
 export function evaluateProfilesReadiness(
@@ -34,20 +229,76 @@ export function evaluateProfilesReadiness(
   readyCount: number;
   criticalIssueCount: number;
   cookieWarningCount: number;
+  pdfAgeAlertCount: number;
+  duplicateCount: number;
+  mismatchCount: number;
 } {
   const realSelected = profiles.filter(
     (p) => !p.isDemo && selectedProfileIds.includes(p.id)
   );
   const targets =
     realSelected.length > 0 ? realSelected : profiles.filter((p) => !p.isDemo);
+  const duplicateMap = findDuplicateProfileIdentifiers(profiles);
 
   const items: ProfileReadinessItem[] = targets.map((p) => {
     const missingCritical: {key: string; en: string; bn: string}[] = [];
     const warnings: {key: string; en: string; bn: string}[] = [];
 
+    const uploadedSlots = (p.webfiles || []).filter((w) => Boolean(w.fileName || w.fileId));
     const hasMainPdf = Boolean(p.webfiles?.[0]?.fileName || p.webfiles?.[0]?.fileId);
     if (!hasMainPdf) {
       missingCritical.push({key: 'pdf', en: 'Main PDF', bn: 'মেইন PDF নেই'});
+    }
+
+    // IVAC 30-day Webfile PDF age rule check (IVAC rejects PDFs older than 30 days)
+    let oldestPdfAgeDays: number | null = null;
+    let pdfAgeStatus: ProfileReadinessItem['pdfAgeStatus'] = uploadedSlots.length > 0 ? 'ok' : 'none';
+    for (const slot of uploadedSlots) {
+      const ageDays = getPdfSlotAgeDays(
+        slot.uploadedAt,
+        slot.extractedApplicant?.extractedAt || p.extractedApplicant?.extractedAt,
+        nowMs
+      );
+      if (ageDays === null) continue;
+      if (oldestPdfAgeDays === null || ageDays > oldestPdfAgeDays) {
+        oldestPdfAgeDays = ageDays;
+      }
+      if (ageDays > 30) {
+        pdfAgeStatus = 'expired';
+        missingCritical.push({
+          key: `pdf_age_${slot.slotIndex}`,
+          en: `PDF #${slot.slotIndex + 1} is ${ageDays}d old (>30d limit)`,
+          bn: `PDF #${slot.slotIndex + 1} ${ageDays} দিন পুরোনো (৩০ দিন পার)`,
+        });
+      } else if (ageDays >= 25) {
+        if (pdfAgeStatus !== 'expired') pdfAgeStatus = 'aging';
+        warnings.push({
+          key: `pdf_age_${slot.slotIndex}`,
+          en: `PDF #${slot.slotIndex + 1} is ${ageDays}d old (30d limit)`,
+          bn: `PDF #${slot.slotIndex + 1} ${ageDays} দিন পুরোনো (৩০ দিন সীমা)`,
+        });
+      }
+    }
+
+    // Applicant data completeness validation (BGDR, Passport, Email, Phone, Password, Dates)
+    const hasBgdr = Boolean(
+      p.extractedApplicant?.bgdrNo?.trim() ||
+        p.webfiles?.[0]?.extractedApplicant?.bgdrNo?.trim() ||
+        /bgd[a-z0-9]{6,}/i.test(p.portalUserNote || '')
+    );
+    const hasPassport = Boolean(
+      p.extractedApplicant?.passportNo?.trim() ||
+        p.webfiles?.[0]?.extractedApplicant?.passportNo?.trim() ||
+        /passport/i.test(p.portalUserNote || '')
+    );
+    if (hasMainPdf && !hasBgdr) {
+      warnings.push({key: 'bgdr', en: 'BGDR not detected', bn: 'BGDR পাওয়া যায়নি'});
+    }
+    if (hasMainPdf && !hasPassport) {
+      warnings.push({key: 'passport', en: 'Passport missing', bn: 'পাসপোর্ট নেই'});
+    }
+    if (!p.email?.trim()) {
+      warnings.push({key: 'email', en: 'No email', bn: 'ইমেইল নেই'});
     }
     if (!p.phone?.trim()) {
       missingCritical.push({key: 'phone', en: 'Mobile', bn: 'মোবাইল নেই'});
@@ -79,12 +330,44 @@ export function evaluateProfilesReadiness(
       warnings.push({key: 'cookie', en: 'No session cookie', bn: 'সেশন কুকি নেই'});
     }
 
+    // Duplicate BGDR / Passport Guard across profiles
+    const dups = duplicateMap[p.id] || [];
+    if (dups.length > 0) {
+      const first = dups[0];
+      missingCritical.push({
+        key: `dup_${first.kind}`,
+        en: `Duplicate ${first.kind.toUpperCase()} (${first.value}) with "${first.otherProfileLabel}"`,
+        bn: `"${first.otherProfileLabel}"-এর সাথে একই ${
+          first.kind === 'passport' ? 'পাসপোর্ট' : 'BGDR'
+        } (${first.value})`,
+      });
+    }
+
+    // Pre-upload Passport & Date-of-Birth Mismatch Blocker
+    const identityMismatches = findProfileIdentityMismatches(p);
+    for (let idx = 0; idx < identityMismatches.length; idx++) {
+      const mm = identityMismatches[idx];
+      missingCritical.push({
+        key: `mismatch_${mm.field}_${idx}`,
+        en:
+          mm.field === 'dob'
+            ? `DOB Mismatch (${mm.profileValue} ≠ ${mm.pdfValue})`
+            : `Passport Mismatch (${mm.profileValue} ≠ ${mm.pdfValue})`,
+        bn:
+          mm.field === 'dob'
+            ? `জন্মতারিখ গরমিল (${mm.profileValue} ≠ ${mm.pdfValue})`
+            : `পাসপোর্ট গরমিল (${mm.profileValue} ≠ ${mm.pdfValue})`,
+      });
+    }
+
     return {
       profile: p,
       missingCritical,
       warnings,
       cookieStatus: cookieHealth.status,
       cookieLabel: lang === 'en' ? cookieHealth.labelEn : cookieHealth.labelBn,
+      pdfAgeStatus,
+      oldestPdfAgeDays,
       isFullyReady: missingCritical.length === 0,
     };
   });
@@ -96,6 +379,11 @@ export function evaluateProfilesReadiness(
     cookieWarningCount: items.filter(
       (i) => i.cookieStatus === 'expired' || i.cookieStatus === 'expiring_soon'
     ).length,
+    pdfAgeAlertCount: items.filter(
+      (i) => i.pdfAgeStatus === 'expired' || i.pdfAgeStatus === 'aging'
+    ).length,
+    duplicateCount: items.filter((i) => (duplicateMap[i.profile.id] || []).length > 0).length,
+    mismatchCount: items.filter((i) => findProfileIdentityMismatches(i.profile).length > 0).length,
   };
 }
 
@@ -183,6 +471,22 @@ export function PreDropReadinessBar({
               {lang === 'en'
                 ? `${report.criticalIssueCount} missing required details`
                 : `${report.criticalIssueCount}টি প্রোফাইলে জরুরি তথ্য বাকি`}
+            </span>
+          )}
+          {report.pdfAgeAlertCount > 0 && (
+            <span className="font-semibold text-rose-700 dark:text-rose-300">
+              ·{' '}
+              {lang === 'en'
+                ? `${report.pdfAgeAlertCount} PDF near/over 30d limit`
+                : `${report.pdfAgeAlertCount}টি PDF ৩০ দিন সীমায়`}
+            </span>
+          )}
+          {report.mismatchCount > 0 && (
+            <span className="font-semibold text-rose-700 dark:text-rose-300">
+              ·{' '}
+              {lang === 'en'
+                ? `${report.mismatchCount} Passport/DOB mismatch`
+                : `${report.mismatchCount}টি পাসপোর্ট/জন্মতারিখ গরমিল`}
             </span>
           )}
           {report.cookieWarningCount > 0 && (
@@ -278,6 +582,35 @@ export function PreDropReadinessBar({
                   {lang === 'en' ? 'Cookie: ' : 'কুকি: '}
                   {item.cookieLabel}
                 </span>
+
+                {item.oldestPdfAgeDays !== null && (
+                  <>
+                    <span className="text-[11px] text-slate-400" aria-hidden="true">
+                      /
+                    </span>
+                    <span
+                      className={`text-[11px] font-mono tabular-nums ${
+                        item.pdfAgeStatus === 'expired'
+                          ? 'text-rose-700 dark:text-rose-300 font-bold'
+                          : item.pdfAgeStatus === 'aging'
+                          ? 'text-amber-700 dark:text-amber-300 font-semibold'
+                          : 'text-emerald-700 dark:text-emerald-400'
+                      }`}
+                    >
+                      {lang === 'en'
+                        ? `PDF Age: ${item.oldestPdfAgeDays}d/30d`
+                        : `PDF বয়স: ${item.oldestPdfAgeDays}/৩০ দিন`}
+                    </span>
+                  </>
+                )}
+
+                {item.warnings
+                  .filter((w) => w.key === 'bgdr' || w.key === 'passport' || w.key === 'email')
+                  .map((w) => (
+                    <span key={w.key} className="text-[11px] text-amber-700 dark:text-amber-300">
+                      · {lang === 'en' ? w.en : w.bn}
+                    </span>
+                  ))}
 
                 {!vaultUnlocked ? (
                   <span className="text-[11px] text-amber-700 dark:text-amber-300">

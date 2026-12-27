@@ -23,6 +23,34 @@ export type AutomationStage =
 
 export type PaymentProvider = 'bkash' | 'nagad' | 'rocket' | 'upay' | 'card';
 
+export type ProfilePriorityTag = 'normal' | 'urgent' | 'medical' | 'family' | 'tourist';
+
+export type LiveIvacTabStage =
+  | 'signin'
+  | 'otp'
+  | 'notice'
+  | 'landing'
+  | 'pdf_upload'
+  | 'form_fill'
+  | 'captcha'
+  | 'slot_check'
+  | 'payment'
+  | 'error_recovery';
+
+export interface LiveTabStageInfo {
+  tabId: number;
+  profileId: string;
+  profileLabel: string;
+  stage: LiveIvacTabStage;
+  url: string;
+  hostname: string;
+  hint: string;
+  captchaActive?: boolean;
+  errorCode?: string;
+  retryCount?: number;
+  updatedAt: number;
+}
+
 export interface WebfileSlot {
   slotIndex: number; // 0..3
   fileId: string | null;
@@ -54,6 +82,39 @@ export interface ApplicantPdfDetails {
   extractedAt: string;
 }
 
+export interface SlotDropHistoryEntry {
+  id: string;
+  timestamp: number; // epoch ms
+  missionId: string;
+  missionName: string;
+  centerId: string;
+  centerName: string;
+  visaCategory: string;
+  datesCount: number;
+  sampleDate: string;
+  source: 'live_tab' | 'server_probe' | 'manual';
+}
+
+export interface AndroidDeviceHeartbeat {
+  pairingCode: string;
+  deviceName: string;
+  simPhone: string;
+  batteryLevel: number | null;
+  lastSeenMs: number;
+  online: boolean;
+}
+
+export interface LiveSessionLogoutAlert {
+  id: string;
+  active: boolean;
+  tabId: number;
+  profileId: string;
+  profileLabel: string;
+  url: string;
+  reason?: string;
+  ts: number;
+}
+
 export interface PaymentSlipRecord {
   refId: string;
   date: string;
@@ -67,12 +128,17 @@ export interface PaymentSlipRecord {
   passportNo?: string;
   mobileNo?: string;
   email?: string;
+  serviceFeeBdt?: number;
+  paidAmountBdt?: number;
+  billingNote?: string;
+  operatorName?: string;
   confirmedAt: string; // ISO string
 }
 
 export interface ProfileSettings {
   id: string;
   isDemo?: boolean;
+  priorityTag?: ProfilePriorityTag;
   label: string;
   applicantName: string;
   dateOfBirth?: string;
@@ -94,6 +160,13 @@ export interface ProfileSettings {
   paymentProvider: PaymentProvider;
   vaultCredentialId: string | null;
   androidPairingCode: string;
+  simPhone?: string;
+  serviceFeeBdt?: number;
+  paidAmountBdt?: number;
+  billingNote?: string;
+  assignedOperator?: string;
+  smartDateRotation?: boolean;
+  autoFailoverOnBlock?: boolean;
   cookieString: string;
   cookieFormat: 'json' | 'header' | 'netscape';
   cookieUpdatedAt: string | null;
@@ -165,7 +238,7 @@ export interface WebhookConfig {
 }
 
 export interface BookingNotificationPayload {
-  eventType: 'slot_found' | 'booking_confirmed' | 'test';
+  eventType: 'slot_found' | 'booking_confirmed' | 'otp_delayed' | 'test';
   profileLabel: string;
   applicantName?: string;
   missionName?: string;
@@ -220,6 +293,7 @@ export interface AndroidOtpEvent {
   rawSms: string;
   otpCode: string;
   kind: 'login' | 'payment';
+  simPhone?: string;
   receivedAt: string;
 }
 

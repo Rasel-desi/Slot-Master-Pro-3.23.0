@@ -38,31 +38,50 @@ import {
   Copy,
   Check,
   Keyboard,
+  Printer,
+  AlertTriangle,
+  Radio,
+  X,
+  Focus,
+  Minimize2,
+  Clock,
+  LogOut,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
 import {useMemo, useState} from 'react';
 import {AnimatePresence, motion} from 'motion/react';
 import {COPY} from '../data/i18n';
 import {IVAC_MISSIONS, PAYMENT_PROVIDERS} from '../data/ivacCatalog';
 import {matchProfileFieldsFromApplicant} from '../utils/pdfExtractor';
-import {isChromeExtension} from '../utils/extRuntime';
+import {isChromeExtension, type ExtLiveCaptchaAlert} from '../utils/extRuntime';
+import {AgencyFinanceDashboard} from './AgencyFinanceDashboard';
+import {BookingHistoryCard, printBookingReceiptIframe} from './BookingHistoryCard';
 import {DateDemoChecker} from './DateDemoChecker';
 import {PreDropReadinessBar, evaluateProfilesReadiness} from './PreDropReadinessBar';
 import {ProfileOtpTimerBar} from './ProfileOtpTimerBar';
 import {ProfileStatusMatrix} from './ProfileStatusMatrix';
 import {ScheduleTimerBar} from './ScheduleTimerBar';
+import {SlotDropHistoryChart} from './SlotDropHistoryChart';
 import {SmartRetryBar} from './SmartRetryBar';
 import {SplitConsoleDock} from './SplitConsoleDock';
 import type {
+  AndroidDeviceHeartbeat,
   AutomationStage,
   ConsoleViewMode,
   DateServerSyncStatus,
   Language,
+  LiveIvacTabStage,
   LiveOtpTimerState,
+  LiveSessionLogoutAlert,
+  LiveTabStageInfo,
   LogEntry,
+  PaymentSlipRecord,
   ProfileSettings,
   RetryPresetId,
   RoundRobinState,
   ScheduleConfig,
+  SlotDropHistoryEntry,
   SmartRetryConfig,
   VaultCredential,
 } from '../types';
@@ -131,6 +150,36 @@ interface RunConsoleProps {
   onOpenCookiesSettings: (profileId: string) => void;
   schedule: ScheduleConfig;
   onScheduleChange: (next: ScheduleConfig) => void;
+  audioEnabled: boolean;
+  onToggleAudioMute: () => void;
+  bookingHistory: PaymentSlipRecord[];
+  onUpdateBookingRecord?: (refId: string, patch: Partial<PaymentSlipRecord>) => void;
+  onDeleteBookingRecord: (refId: string) => void;
+  onClearBookingHistory: () => void;
+  liveTabStages?: LiveTabStageInfo[];
+  liveCaptchaAlert?: ExtLiveCaptchaAlert | null;
+  liveSessionLogoutAlert?: LiveSessionLogoutAlert | null;
+  onFocusLiveTab?: (tabId: number) => void;
+  onDismissCaptchaAlert?: () => void;
+  onDismissSessionLogoutAlert?: () => void;
+  dropFocusMode?: boolean;
+  onToggleDropFocusMode?: () => void;
+  deviceHeartbeats?: AndroidDeviceHeartbeat[];
+  delayedOtpAlert?: {
+    profileId: string;
+    profileLabel: string;
+    elapsedSec: number;
+    phone?: string;
+  } | null;
+  onSendDelayedOtpTelegramAlert?: (profileId: string) => void;
+  slotDropHistory?: SlotDropHistoryEntry[];
+  onLogManualSlotOpening?: (missionName: string, centerName: string, dateCount: number) => void;
+  onClearSlotDropHistory?: () => void;
+  operators?: string[];
+  activeOperator?: string;
+  onSelectActiveOperator?: (name: string) => void;
+  onAddOperator?: (name: string) => void;
+  onRemoveOperator?: (name: string) => void;
   onLog: (level: LogEntry['level'], en: string, bn: string) => void;
 }
 
@@ -163,10 +212,12 @@ function getStageVisuals(
       cardBorder:
         'border-emerald-500/65 dark:border-emerald-400/55 bg-gradient-to-b from-emerald-50/70 via-white to-white dark:from-emerald-950/30 dark:via-[#0C1826] dark:to-[#0B1422] shadow-sm shadow-emerald-900/5 dark:shadow-black/30',
       dotColor: 'bg-emerald-500 dark:bg-emerald-400',
+      dotGlowClass: 'status-led-glow-green',
       pingColor: 'bg-emerald-400',
       badgeText: 'text-emerald-700 dark:text-emerald-300',
       barColor: 'from-emerald-500 to-green-400',
-      flashColor: 'rgba(16, 185, 129, 0.14)',
+      flashColor: 'rgba(16, 185, 129, 0.22)',
+      glowColor: 'rgba(16, 185, 129, 0.55)',
       shouldPulse: isLiveConfirmed,
     };
   }
@@ -177,11 +228,45 @@ function getStageVisuals(
       cardBorder:
         'border-amber-400/70 dark:border-amber-500/50 bg-gradient-to-b from-amber-50/65 via-white to-white dark:from-amber-950/25 dark:via-[#0D1726] dark:to-[#0B1422]',
       dotColor: 'bg-amber-500 dark:bg-amber-400',
+      dotGlowClass: 'status-led-glow-amber',
       pingColor: 'bg-amber-400',
       badgeText: 'text-amber-700 dark:text-amber-300',
       barColor: 'from-amber-400 to-orange-400',
-      flashColor: 'rgba(245, 158, 11, 0.14)',
+      flashColor: 'rgba(245, 158, 11, 0.24)',
+      glowColor: 'rgba(245, 158, 11, 0.6)',
       shouldPulse: status !== 'stopped',
+    };
+  }
+  if (status === 'paused') {
+    return {
+      group: 'paused' as const,
+      pulseClass: 'runner-pulse-paused',
+      cardBorder:
+        'border-amber-400/55 dark:border-amber-500/40 bg-gradient-to-b from-amber-50/45 via-white to-white dark:from-amber-950/20 dark:via-[#0D1726] dark:to-[#0B1422]',
+      dotColor: 'bg-amber-400 dark:bg-amber-400',
+      dotGlowClass: 'status-led-glow-amber',
+      pingColor: 'bg-amber-400',
+      badgeText: 'text-amber-700 dark:text-amber-300',
+      barColor: 'from-amber-400 to-amber-300',
+      flashColor: 'rgba(245, 158, 11, 0.18)',
+      glowColor: 'rgba(245, 158, 11, 0.45)',
+      shouldPulse: true,
+    };
+  }
+  if (status === 'stopped') {
+    return {
+      group: 'stopped' as const,
+      pulseClass: '',
+      cardBorder:
+        'border-rose-400/45 dark:border-rose-500/35 bg-gradient-to-b from-rose-50/40 via-white to-white dark:from-rose-950/18 dark:via-[#0C1524] dark:to-[#0B1422]',
+      dotColor: 'bg-rose-500 dark:bg-rose-400',
+      dotGlowClass: 'status-led-glow-rose',
+      pingColor: 'bg-rose-400',
+      badgeText: 'text-rose-700 dark:text-rose-300',
+      barColor: 'from-rose-500 to-rose-400',
+      flashColor: 'rgba(244, 63, 94, 0.18)',
+      glowColor: 'rgba(244, 63, 94, 0.45)',
+      shouldPulse: false,
     };
   }
   if (isSlot) {
@@ -191,10 +276,12 @@ function getStageVisuals(
       cardBorder:
         'border-teal-400/70 dark:border-teal-500/50 bg-gradient-to-b from-teal-50/60 via-white to-white dark:from-teal-950/25 dark:via-[#0C1826] dark:to-[#0B1422]',
       dotColor: 'bg-teal-500 dark:bg-teal-400',
+      dotGlowClass: 'status-led-glow-teal',
       pingColor: 'bg-teal-400',
       badgeText: 'text-teal-700 dark:text-teal-300',
       barColor: 'from-teal-500 to-cyan-400',
-      flashColor: 'rgba(20, 184, 166, 0.14)',
+      flashColor: 'rgba(20, 184, 166, 0.22)',
+      glowColor: 'rgba(20, 184, 166, 0.58)',
       shouldPulse: status === 'running',
     };
   }
@@ -205,10 +292,12 @@ function getStageVisuals(
       cardBorder:
         'border-sky-400/65 dark:border-sky-500/45 bg-gradient-to-b from-sky-50/60 via-white to-white dark:from-sky-950/25 dark:via-[#0C1726] dark:to-[#0B1422]',
       dotColor: 'bg-sky-500 dark:bg-sky-400',
+      dotGlowClass: 'status-led-glow-sky',
       pingColor: 'bg-sky-400',
       badgeText: 'text-sky-700 dark:text-sky-300',
       barColor: 'from-sky-500 to-blue-400',
-      flashColor: 'rgba(56, 189, 248, 0.14)',
+      flashColor: 'rgba(56, 189, 248, 0.22)',
+      glowColor: 'rgba(56, 189, 248, 0.55)',
       shouldPulse: status === 'running',
     };
   }
@@ -218,10 +307,12 @@ function getStageVisuals(
     cardBorder:
       'border-slate-200/90 dark:border-slate-800/90 bg-white dark:bg-[#0B1422] hover:border-slate-300 dark:hover:border-slate-700 hover:bg-slate-50/60 dark:hover:bg-[#0E1A2C]',
     dotColor: 'bg-slate-400 dark:bg-slate-600',
+    dotGlowClass: '',
     pingColor: 'bg-slate-400',
     badgeText: 'text-slate-500 dark:text-slate-400',
     barColor: 'from-slate-300 to-slate-400 dark:from-slate-700 dark:to-slate-600',
-    flashColor: 'rgba(148, 163, 184, 0.06)',
+    flashColor: 'rgba(148, 163, 184, 0.08)',
+    glowColor: 'rgba(148, 163, 184, 0.25)',
     shouldPulse: false,
   };
 }
@@ -287,6 +378,31 @@ export function RunConsole({
   onOpenCookiesSettings,
   schedule,
   onScheduleChange,
+  audioEnabled,
+  onToggleAudioMute,
+  bookingHistory,
+  onUpdateBookingRecord,
+  onDeleteBookingRecord,
+  onClearBookingHistory,
+  liveTabStages = [],
+  liveCaptchaAlert = null,
+  liveSessionLogoutAlert = null,
+  onFocusLiveTab,
+  onDismissCaptchaAlert,
+  onDismissSessionLogoutAlert,
+  dropFocusMode = false,
+  onToggleDropFocusMode,
+  deviceHeartbeats = [],
+  delayedOtpAlert = null,
+  onSendDelayedOtpTelegramAlert,
+  slotDropHistory = [],
+  onLogManualSlotOpening,
+  onClearSlotDropHistory,
+  operators = ['Main Operator'],
+  activeOperator = 'Main Operator',
+  onSelectActiveOperator,
+  onAddOperator,
+  onRemoveOperator,
   onLog,
 }: RunConsoleProps) {
   const t = COPY[lang];
@@ -499,6 +615,44 @@ export function RunConsole({
                 </span>
               </span>
             )}
+            {(() => {
+              const pairedProfiles = profiles.some((p) => Boolean(p.androidPairingCode));
+              if (!pairedProfiles && deviceHeartbeats.length === 0) return null;
+              const onlinePhones = deviceHeartbeats.filter((h) => h.online);
+              return (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap tabular-nums ${
+                    onlinePhones.length > 0
+                      ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                      : 'border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/80 text-slate-500 dark:text-slate-400'
+                  }`}
+                  title={
+                    onlinePhones.length > 0
+                      ? onlinePhones
+                          .map((p) => `${p.deviceName}${p.simPhone ? ` (${p.simPhone})` : ''}`)
+                          .join(', ')
+                      : lang === 'en'
+                      ? 'No Android OTP Sender heartbeat detected in the last 45s'
+                      : 'গত ৪৫ সেকেন্ডে কোনো অ্যান্ড্রয়েড OTP ফোনের হার্টবিট পাওয়া যায়নি'
+                  }
+                >
+                  {onlinePhones.length > 0 ? (
+                    <Wifi className="h-3 w-3 text-emerald-500 shrink-0" />
+                  ) : (
+                    <WifiOff className="h-3 w-3 shrink-0" />
+                  )}
+                  <span>
+                    {onlinePhones.length > 0
+                      ? lang === 'en'
+                        ? `Phone Online (${onlinePhones.length})`
+                        : `ফোন অনলাইন (${onlinePhones.length})`
+                      : lang === 'en'
+                      ? 'Phone Offline'
+                      : 'ফোন অফলাইন'}
+                  </span>
+                </span>
+              );
+            })()}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -644,6 +798,102 @@ export function RunConsole({
 
             <button
               type="button"
+              onClick={onToggleAudioMute}
+              title={
+                lang === 'en'
+                  ? audioEnabled
+                    ? 'Mute alert sounds & siren (Alt+M)'
+                    : 'Unmute alert sounds (Alt+M)'
+                  : audioEnabled
+                  ? 'সাউন্ড ও সাইরেন মিউট করুন (Alt+M)'
+                  : 'সাউন্ড চালু করুন (Alt+M)'
+              }
+              aria-label={audioEnabled ? 'Mute alert sounds' : 'Unmute alert sounds'}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                audioEnabled
+                  ? 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  : 'border-rose-500/50 bg-rose-500/12 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20'
+              }`}
+            >
+              {audioEnabled ? (
+                <Volume2 className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span className="hidden xl:inline">
+                {audioEnabled
+                  ? lang === 'en'
+                    ? 'Sound'
+                    : 'সাউন্ড'
+                  : lang === 'en'
+                  ? 'Muted'
+                  : 'মিউট'}
+              </span>
+            </button>
+
+            {onSelectActiveOperator && operators.length > 0 && (
+              <label
+                title={
+                  lang === 'en'
+                    ? 'Active Shift Operator (stamped on confirmed bookings)'
+                    : 'সক্রিয় শিফট অপারেটর (কনফার্ম বুকিংয়ে অটো যুক্ত হবে)'
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0A1320] px-2 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
+              >
+                <User className="h-3 w-3 text-emerald-500 shrink-0" />
+                <select
+                  value={activeOperator}
+                  onChange={(e) => onSelectActiveOperator(e.target.value)}
+                  aria-label={lang === 'en' ? 'Active Operator' : 'সক্রিয় অপারেটর'}
+                  className="bg-transparent text-[11px] font-semibold text-slate-800 dark:text-slate-100 focus:outline-none cursor-pointer max-w-[110px]"
+                >
+                  {operators.map((op) => (
+                    <option
+                      key={op}
+                      value={op}
+                      className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                    >
+                      {op}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
+            {onToggleDropFocusMode && (
+              <button
+                type="button"
+                onClick={onToggleDropFocusMode}
+                title={
+                  lang === 'en'
+                    ? 'Distraction-free Drop Focus Mode (Alt+F)'
+                    : 'ব্যস্ত ড্রপের জন্য ফোকাস মোড (Alt+F)'
+                }
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                  dropFocusMode
+                    ? 'border-emerald-500 bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950 shadow-xs'
+                    : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                {dropFocusMode ? (
+                  <Minimize2 className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <Focus className="h-3.5 w-3.5 text-cyan-500 shrink-0" />
+                )}
+                <span>
+                  {dropFocusMode
+                    ? lang === 'en'
+                      ? 'Exit Focus'
+                      : 'ফোকাস বন্ধ'
+                    : lang === 'en'
+                    ? 'Focus Mode'
+                    : 'ফোকাস মোড'}
+                </span>
+              </button>
+            )}
+
+            <button
+              type="button"
               onClick={() => setShowHotkeysBar((prev) => !prev)}
               title={lang === 'en' ? 'Keyboard shortcuts' : 'কিবোর্ড শর্টকাট'}
               className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
@@ -666,12 +916,20 @@ export function RunConsole({
               {lang === 'en' ? 'Start / Pause' : 'স্টার্ট / পজ'}
             </span>
             <span>
-              <kbd className="font-mono font-bold text-slate-900 dark:text-slate-100">Alt+L</kbd>{' '}
-              {lang === 'en' ? 'Multi Sign-In' : 'মাল্টি সাইন-ইন'}
+              <kbd className="font-mono font-bold text-slate-900 dark:text-slate-100">Alt+T</kbd>{' '}
+              {lang === 'en' ? 'Turbo 0.7s / Balanced' : 'টার্বো ০.৭সে. / ব্যালেন্সড'}
             </span>
             <span>
               <kbd className="font-mono font-bold text-slate-900 dark:text-slate-100">Alt+M</kbd>{' '}
-              {lang === 'en' ? 'Stop Siren' : 'সাইরেন বন্ধ'}
+              {lang === 'en' ? 'Mute Sound & Stop Siren' : 'সাউন্ড মিউট ও সাইরেন বন্ধ'}
+            </span>
+            <span>
+              <kbd className="font-mono font-bold text-slate-900 dark:text-slate-100">Alt+N</kbd>{' '}
+              {lang === 'en' ? 'Next Profile' : 'পরের প্রোফাইল'}
+            </span>
+            <span>
+              <kbd className="font-mono font-bold text-slate-900 dark:text-slate-100">Alt+L</kbd>{' '}
+              {lang === 'en' ? 'Multi Sign-In' : 'মাল্টি সাইন-ইন'}
             </span>
             <span>
               <kbd className="font-mono font-bold text-slate-900 dark:text-slate-100">Alt+R</kbd>{' '}
@@ -681,50 +939,435 @@ export function RunConsole({
               <kbd className="font-mono font-bold text-slate-900 dark:text-slate-100">Alt+1/2/3</kbd>{' '}
               {lang === 'en' ? 'Cards / Grid / Split' : 'কার্ড / গ্রিড / স্প্লিট'}
             </span>
+            <span>
+              <kbd className="font-mono font-bold text-slate-900 dark:text-slate-100">Alt+F</kbd>{' '}
+              {lang === 'en' ? 'Drop Focus Mode' : 'ড্রপ ফোকাস মোড'}
+            </span>
           </div>
         )}
 
         {/* Cron-Style Scheduling Timer */}
-        <ScheduleTimerBar
-          lang={lang}
-          schedule={schedule}
-          selectedCount={selectedProfileIds.length}
-          totalProfiles={profiles.length}
-          onScheduleChange={onScheduleChange}
-        />
+        {!dropFocusMode && (
+          <ScheduleTimerBar
+            lang={lang}
+            schedule={schedule}
+            selectedCount={selectedProfileIds.length}
+            totalProfiles={profiles.length}
+            onScheduleChange={onScheduleChange}
+          />
+        )}
 
         {/* Smart Retry Presets & Adaptive Auto-Cooldown Bar */}
-        <SmartRetryBar
-          lang={lang}
-          config={smartRetry}
-          nowMs={otpTimerNow}
-          selectedCount={selectedProfileIds.length}
-          onSelectPreset={onSelectRetryPreset}
-          onToggleAutoCooldown={onToggleAutoCooldown}
-          onCancelCooldown={onCancelCooldown}
-        />
+        {!dropFocusMode && (
+          <SmartRetryBar
+            lang={lang}
+            config={smartRetry}
+            nowMs={otpTimerNow}
+            selectedCount={selectedProfileIds.length}
+            onSelectPreset={(preset) => {
+              onSelectRetryPreset(preset);
+              try {
+                const chromeApi = (window as unknown as {chrome?: {storage?: {local?: {set?: (v: Record<string, unknown>) => void}}}}).chrome;
+                chromeApi?.storage?.local?.set?.({turboMode: preset === 'turbo'});
+              } catch {
+                // ignore outside extension
+              }
+            }}
+            onToggleAutoCooldown={onToggleAutoCooldown}
+            onCancelCooldown={onCancelCooldown}
+          />
+        )}
+
+        {/* Turbo Quick-Switch Profile Queue Strip (1-Click Multi-Profile Switching during Peak Drops) */}
+        {profiles.length > 1 && (
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0A1320] px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-600 dark:text-slate-300 whitespace-nowrap mr-1">
+                <Zap className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+                <span>{lang === 'en' ? 'Quick Switch:' : 'দ্রুত প্রোফাইল:'}</span>
+              </span>
+              {profiles.map((p, idx) => {
+                const st = profileStates[p.id];
+                const isCurrent = p.id === activeProfile.id;
+                const isRunning = st?.status === 'running';
+                const isConfirmed = st?.stage === 'confirmed' || st?.status === 'completed';
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => onSelectProfile(p.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                      isCurrent
+                        ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0D1827] text-slate-700 dark:text-slate-300 hover:border-slate-400 dark:hover:border-slate-500'
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                        isConfirmed
+                          ? 'bg-emerald-500'
+                          : isRunning
+                          ? 'bg-sky-500 animate-pulse'
+                          : 'bg-slate-400'
+                      }`}
+                    />
+                    <span className="max-w-[115px] truncate">
+                      {idx + 1}. {p.label}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                const curIdx = profiles.findIndex((p) => p.id === activeProfile.id);
+                const nextProfile = profiles[(curIdx + 1) % profiles.length];
+                if (nextProfile) {
+                  onSelectProfile(nextProfile.id);
+                  onLog(
+                    'info',
+                    `Quick-switched active profile to "${nextProfile.label}".`,
+                    `দ্রুত প্রোফাইল পরিবর্তন হয়েছে: "${nextProfile.label}"।`
+                  );
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-2.5 py-1 text-[11px] font-bold text-sky-700 dark:text-sky-300 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className="h-3 w-3" />
+              <span>{lang === 'en' ? 'Next Profile' : 'পরের প্রোফাইল'}</span>
+            </button>
+          </div>
+        )}
 
         {/* Pre-Drop Readiness Check & Cookie Expiry Warning */}
-        <PreDropReadinessBar
-          lang={lang}
-          profiles={profiles}
-          selectedProfileIds={selectedProfileIds}
-          vaultCredentials={vaultCredentials}
-          vaultUnlocked={vaultUnlocked}
-          nowMs={otpTimerNow}
-          expanded={readinessExpanded}
-          triggeredBeforeStart={preStartWarningActive}
-          onToggleExpanded={() => setReadinessExpanded((prev) => !prev)}
-          onStartAnyway={() => {
-            setPreStartWarningActive(false);
-            setReadinessExpanded(false);
-            onStartSelected();
-          }}
-          onDismissPreStart={() => setPreStartWarningActive(false)}
-          onEditProfile={onEditProfile}
-          onOpenVault={onOpenVault}
-          onOpenCookiesSettings={onOpenCookiesSettings}
-        />
+        {(!dropFocusMode || preStartWarningActive) && (
+          <PreDropReadinessBar
+            lang={lang}
+            profiles={profiles}
+            selectedProfileIds={selectedProfileIds}
+            vaultCredentials={vaultCredentials}
+            vaultUnlocked={vaultUnlocked}
+            nowMs={otpTimerNow}
+            expanded={readinessExpanded}
+            triggeredBeforeStart={preStartWarningActive}
+            onToggleExpanded={() => setReadinessExpanded((prev) => !prev)}
+            onStartAnyway={() => {
+              setPreStartWarningActive(false);
+              setReadinessExpanded(false);
+              onStartSelected();
+            }}
+            onDismissPreStart={() => setPreStartWarningActive(false)}
+            onEditProfile={onEditProfile}
+            onOpenVault={onOpenVault}
+            onOpenCookiesSettings={onOpenCookiesSettings}
+          />
+        )}
+
+        {/* Pre-Drop Session Logout Auto-Warning Banner */}
+        {liveSessionLogoutAlert?.active && (
+          <div className="rounded-xl border-2 border-rose-500/80 bg-rose-500/12 dark:bg-rose-950/55 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-rose-600 text-white shrink-0">
+                <LogOut className="h-4 w-4" />
+              </span>
+              <div className="min-w-0">
+                <div className="text-xs font-extrabold text-rose-900 dark:text-rose-200 flex flex-wrap items-center gap-1.5">
+                  <span>
+                    {lang === 'en'
+                      ? 'IVAC Session Logged Out Before Drop!'
+                      : 'ড্রপের আগে IVAC সেশন লগআউট হয়ে গেছে!'}
+                  </span>
+                  {liveSessionLogoutAlert.profileLabel && (
+                    <span className="rounded bg-rose-500/20 px-1.5 py-0.5 font-mono text-[11px]">
+                      {liveSessionLogoutAlert.profileLabel}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-rose-800/90 dark:text-rose-300/90">
+                  {lang === 'en'
+                    ? 'The live IVAC tab returned to /signin. Re-sign-in now before slots open.'
+                    : 'লাইভ IVAC ট্যাবটি আবার /signin পেজে চলে এসেছে। স্লট ছাড়ার আগেই দ্রুত পুনরায় সাইন-ইন করুন।'}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {liveSessionLogoutAlert.profileId && (
+                <button
+                  type="button"
+                  onClick={() => onHitProfileSignIn(liveSessionLogoutAlert.profileId)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 px-3 py-1.5 text-xs font-extrabold text-white cursor-pointer"
+                >
+                  <LogIn className="h-3.5 w-3.5" />
+                  <span>{lang === 'en' ? 'Re-Sign-In Now' : 'আবার সাইন-ইন করুন'}</span>
+                </button>
+              )}
+              {liveSessionLogoutAlert.tabId > 0 && onFocusLiveTab && (
+                <button
+                  type="button"
+                  onClick={() => onFocusLiveTab(liveSessionLogoutAlert.tabId)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/50 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs font-bold text-rose-700 dark:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>{lang === 'en' ? 'Focus Tab' : 'ট্যাব দেখুন'}</span>
+                </button>
+              )}
+              {onDismissSessionLogoutAlert && (
+                <button
+                  type="button"
+                  onClick={onDismissSessionLogoutAlert}
+                  title={lang === 'en' ? 'Dismiss alert' : 'বন্ধ করুন'}
+                  className="inline-flex items-center justify-center rounded-lg border border-rose-500/45 p-1.5 text-rose-800 dark:text-rose-200 hover:bg-rose-500/20 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 45s Delayed OTP Watchdog Bar */}
+        {delayedOtpAlert && delayedOtpAlert.elapsedSec >= 45 && (
+          <div className="rounded-xl border border-amber-500/70 bg-amber-500/12 dark:bg-amber-950/45 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Clock className="h-4.5 w-4.5 text-amber-600 dark:text-amber-400 shrink-0 animate-pulse" />
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-amber-900 dark:text-amber-200 flex flex-wrap items-center gap-1.5">
+                  <span>
+                    {lang === 'en' ? 'SMS OTP Delayed' : 'SMS OTP আসতে দেরি হচ্ছে'}
+                  </span>
+                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[11px] font-extrabold tabular-nums">
+                    {delayedOtpAlert.elapsedSec}s
+                  </span>
+                  <span className="text-[11px] font-semibold">· {delayedOtpAlert.profileLabel}</span>
+                </div>
+                <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90">
+                  {lang === 'en'
+                    ? 'No SMS OTP received yet. Trigger 1-click Resend OTP or send a Telegram alert to your phone.'
+                    : 'এখনো SMS OTP আসেনি। ১-ক্লিকে Resend OTP দিন অথবা টেলিগ্রামে সতর্কবার্তা পাঠান।'}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => onResendProfileOtp(delayedOtpAlert.profileId)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 px-3 py-1.5 text-xs font-extrabold text-slate-950 cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>{lang === 'en' ? 'Resend OTP' : 'OTP রিসেন্ড'}</span>
+              </button>
+              {onSendDelayedOtpTelegramAlert && (
+                <button
+                  type="button"
+                  onClick={() => onSendDelayedOtpTelegramAlert(delayedOtpAlert.profileId)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/50 bg-sky-500/15 hover:bg-sky-500/25 px-3 py-1.5 text-xs font-bold text-sky-800 dark:text-sky-200 cursor-pointer"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  <span>{lang === 'en' ? 'Telegram Alert' : 'টেলিগ্রাম অ্যালার্ট'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Pulsing Live Captcha Auto-Pause Banner */}
+        {liveCaptchaAlert?.active && (
+          <div className="rounded-xl border-2 border-amber-500/80 bg-gradient-to-r from-amber-500/18 via-orange-500/12 to-amber-500/18 dark:from-amber-950/65 dark:via-orange-950/50 dark:to-amber-950/65 px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500 text-slate-950 animate-pulse shrink-0">
+                <AlertTriangle className="h-4.5 w-4.5" />
+              </span>
+              <div className="min-w-0">
+                <div className="text-xs font-extrabold text-amber-900 dark:text-amber-200 flex flex-wrap items-center gap-1.5">
+                  <span>
+                    {lang === 'en'
+                      ? 'CAPTCHA / Turnstile Detected — Auto-Paused'
+                      : 'ক্যাপচা / ক্লাউডফ্লেয়ার এসেছে — অটো-পজ করা হয়েছে'}
+                  </span>
+                  {liveCaptchaAlert.profileLabel && (
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[11px]">
+                      {liveCaptchaAlert.profileLabel}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90">
+                  {lang === 'en'
+                    ? 'Solve the checkbox in the IVAC tab — automation will resume automatically as soon as it clears.'
+                    : 'IVAC ট্যাবে গিয়ে ক্যাপচাটি টিক দিন — সমাধান হওয়া মাত্রই অটোমেশন নিজে থেকেই আবার চালু হবে।'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {liveCaptchaAlert.tabId > 0 && onFocusLiveTab && (
+                <button
+                  type="button"
+                  onClick={() => onFocusLiveTab(liveCaptchaAlert.tabId)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 px-3 py-1.5 text-xs font-extrabold text-slate-950 shadow-xs cursor-pointer"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>{lang === 'en' ? 'Focus Captcha Tab' : 'ক্যাপচা ট্যাবে যান'}</span>
+                </button>
+              )}
+              {onDismissCaptchaAlert && (
+                <button
+                  type="button"
+                  onClick={onDismissCaptchaAlert}
+                  title={lang === 'en' ? 'Dismiss alert' : 'অ্যালার্ট বন্ধ করুন'}
+                  className="inline-flex items-center justify-center rounded-lg border border-amber-500/50 p-1.5 text-amber-800 dark:text-amber-200 hover:bg-amber-500/20 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Live Per-Tab Stage Tracker (Real-time IVAC Tab Pipeline) */}
+        {(liveTabStages.length > 0 || inExt) && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/75 dark:bg-[#09121F] px-3.5 py-2.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Radio
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    liveTabStages.length > 0
+                      ? 'text-emerald-500 animate-pulse'
+                      : 'text-slate-400'
+                  }`}
+                />
+                <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                  {lang === 'en'
+                    ? 'Live IVAC Tab Stage Tracker'
+                    : 'প্রতিটি লাইভ IVAC ট্যাবের ধাপ ট্র্যাকার'}
+                </span>
+                <span className="rounded bg-slate-200/80 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-mono font-bold text-slate-700 dark:text-slate-300 tabular-nums">
+                  {liveTabStages.length} {lang === 'en' ? 'active' : 'ট্যাব চালু'}
+                </span>
+              </div>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                {lang === 'en'
+                  ? 'Auto-tracks Login → Notice → PDF → Slot → Pay + 502/503 recovery'
+                  : 'লগইন → নোটিশ → পিডিএফ → স্লট → পেমেন্ট এবং ৫০২/৫০৩ অটো রিকভারি লাইভ দেখায়'}
+              </span>
+            </div>
+
+            {liveTabStages.length === 0 ? (
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                {lang === 'en'
+                  ? 'No appointment.ivacbd.com tab detected yet. Click Multi Sign-In or open an IVAC tab to see live per-tab progress here.'
+                  : 'এখনো কোনো appointment.ivacbd.com ট্যাব খোলা নেই। মাল্টি সাইন-ইন বা IVAC ট্যাব খুললেই প্রতিটি ট্যাবের লাইভ ধাপ এখানে দেখাবে।'}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
+                {liveTabStages.map((tab) => {
+                  const steps: Array<{key: string; label: string}> = [
+                    {key: 'signin', label: lang === 'en' ? 'Login' : 'লগইন'},
+                    {key: 'notice', label: lang === 'en' ? 'Notice' : 'নোটিশ'},
+                    {key: 'pdf_upload', label: lang === 'en' ? 'PDF' : 'পিডিএফ'},
+                    {key: 'slot_check', label: lang === 'en' ? 'Slot' : 'স্লট'},
+                    {key: 'payment', label: lang === 'en' ? 'Pay' : 'পেমেন্ট'},
+                  ];
+                  const stageRank: Record<LiveIvacTabStage, number> = {
+                    signin: 0,
+                    otp: 0,
+                    notice: 1,
+                    landing: 1,
+                    pdf_upload: 2,
+                    form_fill: 2,
+                    slot_check: 3,
+                    payment: 4,
+                    captcha: -1,
+                    error_recovery: -1,
+                  };
+                  const rank = stageRank[tab.stage] ?? 0;
+                  const isCaptcha = tab.captchaActive || tab.stage === 'captcha';
+                  const isErr = Boolean(tab.errorCode) || tab.stage === 'error_recovery';
+                  const isPayment = tab.stage === 'payment';
+
+                  return (
+                    <div
+                      key={tab.tabId}
+                      className={`rounded-lg border px-3 py-2 flex flex-col gap-1.5 ${
+                        isCaptcha
+                          ? 'border-amber-500/70 bg-amber-500/10'
+                          : isErr
+                          ? 'border-rose-500/70 bg-rose-500/10'
+                          : isPayment
+                          ? 'border-emerald-500/65 bg-emerald-500/10'
+                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1827]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="rounded bg-slate-200/80 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700 dark:text-slate-300 shrink-0">
+                            Tab #{tab.tabId}
+                          </span>
+                          <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                            {tab.profileLabel || 'IVAC Profile'}
+                          </span>
+                          {isCaptcha && (
+                            <span className="rounded bg-amber-500 px-1.5 py-0.5 text-[10px] font-extrabold text-slate-950 animate-pulse shrink-0">
+                              CAPTCHA
+                            </span>
+                          )}
+                          {isErr && (
+                            <span className="rounded bg-rose-500 px-1.5 py-0.5 text-[10px] font-extrabold text-white shrink-0">
+                              {tab.errorCode || 'ERR'} #{tab.retryCount || 1}
+                            </span>
+                          )}
+                          {isPayment && (
+                            <span className="rounded bg-emerald-500 px-1.5 py-0.5 text-[10px] font-extrabold text-slate-950 shrink-0">
+                              PAYMENT ✓
+                            </span>
+                          )}
+                        </div>
+                        {onFocusLiveTab && (
+                          <button
+                            type="button"
+                            onClick={() => onFocusLiveTab(tab.tabId)}
+                            className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-2 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 cursor-pointer shrink-0"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            <span>{lang === 'en' ? 'Focus' : 'ট্যাব দেখুন'}</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        {steps.map((s, idx) => {
+                          const done = rank >= 0 && idx < rank;
+                          const current = rank >= 0 && idx === rank;
+                          return (
+                            <div
+                              key={s.key}
+                              className={`flex-1 rounded px-1.5 py-0.5 text-center text-[10px] font-bold truncate ${
+                                done
+                                  ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                                  : current
+                                  ? 'bg-sky-500 text-white shadow-xs'
+                                  : 'bg-slate-200/70 dark:bg-slate-800/80 text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {done ? '✓ ' : ''}
+                              {s.label}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {tab.hint && (
+                        <div className="text-[10px] text-slate-600 dark:text-slate-400 truncate">
+                          {tab.hint}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         {consoleViewMode === 'matrix' ? (
           <ProfileStatusMatrix
@@ -778,7 +1421,7 @@ export function RunConsole({
         ) : (
         /* Selectable Parallel Profile Tiles with Photo, Main Name & Large Controls */
         (() => {
-          const renderProfileCard = (p: ProfileSettings) => {
+          const renderProfileCard = (p: ProfileSettings, cardIndex: number) => {
             const pState = profileStates[p.id];
             const isSelected = selectedProfileIds.includes(p.id);
             const isActiveView = p.id === profile.id;
@@ -873,34 +1516,61 @@ export function RunConsole({
               ? 'border-emerald-500/65 dark:border-emerald-400/55 bg-gradient-to-b from-slate-50/90 to-white dark:from-[#101F34] dark:to-[#0C1626]'
               : visuals.cardBorder;
 
+            const statusTransitionKey = `${p.id}-${pStatus}-${isPaymentConfirmed ? 'paid' : pStage}`;
+            const isActivelyGlowing =
+              pStatus === 'running' || isPaymentConfirmed || isSlotFoundSuccess || pStatus === 'paused';
+
             return (
               <motion.div
                 key={p.id}
                 layout
+                initial={{opacity: 0, y: 18, scale: 0.965}}
+                animate={{opacity: 1, y: 0, scale: 1}}
+                exit={{opacity: 0, y: -10, scale: 0.96}}
                 onClick={() => onSelectProfile(p.id)}
-                whileTap={{scale: 0.992}}
-                transition={{layout: {duration: 0.28, ease: [0.22, 1, 0.36, 1]}}}
+                whileHover={{y: -3}}
+                whileTap={{scale: 0.99}}
+                transition={{
+                  opacity: {duration: 0.28, delay: Math.min(cardIndex * 0.05, 0.3), ease: [0.22, 1, 0.36, 1]},
+                  y: {type: 'spring', stiffness: 360, damping: 28, delay: Math.min(cardIndex * 0.05, 0.3)},
+                  scale: {type: 'spring', stiffness: 380, damping: 28, delay: Math.min(cardIndex * 0.05, 0.3)},
+                  layout: {duration: 0.28, ease: [0.22, 1, 0.36, 1]},
+                }}
                 className={`profile-card-elevate relative overflow-hidden rounded-xl border p-3.5 pb-4 cursor-pointer flex flex-col gap-3 ${cardHighlightClass} ${
                   isActiveView
                     ? isPaymentConfirmed
                       ? 'ring-1 ring-emerald-500/50 dark:ring-emerald-400/45 shadow-md shadow-emerald-900/10 dark:shadow-black/40'
-                      : visuals.group === 'payment'
+                      : visuals.group === 'payment' || visuals.group === 'paused'
                       ? 'ring-1 ring-amber-400/55 dark:ring-amber-400/45 shadow-md shadow-amber-900/10 dark:shadow-black/40'
                       : visuals.group === 'login'
                       ? 'ring-1 ring-sky-400/50 dark:ring-sky-400/40 shadow-md shadow-sky-900/10 dark:shadow-black/40'
+                      : visuals.group === 'slot'
+                      ? 'ring-1 ring-teal-400/55 dark:ring-teal-400/45 shadow-md shadow-teal-900/10 dark:shadow-black/40'
                       : 'ring-1 ring-emerald-500/35 dark:ring-emerald-400/35 shadow-md shadow-slate-900/8 dark:shadow-black/40'
                     : ''
                 }`}
               >
-                {/* Refined 2px top status accent bar for active or stage-highlighted cards */}
+                {/* Refined 2px top status accent bar with Framer Motion glow pulse when running */}
                 {(isActiveView || isPaymentConfirmed || visuals.group !== 'idle') && (
-                  <div
+                  <motion.div
                     aria-hidden="true"
-                    className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${
+                    animate={
+                      pStatus === 'running' || isSlotFoundSuccess
+                        ? {opacity: [0.65, 1, 0.65]}
+                        : {opacity: 0.95}
+                    }
+                    transition={
+                      pStatus === 'running' || isSlotFoundSuccess
+                        ? {duration: 1.6, repeat: Infinity, ease: 'easeInOut'}
+                        : {duration: 0.25}
+                    }
+                    className={`pointer-events-none absolute inset-x-0 top-0 h-[2.5px] bg-gradient-to-r ${
                       isPaymentConfirmed
                         ? 'from-emerald-500 via-green-400 to-teal-400'
-                        : visuals.group === 'payment'
+                        : visuals.group === 'payment' || visuals.group === 'paused'
                         ? 'from-amber-400 via-orange-400 to-amber-500'
+                        : visuals.group === 'stopped'
+                        ? 'from-rose-500 via-rose-400 to-orange-400'
                         : visuals.group === 'slot'
                         ? 'from-teal-400 via-cyan-400 to-emerald-400'
                         : visuals.group === 'login'
@@ -909,23 +1579,33 @@ export function RunConsole({
                     }`}
                   />
                 )}
-                {/* One-shot transition shimmer when stage switches between login, slot, payment, confirmed */}
+                {/* Reactive one-shot radial glow sweep whenever round-robin status or stage changes */}
                 <AnimatePresence mode="popLayout">
-                  {(pStage !== 'idle' || isPaymentConfirmed) && (
+                  {(pStatus !== 'idle' || pStage !== 'idle' || isPaymentConfirmed) && (
                     <motion.span
-                      key={`${p.id}-${visuals.group}`}
+                      key={statusTransitionKey}
                       aria-hidden="true"
-                      initial={{opacity: 0.75, scale: 0.92}}
-                      animate={{opacity: 0, scale: 1.06}}
+                      initial={{opacity: 0.85, scale: 0.86}}
+                      animate={{opacity: 0, scale: 1.12}}
                       exit={{opacity: 0}}
-                      transition={{duration: 0.65, ease: 'easeOut'}}
+                      transition={{duration: 0.72, ease: [0.16, 1, 0.3, 1]}}
                       className="pointer-events-none absolute inset-0 rounded-xl"
                       style={{
-                        background: `radial-gradient(circle at 20% 25%, ${visuals.flashColor}, transparent 72%)`,
+                        background: `radial-gradient(circle at 18% 22%, ${visuals.flashColor}, transparent 74%)`,
                       }}
                     />
                   )}
                 </AnimatePresence>
+                {/* Continuous subtle ambient corner glow while active round-robin is running or slot-ready */}
+                {isActivelyGlowing && (
+                  <motion.span
+                    aria-hidden="true"
+                    animate={{opacity: [0.18, 0.42, 0.18]}}
+                    transition={{duration: pStage === 'payment' ? 1.4 : 2.1, repeat: Infinity, ease: 'easeInOut'}}
+                    className="pointer-events-none absolute -top-10 -right-10 h-28 w-28 rounded-full blur-2xl"
+                    style={{backgroundColor: visuals.glowColor}}
+                  />
+                )}
 
                 {/* Top Row: Selection Checkbox + PDF Person Photo + Main Profile & Applicant Name + Status/Edit */}
                 <div className="relative z-10 flex items-start gap-2.5">
@@ -969,18 +1649,19 @@ export function RunConsole({
                       aria-hidden="true"
                     >
                       {(visuals.shouldPulse || hasSlotSucceeded) && (
-                        <span
-                          className={`stage-dot-ping absolute inline-flex h-full w-full rounded-full ${visuals.pingColor}`}
+                        <motion.span
+                          initial={{scale: 0.9, opacity: 0.85}}
+                          animate={{scale: [0.95, 2.25], opacity: [0.88, 0]}}
+                          transition={{
+                            duration: pStage === 'payment' ? 1.2 : 1.55,
+                            repeat: Infinity,
+                            ease: 'easeOut',
+                          }}
+                          className={`absolute inline-flex h-full w-full rounded-full ${visuals.pingColor}`}
                         />
                       )}
                       <span
-                        className={`relative inline-flex h-3 w-3 rounded-full ring-2 ring-white dark:ring-[#0D1624] transition-all duration-300 ${visuals.dotColor} ${
-                          isPaymentConfirmed
-                            ? 'status-led-glow-green'
-                            : isSlotFoundSuccess
-                            ? 'status-led-glow-amber'
-                            : ''
-                        }`}
+                        className={`relative inline-flex h-3 w-3 rounded-full ring-2 ring-white dark:ring-[#0D1624] transition-all duration-300 ${visuals.dotColor} ${visuals.dotGlowClass}`}
                       />
                     </span>
                   </div>
@@ -1006,7 +1687,11 @@ export function RunConsole({
                           >
                             {p.label}
                           </span>
-                          <span
+                          <motion.span
+                            key={`badge-${statusTransitionKey}`}
+                            initial={{scale: 0.84, opacity: 0.55}}
+                            animate={{scale: 1, opacity: 1}}
+                            transition={{type: 'spring', stiffness: 480, damping: 24}}
                             className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[9px] font-mono font-bold uppercase leading-none shrink-0 transition-shadow duration-300 ${statusColor} ${
                               isPaymentConfirmed
                                 ? 'slot-success-ring-green'
@@ -1015,17 +1700,30 @@ export function RunConsole({
                                 : ''
                             }`}
                           >
-                            {hasSlotSucceeded && (
-                              <span
-                                className={`h-1.5 w-1.5 rounded-full ${
-                                  isPaymentConfirmed
-                                    ? 'bg-white dark:bg-slate-950'
-                                    : 'bg-amber-500 dark:bg-amber-300'
-                                }`}
-                              />
+                            {(pStatus === 'running' || pStatus === 'paused' || hasSlotSucceeded) && (
+                              <span className="relative flex h-1.5 w-1.5 shrink-0" aria-hidden="true">
+                                {(pStatus === 'running' || isSlotFoundSuccess) && (
+                                  <motion.span
+                                    animate={{scale: [1, 2.3], opacity: [0.85, 0]}}
+                                    transition={{duration: 1.35, repeat: Infinity, ease: 'easeOut'}}
+                                    className={`absolute inline-flex h-full w-full rounded-full ${
+                                      isPaymentConfirmed
+                                        ? 'bg-white dark:bg-slate-950'
+                                        : visuals.pingColor
+                                    }`}
+                                  />
+                                )}
+                                <span
+                                  className={`relative inline-flex h-1.5 w-1.5 rounded-full ${
+                                    isPaymentConfirmed
+                                      ? 'bg-white dark:bg-slate-950'
+                                      : visuals.dotColor
+                                  }`}
+                                />
+                              </span>
                             )}
                             {statusLabel}
-                          </span>
+                          </motion.span>
                         </div>
                         <div
                           className="mt-0.5 text-sm font-bold text-slate-900 dark:text-slate-50 truncate"
@@ -1169,16 +1867,26 @@ export function RunConsole({
                   </div>
                 </div>
 
-                {/* Mini 7-Step Working Stage Strip */}
+                {/* Mini 7-Step Working Stage Strip with Animated Active Pulse Segment */}
                 <div className="relative z-10 flex items-center gap-1" title={compactStageText}>
                   {STAGE_ORDER.map((st, idx) => {
                     const done =
                       isPaymentConfirmed || (stageIdx >= 0 && idx < stageIdx);
                     const current = !isPaymentConfirmed && pStage === st;
                     return (
-                      <span
+                      <motion.span
                         key={st}
                         title={stageLabelMap[st]}
+                        animate={
+                          current && pStatus === 'running'
+                            ? {opacity: [0.55, 1, 0.55], scaleY: [1, 1.35, 1]}
+                            : {opacity: 1, scaleY: 1}
+                        }
+                        transition={
+                          current && pStatus === 'running'
+                            ? {duration: 1.2, repeat: Infinity, ease: 'easeInOut'}
+                            : {duration: 0.2}
+                        }
                         className={`h-1.5 flex-1 rounded-full transition-colors ${
                           done
                             ? isPaymentConfirmed
@@ -1186,10 +1894,10 @@ export function RunConsole({
                               : 'bg-emerald-500'
                             : current
                             ? pStage === 'payment'
-                              ? 'bg-amber-500'
+                              ? 'bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.75)]'
                               : pStage === 'login'
-                              ? 'bg-sky-500'
-                              : 'bg-cyan-400'
+                              ? 'bg-sky-500 shadow-[0_0_8px_rgba(14,165,233,0.75)]'
+                              : 'bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.8)]'
                             : 'bg-slate-200 dark:bg-slate-800'
                         }`}
                       />
@@ -1641,7 +2349,9 @@ export function RunConsole({
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
-                  {realProfiles.map(renderProfileCard)}
+                  <AnimatePresence mode="popLayout">
+                    {realProfiles.map((p, idx) => renderProfileCard(p, idx))}
+                  </AnimatePresence>
                 </div>
               )}
 
@@ -1663,7 +2373,9 @@ export function RunConsole({
                     </span>
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
-                    {demoProfiles.map(renderProfileCard)}
+                    <AnimatePresence mode="popLayout">
+                      {demoProfiles.map((p, idx) => renderProfileCard(p, idx))}
+                    </AnimatePresence>
                   </div>
                 </div>
               )}
@@ -1674,6 +2386,7 @@ export function RunConsole({
       </section>
 
       {/* Date Server Update Auto-Detect & Self-Heal Full Report Panel */}
+      {!dropFocusMode && (
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
@@ -1856,10 +2569,11 @@ export function RunConsole({
           </div>
         )}
       </section>
+      )}
 
       {/* Main Split: Active Profile Control Surface + Live Log */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        <div className="xl:col-span-7 space-y-5">
+        <div className={dropFocusMode ? 'xl:col-span-12 space-y-5' : 'xl:col-span-7 space-y-5'}>
           {profile.isDemo && (
             <div className="rounded-xl border border-violet-500/45 bg-violet-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 text-xs">
               <div className="flex items-center gap-2 text-violet-900 dark:text-violet-200 min-w-0">
@@ -2106,7 +2820,19 @@ export function RunConsole({
                       </div>
                     </div>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (profile.lastConfirmed) {
+                          printBookingReceiptIframe(profile.lastConfirmed, lang);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/12 hover:bg-emerald-500/20 px-3 py-2 text-xs font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer"
+                    >
+                      <Printer className="h-3.5 w-3.5" />
+                      <span>{lang === 'en' ? 'Print Receipt' : 'রিসিট প্রিন্ট'}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => onDownloadSlip(profile)}
@@ -2144,6 +2870,7 @@ export function RunConsole({
         </div>
 
         {/* Right Column: Live Activity Log & Quick Sound/Workflow Triggers */}
+        {!dropFocusMode && (
         <aside className="xl:col-span-5 space-y-5">
           <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2279,7 +3006,44 @@ export function RunConsole({
             </div>
           </section>
         </aside>
+        )}
       </div>
+
+      {/* Live Slot Opening History Chart by Center */}
+      {!dropFocusMode && onLogManualSlotOpening && onClearSlotDropHistory && (
+        <SlotDropHistoryChart
+          lang={lang}
+          entries={slotDropHistory}
+          activeProfile={activeProfile}
+          onLogManualOpening={onLogManualSlotOpening}
+          onClearHistory={onClearSlotDropHistory}
+        />
+      )}
+
+      {/* Agency Monthly Revenue & Operator Leaderboard Dashboard */}
+      {!dropFocusMode && onSelectActiveOperator && onAddOperator && onRemoveOperator && (
+        <AgencyFinanceDashboard
+          lang={lang}
+          records={bookingHistory}
+          operators={operators}
+          activeOperator={activeOperator}
+          onSelectActiveOperator={onSelectActiveOperator}
+          onAddOperator={onAddOperator}
+          onRemoveOperator={onRemoveOperator}
+        />
+      )}
+
+      {/* Local Booking History & 1-Click Printable Client Receipts */}
+      {!dropFocusMode && (
+        <BookingHistoryCard
+          lang={lang}
+          records={bookingHistory}
+          onUpdateRecord={onUpdateBookingRecord}
+          onDeleteRecord={onDeleteBookingRecord}
+          onClearAll={onClearBookingHistory}
+          onLog={(level, en, bn) => onLog(level, en, bn)}
+        />
+      )}
     </div>
   );
 }

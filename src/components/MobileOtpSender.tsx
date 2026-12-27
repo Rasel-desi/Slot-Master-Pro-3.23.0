@@ -17,6 +17,21 @@ export function MobileOtpSender({
   onExit,
 }: MobileOtpSenderProps) {
   const [pairingCode, setPairingCode] = useState(initialPairingCode);
+  const [deviceName, setDeviceName] = useState(() => {
+    try {
+      return window.localStorage.getItem('smp_mobile_device_name_v1') || 'Office Phone 1';
+    } catch {
+      return 'Office Phone 1';
+    }
+  });
+  const [simPhone, setSimPhone] = useState(() => {
+    try {
+      return window.localStorage.getItem('smp_mobile_sim_phone_v1') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [lastHeartbeatAt, setLastHeartbeatAt] = useState<number>(0);
   const [sender, setSender] = useState('IVAC-BD');
   const [kind, setKind] = useState<'login' | 'payment'>('login');
   const [messageOrOtp, setMessageOrOtp] = useState('');
@@ -31,6 +46,37 @@ export function MobileOtpSender({
       .then((d) => setOnlineOk(Boolean(d?.ok)))
       .catch(() => setOnlineOk(false));
   }, []);
+
+  useEffect(() => {
+    const cleanCode = pairingCode.trim().toUpperCase();
+    if (cleanCode.length < 4) return;
+    let cancelled = false;
+    const ping = async () => {
+      try {
+        const res = await fetch('/api/otp/heartbeat', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            pairingCode: cleanCode,
+            deviceName: deviceName.trim() || 'Android Phone',
+            simPhone: simPhone.replace(/[^\d+]/g, '').slice(0, 20),
+          }),
+        });
+        if (!cancelled && res.ok) {
+          setOnlineOk(true);
+          setLastHeartbeatAt(Date.now());
+        }
+      } catch {
+        if (!cancelled) setOnlineOk(false);
+      }
+    };
+    void ping();
+    const id = window.setInterval(() => void ping(), 20_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [pairingCode, deviceName, simPhone]);
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -47,6 +93,8 @@ export function MobileOtpSender({
           sender: sender.trim() || (kind === 'payment' ? 'bKash' : 'IVAC-BD'),
           message: messageOrOtp.trim(),
           kind,
+          simPhone: simPhone.replace(/[^\d+]/g, '').slice(0, 20),
+          deviceName: deviceName.trim() || 'Android Phone',
         }),
       });
       const data = await res.json();
@@ -135,15 +183,67 @@ export function MobileOtpSender({
           <label className="text-xs font-semibold text-slate-400">
             {lang === 'en' ? 'Pairing Code (from PC)' : 'পেয়ারিং কোড (কম্পিউটার থেকে)'}
           </label>
-          <input
-            type="text"
-            value={pairingCode}
-            onChange={(e) => setPairingCode(e.target.value.toUpperCase())}
-            placeholder="ABC-123"
-            className="w-full rounded-xl border border-slate-700 bg-[#070E17] px-4 py-3 text-center text-2xl font-mono font-bold tracking-widest text-emerald-400 focus:border-emerald-500 focus:outline-none"
-            required
-          />
-        </div>
+            <input
+              type="text"
+              value={pairingCode}
+              onChange={(e) => setPairingCode(e.target.value.toUpperCase())}
+              placeholder="ABC-123"
+              className="w-full rounded-xl border border-slate-700 bg-[#070E17] px-4 py-3 text-center text-2xl font-mono font-bold tracking-widest text-emerald-400 focus:border-emerald-500 focus:outline-none"
+              required
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="space-y-1">
+              <label className="text-[11px] font-semibold text-slate-400">
+                {lang === 'en' ? 'Phone Label' : 'ফোনের নাম'}
+              </label>
+              <input
+                type="text"
+                value={deviceName}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setDeviceName(next);
+                  try {
+                    window.localStorage.setItem('smp_mobile_device_name_v1', next);
+                  } catch {
+                    // ignore
+                  }
+                }}
+                placeholder="Office Phone 1"
+                className="w-full rounded-lg border border-slate-700 bg-[#070E17] px-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] font-semibold text-slate-400">
+                {lang === 'en' ? 'SIM Phone (Auto-Route)' : 'সিম নাম্বার (অটো রাউট)'}
+              </label>
+              <input
+                type="tel"
+                value={simPhone}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setSimPhone(next);
+                  try {
+                    window.localStorage.setItem('smp_mobile_sim_phone_v1', next);
+                  } catch {
+                    // ignore
+                  }
+                }}
+                placeholder="017XXXXXXXX"
+                className="w-full rounded-lg border border-slate-700 bg-[#070E17] px-3 py-2 text-xs font-mono text-slate-100 focus:border-emerald-500 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          {lastHeartbeatAt > 0 && (
+            <div className="flex items-center justify-between text-[11px] text-emerald-400/90 font-mono tabular-nums">
+              <span>
+                {lang === 'en' ? 'Live Phone Heartbeat Active (20s)' : 'লাইভ ফোন হার্টবিট চালু (২০সে.)'}
+              </span>
+              <span>{new Date(lastHeartbeatAt).toLocaleTimeString()}</span>
+            </div>
+          )}
 
         <div className="grid grid-cols-2 gap-2">
           <button

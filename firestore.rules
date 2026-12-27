@@ -98,6 +98,13 @@ service cloud.firestore {
           'releaseNoteEn',
           'releaseNoteBn',
           'versionUpdatedAtMs',
+          'broadcastActive',
+          'broadcastLevel',
+          'broadcastTitleEn',
+          'broadcastTitleBn',
+          'broadcastMessageEn',
+          'broadcastMessageBn',
+          'broadcastUpdatedAtMs',
           'updatedAt',
           'updatedBy'
         ]) &&
@@ -152,6 +159,31 @@ service cloud.firestore {
           data.versionUpdatedAtMs is number &&
           data.versionUpdatedAtMs >= 0
         )) &&
+        (!('broadcastActive' in data) || data.broadcastActive is bool) &&
+        (!('broadcastLevel' in data) || (
+          data.broadcastLevel is string &&
+          data.broadcastLevel in ['info', 'warning', 'urgent']
+        )) &&
+        (!('broadcastTitleEn' in data) || (
+          data.broadcastTitleEn is string &&
+          data.broadcastTitleEn.size() <= 120
+        )) &&
+        (!('broadcastTitleBn' in data) || (
+          data.broadcastTitleBn is string &&
+          data.broadcastTitleBn.size() <= 120
+        )) &&
+        (!('broadcastMessageEn' in data) || (
+          data.broadcastMessageEn is string &&
+          data.broadcastMessageEn.size() <= 400
+        )) &&
+        (!('broadcastMessageBn' in data) || (
+          data.broadcastMessageBn is string &&
+          data.broadcastMessageBn.size() <= 400
+        )) &&
+        (!('broadcastUpdatedAtMs' in data) || (
+          data.broadcastUpdatedAtMs is number &&
+          data.broadcastUpdatedAtMs >= 0
+        )) &&
         data.updatedAt is timestamp &&
         data.updatedBy is string && isValidId(data.updatedBy);
     }
@@ -192,6 +224,12 @@ service cloud.firestore {
           'isTrial',
           'trialUsed',
           'durationLabel',
+          'lastExtVersion',
+          'lastExtBuildId',
+          'lastClientMode',
+          'lastVersionSeenAtMs',
+          'recentDevices',
+          'forceLogoutAtMs',
           'createdAt',
           'updatedAt'
         ]) &&
@@ -215,6 +253,16 @@ service cloud.firestore {
         (!('isTrial' in data) || data.isTrial is bool) &&
         (!('trialUsed' in data) || data.trialUsed is bool) &&
         (!('durationLabel' in data) || (data.durationLabel is string && data.durationLabel.size() <= 60)) &&
+        (!('lastExtVersion' in data) || (data.lastExtVersion is string && data.lastExtVersion.size() <= 32)) &&
+        (!('lastExtBuildId' in data) || (data.lastExtBuildId is string && data.lastExtBuildId.size() <= 64)) &&
+        (!('lastClientMode' in data) || (data.lastClientMode is string && data.lastClientMode in ['extension', 'web'])) &&
+        (!('lastVersionSeenAtMs' in data) || (data.lastVersionSeenAtMs is number && data.lastVersionSeenAtMs >= 0)) &&
+        (!('recentDevices' in data) || (
+          data.recentDevices is list &&
+          data.recentDevices.size() <= 8 &&
+          (data.recentDevices.size() == 0 || data.recentDevices[0] is map)
+        )) &&
+        (!('forceLogoutAtMs' in data) || (data.forceLogoutAtMs is number && data.forceLogoutAtMs >= 0)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -331,6 +379,196 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidCloudProfileSummary(summary) {
+      return summary is map &&
+        summary.keys().hasOnly([
+          'fullName',
+          'bgdrNo',
+          'mobileNo',
+          'email',
+          'passportNo',
+          'dateOfBirth',
+          'missionName',
+          'centerName',
+          'visaCategory'
+        ]) &&
+        (!('fullName' in summary) || (summary.fullName is string && summary.fullName.size() <= 120)) &&
+        (!('bgdrNo' in summary) || (summary.bgdrNo is string && summary.bgdrNo.size() <= 64)) &&
+        (!('mobileNo' in summary) || (summary.mobileNo is string && summary.mobileNo.size() <= 32)) &&
+        (!('email' in summary) || (summary.email is string && summary.email.size() <= 200)) &&
+        (!('passportNo' in summary) || (summary.passportNo is string && summary.passportNo.size() <= 40)) &&
+        (!('dateOfBirth' in summary) || (summary.dateOfBirth is string && summary.dateOfBirth.size() <= 32)) &&
+        (!('missionName' in summary) || (summary.missionName is string && summary.missionName.size() <= 100)) &&
+        (!('centerName' in summary) || (summary.centerName is string && summary.centerName.size() <= 100)) &&
+        (!('visaCategory' in summary) || (summary.visaCategory is string && summary.visaCategory.size() <= 80));
+    }
+
+    function isValidCloudProfile(data, userId, profileId) {
+      return data.keys().hasAll([
+          'id',
+          'uid',
+          'label',
+          'applicantName',
+          'dateOfBirth',
+          'email',
+          'phone',
+          'portalUserNote',
+          'missionId',
+          'centerId',
+          'visaCategory',
+          'preferredDates',
+          'retryIntervalSec',
+          'maxAttemptsPerDate',
+          'autoPdfRetry',
+          'maxPdfRetries',
+          'autoSelectMission',
+          'autoFillOtp',
+          'autoJumpToPayment',
+          'paymentProvider',
+          'androidPairingCode',
+          'sourceDeviceLabel',
+          'clientUpdatedAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'uid',
+          'label',
+          'applicantName',
+          'dateOfBirth',
+          'email',
+          'phone',
+          'portalUserNote',
+          'missionId',
+          'centerId',
+          'visaCategory',
+          'preferredDates',
+          'retryIntervalSec',
+          'maxAttemptsPerDate',
+          'autoPdfRetry',
+          'maxPdfRetries',
+          'autoSelectMission',
+          'autoFillOtp',
+          'autoJumpToPayment',
+          'paymentProvider',
+          'androidPairingCode',
+          'extractedSummary',
+          'sourceDeviceLabel',
+          'clientUpdatedAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string && data.id == profileId && isValidId(data.id) &&
+        data.uid is string && data.uid == userId && data.uid == request.auth.uid && isValidId(data.uid) &&
+        data.label is string && data.label.size() <= 120 &&
+        data.applicantName is string && data.applicantName.size() <= 120 &&
+        data.dateOfBirth is string && data.dateOfBirth.size() <= 32 &&
+        data.email is string && data.email.size() <= 200 &&
+        data.phone is string && data.phone.size() <= 32 &&
+        data.portalUserNote is string && data.portalUserNote.size() <= 300 &&
+        data.missionId is string && data.missionId.size() >= 1 && data.missionId.size() <= 64 &&
+        data.centerId is string && data.centerId.size() <= 64 &&
+        data.visaCategory is string && data.visaCategory.size() <= 64 &&
+        data.preferredDates is list &&
+        data.preferredDates.size() <= 20 &&
+        (data.preferredDates.size() == 0 || (data.preferredDates[0] is string && data.preferredDates[0].size() <= 32)) &&
+        data.retryIntervalSec is number && data.retryIntervalSec >= 0.5 && data.retryIntervalSec <= 60 &&
+        data.maxAttemptsPerDate is number && data.maxAttemptsPerDate >= 1 && data.maxAttemptsPerDate <= 100 &&
+        data.autoPdfRetry is bool &&
+        data.maxPdfRetries is number && data.maxPdfRetries >= 0 && data.maxPdfRetries <= 20 &&
+        data.autoSelectMission is bool &&
+        data.autoFillOtp is bool &&
+        data.autoJumpToPayment is bool &&
+        data.paymentProvider is string && data.paymentProvider in ['bkash', 'nagad', 'rocket', 'upay', 'card'] &&
+        data.androidPairingCode is string && data.androidPairingCode.size() <= 64 &&
+        (!('extractedSummary' in data) || isValidCloudProfileSummary(data.extractedSummary)) &&
+        data.sourceDeviceLabel is string && data.sourceDeviceLabel.size() <= 120 &&
+        data.clientUpdatedAtMs is number && data.clientUpdatedAtMs >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminAuditLog(data, logId) {
+      return data.keys().hasAll([
+          'id',
+          'action',
+          'actorUid',
+          'actorEmail',
+          'targetId',
+          'targetLabel',
+          'summary',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'action',
+          'actorUid',
+          'actorEmail',
+          'targetId',
+          'targetLabel',
+          'summary',
+          'createdAt'
+        ]) &&
+        data.id is string && data.id == logId && isValidId(data.id) &&
+        data.action is string && data.action in [
+          'activate_subscription',
+          'approve_request',
+          'reject_request',
+          'grant_trial',
+          'suspend_user',
+          'reactivate_user',
+          'reset_device',
+          'force_logout',
+          'create_license_key',
+          'bulk_license_keys',
+          'revoke_license_key',
+          'publish_version',
+          'publish_broadcast',
+          'update_config'
+        ] &&
+        data.actorUid is string && data.actorUid == request.auth.uid && isValidId(data.actorUid) &&
+        data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 200 &&
+        data.targetId is string && data.targetId.size() <= 128 &&
+        data.targetLabel is string && data.targetLabel.size() <= 200 &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 400 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidCloudVault(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'salt',
+          'iv',
+          'ciphertext',
+          'credentialCount',
+          'sourceDeviceLabel',
+          'clientUpdatedAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'salt',
+          'iv',
+          'ciphertext',
+          'credentialCount',
+          'sourceDeviceLabel',
+          'clientUpdatedAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == userId && data.uid == request.auth.uid && isValidId(data.uid) &&
+        data.salt is string && data.salt.size() >= 1 && data.salt.size() <= 128 &&
+        data.iv is string && data.iv.size() >= 1 && data.iv.size() <= 128 &&
+        data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 100000 &&
+        data.credentialCount is number && data.credentialCount >= 0 && data.credentialCount <= 200 &&
+        data.sourceDeviceLabel is string && data.sourceDeviceLabel.size() <= 120 &&
+        data.clientUpdatedAtMs is number && data.clientUpdatedAtMs >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // Pillar 7: Atomic Key Redemption Helper for /subscriptions/{userId}
     function isValidAtomicKeyRedemption(userId) {
       let keyCode = incoming().licenseKey;
@@ -412,6 +650,20 @@ service cloud.firestore {
         ]);
     }
 
+    // Allows an authenticated subscriber to report their installed extension/web version and recent device login history for admin compliance tracking
+    function isClientVersionReport(userId) {
+      return isOwner(userId) &&
+        existing().status != 'suspended' &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'lastExtVersion',
+          'lastExtBuildId',
+          'lastClientMode',
+          'lastVersionSeenAtMs',
+          'recentDevices',
+          'updatedAt'
+        ]);
+    }
+
     // ---- Collection Rules ----
 
     match /admins/{userId} {
@@ -463,6 +715,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time && (
           isAdmin() ||
           isFirstTimeDeviceBind(userId) ||
+          isClientVersionReport(userId) ||
           (
             existing().status != 'suspended' &&
             isValidAtomicKeyRedemption(userId) &&
@@ -585,6 +838,96 @@ service cloud.firestore {
           )
         );
       allow delete: if isAdmin() && isValidKeyId(keyId);
+    }
+
+    // Owner-private Multi-PC Cloud Profile Sync subcollection (strict PII isolation)
+    match /userCloudProfiles/{userId}/profiles/{profileId} {
+      allow get: if isVerified() && isValidId(userId) && isValidId(profileId) && isOwner(userId);
+      allow list: if isVerified() && isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isValidId(profileId) &&
+        isOwner(userId) &&
+        isValidCloudProfile(incoming(), userId, profileId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isValidId(profileId) &&
+        isOwner(userId) &&
+        isValidCloudProfile(incoming(), userId, profileId) &&
+        incoming().id == existing().id &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'label',
+          'applicantName',
+          'dateOfBirth',
+          'email',
+          'phone',
+          'portalUserNote',
+          'missionId',
+          'centerId',
+          'visaCategory',
+          'preferredDates',
+          'retryIntervalSec',
+          'maxAttemptsPerDate',
+          'autoPdfRetry',
+          'maxPdfRetries',
+          'autoSelectMission',
+          'autoFillOtp',
+          'autoJumpToPayment',
+          'paymentProvider',
+          'androidPairingCode',
+          'extractedSummary',
+          'sourceDeviceLabel',
+          'clientUpdatedAtMs',
+          'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(userId) && isValidId(profileId) && isOwner(userId);
+    }
+
+    // Admin-only immutable append-only Activity Audit Log
+    match /adminAuditLogs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(logId) &&
+        isValidAdminAuditLog(incoming(), logId) &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Owner-private End-to-End AES-GCM Encrypted Vault Sync (strictly zero plaintext)
+    match /userCloudVault/{userId} {
+      allow get: if isVerified() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidCloudVault(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidCloudVault(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'salt',
+          'iv',
+          'ciphertext',
+          'credentialCount',
+          'sourceDeviceLabel',
+          'clientUpdatedAtMs',
+          'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(userId) && isOwner(userId);
     }
   }
 }

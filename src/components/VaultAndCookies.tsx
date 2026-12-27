@@ -1,8 +1,38 @@
-import {Eye, EyeOff, KeyRound, Lock, Plus, Trash2, Unlock} from 'lucide-react';
+import {
+  CheckCircle2,
+  Cloud,
+  CloudDownload,
+  CloudOff,
+  CloudUpload,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Laptop,
+  Loader2,
+  Lock,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  Unlock,
+} from 'lucide-react';
 import {useState} from 'react';
 import {COPY} from '../data/i18n';
 import {PAYMENT_PROVIDERS} from '../data/ivacCatalog';
 import type {Language, PaymentProvider, ProfileSettings, VaultCredential} from '../types';
+
+export interface VaultCloudSyncStatus {
+  canSync: boolean;
+  userEmail: string | null;
+  hasCloudVault: boolean;
+  cloudCredentialCount: number;
+  cloudDeviceLabel: string;
+  cloudUpdatedAtMs: number | null;
+  busy: boolean;
+  feedback: {ok: boolean; text: string} | null;
+  onPushVault: () => void;
+  onPullVault: () => void;
+  onDeleteCloudVault: () => void;
+}
 
 interface VaultAndCookiesProps {
   lang: Language;
@@ -18,6 +48,7 @@ interface VaultAndCookiesProps {
   onSaveCredential: (cred: Omit<VaultCredential, 'id' | 'updatedAt'>) => Promise<void>;
   onDeleteCredential: (id: string) => Promise<void>;
   onUpdateProfile: (profile: ProfileSettings) => void;
+  vaultCloudSync?: VaultCloudSyncStatus;
 }
 
 export function VaultAndCookies({
@@ -34,10 +65,12 @@ export function VaultAndCookies({
   onSaveCredential,
   onDeleteCredential,
   onUpdateProfile,
+  vaultCloudSync,
 }: VaultAndCookiesProps) {
   const t = COPY[lang];
   const [passphrase, setPassphrase] = useState('');
   const [confirmResetVault, setConfirmResetVault] = useState(false);
+  const [confirmDeleteCloudVault, setConfirmDeleteCloudVault] = useState(false);
   const [provider, setProvider] = useState<PaymentProvider>('bkash');
   const [label, setLabel] = useState('');
   const [accountNumber, setAccountNumber] = useState('');
@@ -203,6 +236,149 @@ export function VaultAndCookies({
             </button>
           )}
         </div>
+
+        {/* End-to-End Passphrase-Encrypted Multi-PC Cloud Vault Sync */}
+        {vaultCloudSync && (
+          <div className="rounded-xl border border-indigo-500/35 bg-indigo-500/[0.06] dark:bg-indigo-500/[0.08] p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <span className="mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-indigo-500/40 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
+                  {vaultCloudSync.busy ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : vaultCloudSync.canSync ? (
+                    <Cloud className="h-4 w-4" />
+                  ) : (
+                    <CloudOff className="h-4 w-4" />
+                  )}
+                </span>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100">
+                      {lang === 'en'
+                        ? 'Encrypted Multi-PC Cloud Vault Sync'
+                        : 'পাসফ্রেজ-এনক্রিপ্টেড মাল্টি-পিসি ভল্ট সিঙ্ক'}
+                    </h3>
+                    {vaultCloudSync.canSync && vaultCloudSync.hasCloudVault && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-bold text-emerald-700 dark:text-emerald-300">
+                        <CheckCircle2 className="h-3 w-3" />
+                        <span>
+                          {lang === 'en'
+                            ? `${vaultCloudSync.cloudCredentialCount} saved in Cloud`
+                            : `ক্লাউডে ${vaultCloudSync.cloudCredentialCount}টি সেভ`}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400">
+                    {vaultCloudSync.canSync
+                      ? vaultCloudSync.hasCloudVault
+                        ? lang === 'en'
+                          ? `Encrypted blob ready${vaultCloudSync.cloudDeviceLabel ? ` from ${vaultCloudSync.cloudDeviceLabel}` : ''}. Pull on any PC and unlock using your Master Passphrase.`
+                          : `এনক্রিপ্টেড ভল্ট ক্লাউডে আছে${vaultCloudSync.cloudDeviceLabel ? ` (${vaultCloudSync.cloudDeviceLabel})` : ''}। অন্য পিসিতে এনে আপনার মাস্টার পাসওয়ার্ড দিয়ে আনলক করুন।`
+                        : lang === 'en'
+                        ? 'Push your locked AES-GCM vault to sync payment PINs & cards safely across PCs.'
+                        : 'আপনার লক করা AES-GCM ভল্ট ক্লাউডে পাঠান যাতে অন্য পিসিতে একই পাসওয়ার্ড দিয়ে আনলক করতে পারেন।'
+                      : lang === 'en'
+                      ? 'Sign in with your verified account to sync your encrypted vault across PCs.'
+                      : 'ভল্ট ক্লাউড সিঙ্ক করতে আপনার ভেরিফায়েড অ্যাকাউন্টে লগইন করুন।'}
+                  </p>
+                </div>
+              </div>
+
+              {vaultCloudSync.canSync && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={vaultCloudSync.busy || !vaultInitialized}
+                    onClick={vaultCloudSync.onPushVault}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 text-xs font-bold text-white disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    <CloudUpload className="h-3.5 w-3.5" />
+                    <span>{lang === 'en' ? 'Push Encrypted Vault' : 'ক্লাউডে পাঠান'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={vaultCloudSync.busy || !vaultCloudSync.hasCloudVault}
+                    onClick={vaultCloudSync.onPullVault}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/45 bg-white dark:bg-[#0D1624] hover:bg-indigo-500/10 px-3 py-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    <CloudDownload className="h-3.5 w-3.5" />
+                    <span>{lang === 'en' ? 'Pull from Cloud' : 'ক্লাউড থেকে আনুন'}</span>
+                  </button>
+                  {vaultCloudSync.hasCloudVault && !confirmDeleteCloudVault && (
+                    <button
+                      type="button"
+                      disabled={vaultCloudSync.busy}
+                      onClick={() => setConfirmDeleteCloudVault(true)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 py-1.5 text-xs font-bold text-rose-700 dark:text-rose-300 disabled:opacity-50 cursor-pointer"
+                      title={lang === 'en' ? 'Delete Cloud Vault' : 'ক্লাউড ভল্ট মুছুন'}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  {confirmDeleteCloudVault && (
+                    <div className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/50 bg-rose-500/15 px-2.5 py-1 text-[11px]">
+                      <span className="font-semibold text-rose-700 dark:text-rose-200">
+                        {lang === 'en' ? 'Delete cloud copy?' : 'ক্লাউড কপি মুছবেন?'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmDeleteCloudVault(false);
+                          vaultCloudSync.onDeleteCloudVault();
+                        }}
+                        className="rounded bg-rose-600 px-2 py-0.5 font-bold text-white cursor-pointer"
+                      >
+                        {lang === 'en' ? 'Yes' : 'হ্যাঁ'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteCloudVault(false)}
+                        className="rounded border border-slate-400/50 px-2 py-0.5 font-semibold cursor-pointer"
+                      >
+                        {lang === 'en' ? 'No' : 'না'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-indigo-500/20 pt-2 text-[11px] text-slate-600 dark:text-slate-400">
+              <span className="inline-flex items-center gap-1.5">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <span>
+                  {lang === 'en'
+                    ? 'Zero-knowledge AES-256-GCM: Only encrypted ciphertext syncs — your passphrase never leaves this PC.'
+                    : 'জিরো-নলেজ AES-256-GCM: শুধুমাত্র এনক্রিপ্টেড ডেটা সিঙ্ক হয় — আপনার মাস্টার পাসওয়ার্ড কখনোই সার্ভারে যায় না।'}
+                </span>
+              </span>
+              {vaultCloudSync.cloudUpdatedAtMs && (
+                <span className="inline-flex items-center gap-1 font-mono text-[10.5px]">
+                  <Laptop className="h-3 w-3" />
+                  <span>
+                    {new Date(vaultCloudSync.cloudUpdatedAtMs).toLocaleTimeString(
+                      lang === 'bn' ? 'bn-BD' : 'en-GB',
+                      {hour: '2-digit', minute: '2-digit'}
+                    )}
+                  </span>
+                </span>
+              )}
+            </div>
+
+            {vaultCloudSync.feedback && (
+              <p
+                className={`text-xs font-semibold ${
+                  vaultCloudSync.feedback.ok
+                    ? 'text-emerald-700 dark:text-emerald-300'
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {vaultCloudSync.feedback.text}
+              </p>
+            )}
+          </div>
+        )}
 
         {!vaultUnlocked ? (
           <form onSubmit={handleVaultSubmit} className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#070E17] p-5 space-y-4">

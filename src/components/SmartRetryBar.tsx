@@ -15,13 +15,13 @@ export interface RetryPresetSpec {
 export const RETRY_PRESETS: Record<RetryPresetId, RetryPresetSpec> = {
   turbo: {
     id: 'turbo',
-    labelEn: 'Turbo · 1s',
-    labelBn: 'টার্বো · ১সে.',
-    retryIntervalSec: 1,
-    maxAttemptsPerDate: 30,
-    baseCooldownSec: 12,
-    hintEn: 'Peak slot drop speed (1s hits, 12s block cooldown)',
-    hintBn: 'সর্বোচ্চ গতি (১ সেকেন্ড পরপর হিট, ব্লক হলে ১২সে. কুলডাউন)',
+    labelEn: 'Turbo · 0.7s',
+    labelBn: 'টার্বো · ০.৭সে.',
+    retryIntervalSec: 0.7,
+    maxAttemptsPerDate: 36,
+    baseCooldownSec: 10,
+    hintEn: 'Ultra-fast peak slot drop speed (0.7s hits + 900ms OTP sync, 10s block cooldown)',
+    hintBn: 'সর্বোচ্চ টার্বো গতি (০.৭ সেকেন্ড হিট + দ্রুত OTP সিঙ্ক, ব্লক হলে ১০সে. কুলডাউন)',
   },
   balanced: {
     id: 'balanced',

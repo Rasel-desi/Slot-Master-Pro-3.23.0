@@ -6,7 +6,25 @@ import {OtpReceiveLinkBar} from './components/OtpReceiveLinkBar';
 import {RunConsole} from './components/RunConsole';
 import {TopSlotOpenBanner} from './components/TopSlotOpenBanner';
 import {VersionUpdateBanner} from './components/VersionUpdateBanner';
+import {LiveBroadcastBanner} from './components/LiveBroadcastBanner';
+import {ExpiryRenewalBanner} from './components/ExpiryRenewalBanner';
+import {SelfRenewalModal} from './components/SelfRenewalModal';
+import {findProfileIdentityMismatches} from './components/PreDropReadinessBar';
 import {SessionLimitOverlay, type SessionBlockState} from './components/SessionLimitOverlay';
+import {
+  computeCloudProfileFingerprint,
+  deleteCloudProfileById,
+  deleteUserCloudVault,
+  fetchUserCloudProfiles,
+  fetchUserCloudVault,
+  mergeCloudProfilesIntoLocal,
+  pushAllProfilesToCloud,
+  pushEncryptedVaultToCloud,
+  subscribeUserCloudProfiles,
+  syncSingleProfileToCloud,
+  type CloudProfileRecord,
+  type CloudVaultRecord,
+} from './utils/cloudProfileSync';
 import {auth} from './firebase';
 import {
   BUILD_APP_VERSION,
@@ -28,12 +46,15 @@ import {
   isSubscriptionCurrentlyActive,
   loadStoredExtPass,
   releaseActiveSessionLease,
+  reportSubscriberClientVersion,
   signOutUser,
   subscribeAllSubscriptionRequests,
+  subscribeMySubscriptionRequests,
   subscribeSubscriptionConfig,
   subscribeUserSubscription,
   verifyExtensionAccessPass,
   type SubscriptionAppConfig,
+  type SubscriptionRequestRecord,
   type UserSubscriptionRecord,
   type VerifiedExtPassInfo,
 } from './utils/subscriptionService';
@@ -85,6 +106,7 @@ import {
 import {useOnlineStatus} from './hooks/usePWAInstall';
 import type {
   ActiveTab,
+  AndroidDeviceHeartbeat,
   AndroidOtpEvent,
   AudioConfig,
   ConsoleViewMode,
@@ -93,12 +115,15 @@ import type {
   DateServerSyncStatus,
   Language,
   LiveOtpTimerState,
+  LiveSessionLogoutAlert,
+  LiveTabStageInfo,
   LogEntry,
   PaymentSlipRecord,
   ProfileSettings,
   RetryPresetId,
   RoundRobinState,
   ScheduleConfig,
+  SlotDropHistoryEntry,
   SmartRetryConfig,
   ThemeMode,
   VaultCredential,
@@ -119,7 +144,9 @@ import {
 } from './utils/audio';
 import {
   clearEncryptedVault,
+  getRawEncryptedVaultBlob,
   hasEncryptedVault,
+  restoreRawEncryptedVaultBlob,
   saveEncryptedVault,
   unlockEncryptedVault,
 } from './utils/cryptoVault';
@@ -138,6 +165,10 @@ import {
 import {downloadPaymentSlipPng, sharePaymentSlip} from './utils/paymentSlip';
 import {
   buildExtProfilePayload,
+  clearExtCaptchaAlert,
+  clearExtSessionLogoutAlert,
+  focusExtTab,
+  getInstalledExtensionBuildId,
   hitLiveSignIn,
   hitMultiLiveSignIn,
   isChromeExtension,
@@ -145,14 +176,18 @@ import {
   openProfileLiveTab,
   pushOtpToLiveTab,
   queryBoundProfileTabs,
+  readExtLiveCaptchaAlert,
   readExtLiveDateServerStatus,
   readExtLiveOtpTimerState,
+  readExtLiveSessionLogoutAlert,
+  readExtLiveTabStages,
   requestExtLiveDateServerCheck,
   resendLiveOtp,
   saveExtUiState,
   sendExtMessage,
   subscribeExtStorageEvents,
   syncExtActiveProfile,
+  type ExtLiveCaptchaAlert,
   type ExtLiveDateServerStatus,
 } from './utils/extRuntime';
 import {syncProfileLabel} from './utils/profileLabel';
@@ -163,6 +198,8 @@ import promoBannerUrl from './assets/images/ivac_promo_banner_1797159605260.jpg'
 const BANNER_URL = promoBannerUrl;
 const STORAGE_PROFILES_KEY = 'ivac_pro_profiles_v1';
 const STORAGE_PREFS_KEY = 'ivac_pro_prefs_v1';
+const STORAGE_BOOKING_HISTORY_KEY = 'smp_local_booking_history_v1';
+const STORAGE_SLOT_DROP_HISTORY_KEY = 'smp_slot_drop_history_v1';
 
 function isUntouchedDummyProfile(p: ProfileSettings): boolean {
   if (p.isDemo || p.id === DEMO_PROFILE_ID) return false;
@@ -377,6 +414,119 @@ export default function App() {
   );
 
   const [profiles, setProfiles] = useState<ProfileSettings[]>(initialProfiles);
+  const [cloudAutoSync, setCloudAutoSync] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('smp_cloud_profile_autosync_v1');
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [cloudProfiles, setCloudProfiles] = useState<CloudProfileRecord[]>([]);
+  const [cloudSyncBusy, setCloudSyncBusy] = useState(false);
+  const [cloudLastSyncedAtMs, setCloudLastSyncedAtMs] = useState<number | null>(null);
+  const [cloudLastDeviceLabel, setCloudLastDeviceLabel] = useState('');
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const cloudSyncedFingerprintsRef = useRef<Map<string, string>>(new Map());
+  const cloudInitializedUidRef = useRef<string | null>(null);
+  const [cloudVaultMeta, setCloudVaultMeta] = useState<CloudVaultRecord | null>(null);
+  const [cloudVaultBusy, setCloudVaultBusy] = useState(false);
+  const [cloudVaultFeedback, setCloudVaultFeedback] = useState<{ok: boolean; text: string} | null>(
+    null
+  );
+  const [bookingHistory, setBookingHistory] = useState<PaymentSlipRecord[]>(() => {
+    const map = new Map<string, PaymentSlipRecord>();
+    try {
+      const raw = window.localStorage.getItem(STORAGE_BOOKING_HISTORY_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          for (const rec of parsed) {
+            if (rec && typeof rec.refId === 'string' && rec.refId) {
+              map.set(rec.refId, rec as PaymentSlipRecord);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed local history
+    }
+    for (const p of initialProfiles) {
+      if (p.lastConfirmed?.refId && !map.has(p.lastConfirmed.refId)) {
+        map.set(p.lastConfirmed.refId, p.lastConfirmed);
+      }
+    }
+    return Array.from(map.values())
+      .sort((a, b) => (b.confirmedAt || '').localeCompare(a.confirmedAt || ''))
+      .slice(0, 200);
+  });
+
+  // Agency Shift Operator / Staff Attribution (localStorage-persisted)
+  const [operators, setOperators] = useState<string[]>(() => {
+    try {
+      const raw = window.localStorage.getItem('smp_agency_operators_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const cleaned = parsed
+            .map((v) => String(v || '').trim())
+            .filter(Boolean);
+          if (cleaned.length > 0) return Array.from(new Set(cleaned));
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return ['Main Operator'];
+  });
+  const [activeOperator, setActiveOperator] = useState<string>(() => {
+    try {
+      const saved = window.localStorage.getItem('smp_active_operator_v1');
+      if (saved && saved.trim()) return saved.trim();
+    } catch {
+      // ignore
+    }
+    return 'Main Operator';
+  });
+  const activeOperatorRef = useRef(activeOperator);
+  activeOperatorRef.current = activeOperator;
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('smp_agency_operators_v1', JSON.stringify(operators));
+    } catch {
+      // ignore
+    }
+  }, [operators]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('smp_active_operator_v1', activeOperator);
+    } catch {
+      // ignore
+    }
+  }, [activeOperator]);
+
+  const handleAddOperator = useCallback((name: string) => {
+    const cleaned = name.trim();
+    if (!cleaned) return;
+    setOperators((prev) => (prev.includes(cleaned) ? prev : [...prev, cleaned]));
+  }, []);
+
+  const handleRemoveOperator = useCallback((name: string) => {
+    setOperators((prev) => {
+      const next = prev.filter((item) => item !== name);
+      if (next.length === 0) return prev;
+      setActiveOperator((curr) => (curr === name ? next[0] : curr));
+      return next;
+    });
+  }, []);
+
+  const [mySubscriptionRequests, setMySubscriptionRequests] = useState<
+    SubscriptionRequestRecord[]
+  >([]);
+  const [renewalModalOpen, setRenewalModalOpen] = useState(false);
+  const [remoteLogoutNotice, setRemoteLogoutNotice] = useState<string | null>(null);
   const firstRealInitial =
     initialProfiles.find((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID) || null;
   const [activeProfileId, setActiveProfileId] = useState<string>(() => {
@@ -438,7 +588,39 @@ export default function App() {
   ]);
 
   const [otpEvents, setOtpEvents] = useState<AndroidOtpEvent[]>([]);
+  const [deviceHeartbeats, setDeviceHeartbeats] = useState<AndroidDeviceHeartbeat[]>([]);
   const [liveOtpTimer, setLiveOtpTimer] = useState<LiveOtpTimerState | null>(null);
+  const [liveTabStages, setLiveTabStages] = useState<LiveTabStageInfo[]>([]);
+  const serverSyncRef = useRef(serverSync);
+  serverSyncRef.current = serverSync;
+  const liveTabStagesRef = useRef(liveTabStages);
+  liveTabStagesRef.current = liveTabStages;
+  const [liveCaptchaAlert, setLiveCaptchaAlert] = useState<ExtLiveCaptchaAlert | null>(null);
+  const [liveSessionLogoutAlert, setLiveSessionLogoutAlert] =
+    useState<LiveSessionLogoutAlert | null>(null);
+  const [dropFocusMode, setDropFocusMode] = useState(false);
+  const [otpRequestedAtByProfile, setOtpRequestedAtByProfile] = useState<Record<string, number>>(
+    {}
+  );
+  const [slotDropHistory, setSlotDropHistory] = useState<SlotDropHistoryEntry[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_SLOT_DROP_HISTORY_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return (parsed as SlotDropHistoryEntry[])
+            .filter((x) => x && typeof x.timestamp === 'number')
+            .slice(0, 300);
+        }
+      }
+    } catch {
+      // Ignore malformed drop history
+    }
+    return [];
+  });
+  const lastCaptchaAlertIdRef = useRef<string>('');
+  const lastLogoutAlertIdRef = useRef<string>('');
+  const reportedClientVersionKeyRef = useRef<string>('');
   const [otpTimerNow, setOtpTimerNow] = useState<number>(() => Date.now());
   const [liveSyncEnabled, setLiveSyncEnabled] = useState(true);
   const [lastSyncStatus, setLastSyncStatus] = useState<'connected' | 'polling' | 'error'>('connected');
@@ -659,8 +841,13 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [isOnline, handleCheckExtensionUpdate]);
 
+  const lastExtAssistantSyncRef = useRef<string>('');
+
   useEffect(() => {
     if (!isChromeExtension()) return;
+    if (!appEnabled) {
+      lastExtAssistantSyncRef.current = 'off';
+    }
     sendExtMessage({type: 'TOGGLE_APP_POWER', enabled: appEnabled});
   }, [appEnabled]);
 
@@ -670,6 +857,17 @@ export default function App() {
       profileStates[activeProfile.id]?.status === 'running'
         ? activeProfile
         : profiles.find((p) => profileStates[p.id]?.status === 'running') || null;
+    const nextSyncKey = runningTarget
+      ? `running:${runningTarget.id}:${runningTarget.androidPairingCode || ''}`
+      : activeRunStatus === 'paused'
+        ? 'paused'
+        : activeRunStatus === 'stopped'
+          ? 'stopped'
+          : 'idle';
+
+    if (nextSyncKey === lastExtAssistantSyncRef.current) return;
+    lastExtAssistantSyncRef.current = nextSyncKey;
+
     if (runningTarget) {
       sendExtMessage({
         type: 'START_ASSISTANT',
@@ -774,6 +972,63 @@ export default function App() {
       }
     }
   }, [profiles]);
+
+  // Persist local booking history
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_BOOKING_HISTORY_KEY, JSON.stringify(bookingHistory.slice(0, 200)));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [bookingHistory]);
+
+  // Persist live slot opening history chart entries (max 300)
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_SLOT_DROP_HISTORY_KEY,
+        JSON.stringify(slotDropHistory.slice(0, 300))
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [slotDropHistory]);
+
+  const recordSlotDropHistory = useCallback(
+    (
+      missionName: string,
+      centerName: string,
+      dates: string[],
+      source: SlotDropHistoryEntry['source'],
+      explicitCount?: number
+    ) => {
+      const now = Date.now();
+      const cur = activeProfileRef.current;
+      setSlotDropHistory((prev) => {
+        // Deduplicate automatic server probes within 15 minutes for the same center
+        if (source !== 'manual') {
+          const recentSame = prev.find(
+            (e) => e.centerName === centerName && now - e.timestamp < 15 * 60 * 1000
+          );
+          if (recentSame) return prev;
+        }
+        const entry: SlotDropHistoryEntry = {
+          id: `drop-${now}-${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: now,
+          missionId: cur?.missionId || '',
+          missionName: missionName || 'IVAC',
+          centerId: cur?.centerId || '',
+          centerName: centerName || 'Center',
+          visaCategory: cur?.visaCategory || 'General',
+          datesCount: explicitCount ?? Math.max(1, dates.length),
+          sampleDate: dates[0] || '',
+          source,
+        };
+        return [entry, ...prev].slice(0, 300);
+      });
+    },
+    []
+  );
 
   const addLog = useCallback(
     (
@@ -910,6 +1165,12 @@ export default function App() {
         (!pushToLive && clean.length === 6 && clean !== prevOtp && clean.length > prevOtp.length);
 
       if (shouldAutoPush) {
+        setOtpRequestedAtByProfile((prev) => {
+          if (!(profileId in prev)) return prev;
+          const next = {...prev};
+          delete next[profileId];
+          return next;
+        });
         if (target && isChromeExtension()) {
           syncExtActiveProfile(target, profilesRef.current);
           pushOtpToLiveTab(clean, {
@@ -948,6 +1209,15 @@ export default function App() {
 
       lastSignInProfileIdRef.current = target.id;
       setActiveProfileId(target.id);
+      const now = Date.now();
+      setOtpTimerNow(now);
+      setOtpRequestedAtByProfile((prev) => ({...prev, [target.id]: now}));
+      setLiveSessionLogoutAlert((prev) =>
+        prev && (!prev.profileId || prev.profileId === target.id) ? null : prev
+      );
+      if (isChromeExtension()) {
+        clearExtSessionLogoutAlert();
+      }
       updateProfileState(target.id, (prev) => ({
         ...prev,
         stage: 'login',
@@ -976,6 +1246,9 @@ export default function App() {
       if (!target) return;
       lastSignInProfileIdRef.current = target.id;
       setActiveProfileId(target.id);
+      const now = Date.now();
+      setOtpTimerNow(now);
+      setOtpRequestedAtByProfile((prev) => ({...prev, [target.id]: now}));
       updateProfileState(target.id, (prev) => ({
         ...prev,
         loginOtp: '',
@@ -1031,6 +1304,16 @@ export default function App() {
 
     lastSignInProfileIdRef.current = allowedPrepared[0].id;
     setActiveProfileId(allowedPrepared[0].id);
+
+    const now = Date.now();
+    setOtpTimerNow(now);
+    setOtpRequestedAtByProfile((prev) => {
+      const next = {...prev};
+      for (const target of allowedPrepared) {
+        next[target.id] = now;
+      }
+      return next;
+    });
 
     for (const target of allowedPrepared) {
       updateProfileState(target.id, (prev) => ({
@@ -1122,6 +1405,10 @@ export default function App() {
     delete dateIdxMapRef.current[id];
     if (activeProfileId === id && fallbackActive) {
       setActiveProfileId(fallbackActive.id);
+    }
+    if (cloudAutoSync && authUser?.uid && authUser.emailVerified) {
+      cloudSyncedFingerprintsRef.current.delete(id);
+      void deleteCloudProfileById(authUser.uid, id).catch(() => {});
     }
     addLog(
       'warn',
@@ -1357,6 +1644,20 @@ export default function App() {
     (profileId: string, onlyFailed = false) => {
       const target = profilesRef.current.find((p) => p.id === profileId);
       if (!target) return;
+
+      // Hard pre-upload safeguard: block upload when Passport or DOB mismatches extracted PDF #1
+      const identityMismatches = findProfileIdentityMismatches(target);
+      if (identityMismatches.length > 0) {
+        const summaryEn = identityMismatches.map((m) => m.reasonEn).join(' | ');
+        const summaryBn = identityMismatches.map((m) => m.reasonBn).join(' | ');
+        addLog(
+          'error',
+          `Upload blocked for ${target.label}: ${summaryEn}`,
+          `${target.label}-এর আপলোড ব্লক করা হয়েছে: ${summaryBn}`,
+          target
+        );
+        return;
+      }
 
       const slotsToRun = target.webfiles.filter((slot) =>
         onlyFailed ? slot.status === 'failed' : Boolean(slot.fileName) || slot.slotIndex < 4
@@ -1654,8 +1955,75 @@ export default function App() {
         target
       );
       sendBookingWebhook('slot_found', target, chosenDate, chosenTime);
+      if (!target.isDemo && target.id !== DEMO_PROFILE_ID) {
+        const mission = IVAC_MISSIONS.find((m) => m.id === target.missionId);
+        const center = mission?.centers.find((c) => c.id === target.centerId);
+        recordSlotDropHistory(
+          mission?.nameEn || target.missionId,
+          center?.nameEn || target.centerId,
+          [chosenDate],
+          'live_tab'
+        );
+      }
     },
-    [addLog, sendBookingWebhook, updateProfileState]
+    [addLog, recordSlotDropHistory, sendBookingWebhook, updateProfileState]
+  );
+
+  const handleSendDelayedOtpTelegramAlert = useCallback(
+    (profileId: string) => {
+      const target = profilesRef.current.find((p) => p.id === profileId) || activeProfileRef.current;
+      const cfg = webhookRef.current;
+      if (!hasActiveWebhookChannel(cfg)) {
+        addLog(
+          'warn',
+          'Configure Telegram or Discord webhook in Settings to receive delayed OTP alerts.',
+          'বিলম্বিত OTP অ্যালার্ট পেতে সেটিংস থেকে Telegram বা Discord ওয়েবহুক যুক্ত করুন।',
+          target
+        );
+        return;
+      }
+      const mission = IVAC_MISSIONS.find((m) => m.id === target.missionId);
+      const center = mission?.centers.find((c) => c.id === target.centerId);
+      dispatchWebhookNotification(cfg, {
+        eventType: 'otp_delayed',
+        profileLabel: target.label,
+        applicantName: target.extractedApplicant?.fullName || target.applicantName || undefined,
+        missionName: mission?.nameEn || target.missionId,
+        centerName: center?.nameEn || target.centerId,
+        visaCategory: target.visaCategory,
+        date: target.preferredDates[0] || 'Pending OTP',
+        timeSlot: target.simPhone || target.phone || 'Check SIM SMS',
+        paymentProvider: target.paymentProvider,
+        triggeredAt: new Date().toLocaleString(),
+      })
+        .then((res) => {
+          const okChannels = res.results.filter((r) => r.ok).map((r) => r.channel);
+          if (okChannels.length > 0) {
+            addLog(
+              'otp',
+              `Delayed OTP fallback alert sent via ${okChannels.join(', ')} for ${target.label}.`,
+              `${target.label}-এর বিলম্বিত OTP সতর্কবার্তা ${okChannels.join(', ')}-এ পাঠানো হয়েছে।`,
+              target
+            );
+          } else {
+            addLog(
+              'warn',
+              'Failed to deliver delayed OTP webhook alert. Check Bot Token / Chat ID.',
+              'বিলম্বিত OTP ওয়েবহুক অ্যালার্ট পাঠানো যায়নি। Bot Token / Chat ID যাচাই করুন।',
+              target
+            );
+          }
+        })
+        .catch(() => {
+          addLog(
+            'warn',
+            'Could not reach Telegram/Discord webhook server.',
+            'টেলিগ্রাম/ডিসকর্ড ওয়েবহুক সার্ভারে সংযোগ করা যায়নি।',
+            target
+          );
+        });
+    },
+    [addLog]
   );
 
   const handleConfirmPayment = useCallback((profileIdOverride?: string) => {
@@ -1688,6 +2056,10 @@ export default function App() {
       mobileNo: target.extractedApplicant?.mobileNo || target.phone || undefined,
       email: target.extractedApplicant?.email || target.email || undefined,
       confirmedAt: new Date().toISOString(),
+      serviceFeeBdt: target.serviceFeeBdt,
+      paidAmountBdt: target.paidAmountBdt,
+      billingNote: target.billingNote,
+      operatorName: target.assignedOperator?.trim() || activeOperatorRef.current || undefined,
     };
 
     playPaymentConfirmedSound(audioRef.current);
@@ -1700,6 +2072,9 @@ export default function App() {
       foundTimeSlot: bookedTime,
     }));
     updateProfile({...target, lastConfirmed: slipRecord});
+    setBookingHistory((prev) =>
+      [slipRecord, ...prev.filter((r) => r.refId !== slipRecord.refId)].slice(0, 200)
+    );
     triggerNotification(
       langRef.current === 'en' ? 'Payment Confirmed!' : 'পেমেন্ট কনফার্ম হয়েছে!',
       `${target.label} — ${bookedDate} (${bookedTime}) · Ref: ${refId}`,
@@ -1713,6 +2088,45 @@ export default function App() {
     );
     sendBookingWebhook('booking_confirmed', target, bookedDate, bookedTime);
   }, [addLog, sendBookingWebhook, updateProfile, updateProfileState]);
+
+  const handleUpdateBookingRecord = useCallback(
+    (refId: string, patch: Partial<PaymentSlipRecord>) => {
+      setBookingHistory((prev) =>
+        prev.map((r) => (r.refId === refId ? {...r, ...patch} : r))
+      );
+      setProfiles((prev) =>
+        prev.map((p) =>
+          p.lastConfirmed?.refId === refId
+            ? {
+                ...p,
+                serviceFeeBdt:
+                  patch.serviceFeeBdt !== undefined ? patch.serviceFeeBdt : p.serviceFeeBdt,
+                paidAmountBdt:
+                  patch.paidAmountBdt !== undefined ? patch.paidAmountBdt : p.paidAmountBdt,
+                billingNote:
+                  patch.billingNote !== undefined ? patch.billingNote : p.billingNote,
+                lastConfirmed: {...p.lastConfirmed, ...patch},
+              }
+            : p
+        )
+      );
+    },
+    []
+  );
+
+  const handleDeleteBookingRecord = useCallback((refId: string) => {
+    setBookingHistory((prev) => prev.filter((r) => r.refId !== refId));
+  }, []);
+
+  const handleClearBookingHistory = useCallback(() => {
+    setBookingHistory([]);
+    addLog(
+      'info',
+      'Cleared local booking history ledger.',
+      'লোকাল বুকিং হিস্ট্রি তালিকা মুছে ফেলা হয়েছে।',
+      {id: 'system', label: 'Booking Ledger'}
+    );
+  }, [addLog]);
 
   const handleDownloadSlip = useCallback(
     async (target: ProfileSettings) => {
@@ -2413,6 +2827,16 @@ export default function App() {
           `লাইভ IVAC ডেট সার্ভার ওপেন হয়েছে! ${dates.length}টি আসল তারিখ শনাক্ত হয়েছে: ${dates.slice(0, 4).join(', ')}`,
           {id: 'server', label: 'Live Date Server'}
         );
+        const curProf = activeProfileRef.current;
+        const mObj = IVAC_MISSIONS.find((m) => m.id === curProf?.missionId) || IVAC_MISSIONS[0];
+        const cObj =
+          mObj?.centers.find((c) => c.id === curProf?.centerId) || mObj?.centers[0];
+        recordSlotDropHistory(
+          mObj?.nameEn || 'IVAC',
+          cObj?.nameEn || 'Center',
+          dates,
+          status.source === 'live_ivac_tab' ? 'live_tab' : 'server_probe'
+        );
       }
 
       // Adaptive Auto-Cooldown on HTTP 429 / 503 / Cloudflare blocks
@@ -2450,7 +2874,7 @@ export default function App() {
         setSmartRetry((prev) => ({...prev, consecutiveBlocks: 0}));
       }
     },
-    [addLog]
+    [addLog, recordSlotDropHistory]
   );
 
   const probeRelayDateServer = useCallback(async () => {
@@ -2690,10 +3114,25 @@ export default function App() {
         }
 
         if (prev.stage === 'slot' || !isDemoProfile) {
-          const dates = p.preferredDates;
+          let dates = p.preferredDates;
           if (dates.length === 0) {
             nextStates[p.id] = {...prev, status: 'paused'};
             continue;
+          }
+
+          // Smart Preferred-Date Auto-Rotation: skip past dates and boost dates currently open on IVAC server
+          if (p.smartDateRotation !== false) {
+            const todayIso = new Date().toISOString().slice(0, 10);
+            const futureOrToday = dates.filter((d) => !/^\d{4}-\d{2}-\d{2}$/.test(d) || d >= todayIso);
+            const activePool = futureOrToday.length > 0 ? futureOrToday : dates;
+            const liveAvailable = new Set(serverSyncRef.current.availableDates || []);
+            if (liveAvailable.size > 0) {
+              const boosted = activePool.filter((d) => liveAvailable.has(d));
+              const rest = activePool.filter((d) => !liveAvailable.has(d));
+              dates = [...boosted, ...rest];
+            } else {
+              dates = activePool;
+            }
           }
 
           if (clampedNext > 1) {
@@ -2707,6 +3146,7 @@ export default function App() {
           const date = dates[idx];
           const dateAttempt = Math.min(p.maxAttemptsPerDate, prev.currentDateAttempt + 1);
           const completedCycle = idx === dates.length - 1;
+          const nextCycle = completedCycle ? prev.cycle + 1 : prev.cycle;
           dateIdxMapRef.current[p.id] = (idx + 1) % dates.length;
 
           // Demo slot hit & demo booking are strictly restricted to the Demo Sandbox Profile ONLY!
@@ -2735,6 +3175,58 @@ export default function App() {
             continue;
           }
 
+          // Auto-Failover to Next Ready Profile on Block / Exhausted Retries
+          if (!isDemoProfile && p.autoFailoverOnBlock !== false) {
+            const tabBlocked = liveTabStagesRef.current.some(
+              (st) => st.stage === 'error_recovery' && (st.retryCount || 0) >= 3
+            );
+            const maxCyclesBeforeFailover = Math.max(2, p.maxAttemptsPerDate || 3);
+            const exhaustedCycles = completedCycle && nextCycle >= maxCyclesBeforeFailover;
+            if (tabBlocked || exhaustedCycles) {
+              const nextCandidate = profilesRef.current.find(
+                (cand) =>
+                  cand.id !== p.id &&
+                  !cand.isDemo &&
+                  cand.id !== DEMO_PROFILE_ID &&
+                  cand.preferredDates.length > 0 &&
+                  !cand.lastConfirmed &&
+                  nextStates[cand.id]?.status !== 'running' &&
+                  nextStates[cand.id]?.status !== 'completed' &&
+                  findProfileIdentityMismatches(cand).length === 0
+              );
+              if (nextCandidate) {
+                nextStates[p.id] = {
+                  ...prev,
+                  status: 'paused',
+                  attempts: nextAttempt,
+                  cycle: nextCycle,
+                  currentDate: date,
+                  nextInSec: safeRetry,
+                };
+                const candPrev =
+                  nextStates[nextCandidate.id] ||
+                  buildInitialProfileStates([nextCandidate])[nextCandidate.id];
+                nextStates[nextCandidate.id] = {
+                  ...candPrev,
+                  status: 'running',
+                  stage: 'slot',
+                  currentDate: nextCandidate.preferredDates[0] || date,
+                  currentDateAttempt: 1,
+                  nextInSec: 1,
+                };
+                pendingLogs.push({
+                  level: 'warn',
+                  en: `Auto-Failover: ${p.label} ${tabBlocked ? 'hit repeated IVAC block/errors' : `completed ${nextCycle} empty cycles`}. Switched automatically to ${nextCandidate.label}.`,
+                  bn: `অটো-ফেইলওভার: ${p.label} ${tabBlocked ? 'IVAC ব্লক/ত্রুটিতে আটকে গেছে' : `${nextCycle} বার খালি চেক শেষ করেছে`}। স্বয়ংক্রিয়ভাবে পরবর্তী প্রোফাইল ${nextCandidate.label} চালু করা হয়েছে।`,
+                  profile: nextCandidate,
+                });
+                setActiveProfileId(nextCandidate.id);
+                syncExtActiveProfile(nextCandidate, profilesRef.current);
+                continue;
+              }
+            }
+          }
+
           pendingLogs.push({
             level: 'info',
             en: isDemoProfile
@@ -2749,7 +3241,7 @@ export default function App() {
             ...prev,
             stage: 'slot',
             attempts: nextAttempt,
-            cycle: completedCycle ? prev.cycle + 1 : prev.cycle,
+            cycle: nextCycle,
             currentDate: date,
             currentDateAttempt: completedCycle ? 1 : dateAttempt,
             nextInSec: safeRetry,
@@ -2876,6 +3368,16 @@ export default function App() {
       setOtpEvents((prev) => [evt, ...prev.filter((x) => x.id !== evt.id)].slice(0, 30));
 
       const normalizedCode = (pairingCode || '').trim().toUpperCase();
+      const simDigits = (evt.simPhone || '').replace(/\D/g, '').slice(-10);
+      const simTarget =
+        simDigits.length >= 8
+          ? profilesRef.current.find((p) => {
+              const pSim = (p.simPhone || p.phone || p.extractedApplicant?.mobileNo || '')
+                .replace(/\D/g, '')
+                .slice(-10);
+              return pSim.length >= 8 && pSim === simDigits;
+            })
+          : undefined;
       const signInTarget = lastSignInProfileIdRef.current
         ? profilesRef.current.find((p) => p.id === lastSignInProfileIdRef.current)
         : undefined;
@@ -2884,7 +3386,16 @@ export default function App() {
             (p) => (p.androidPairingCode || '').trim().toUpperCase() === normalizedCode
           )
         : undefined;
-      const targetProfile = signInTarget || pairingTarget || activeProfileRef.current;
+      const targetProfile = simTarget || signInTarget || pairingTarget || activeProfileRef.current;
+
+      if (targetProfile) {
+        setOtpRequestedAtByProfile((prev) => {
+          if (!(targetProfile.id in prev)) return prev;
+          const next = {...prev};
+          delete next[targetProfile.id];
+          return next;
+        });
+      }
 
       const isAutoOtpEnabled = targetProfile ? targetProfile.autoFillOtp !== false : true;
       if (!isAutoOtpEnabled) {
@@ -2910,14 +3421,35 @@ export default function App() {
     [addLog, triggerOtpAlert]
   );
 
-  // Smooth 1-second local countdown tick whenever live IVAC SMS OTP timer OR Auto-Cooldown is active
+  // Smooth 1-second local countdown tick whenever live IVAC SMS OTP timer, delayed OTP watchdog, OR Auto-Cooldown is active
+  const pendingOtpRequestCount = Object.keys(otpRequestedAtByProfile).length;
   useEffect(() => {
     const hasCooldown = Boolean(smartRetry.cooldownUntil);
-    if (!liveOtpTimer?.active && !hasCooldown) return;
+    if (!liveOtpTimer?.active && !hasCooldown && pendingOtpRequestCount === 0) return;
     setOtpTimerNow(Date.now());
     const id = window.setInterval(() => {
       const now = Date.now();
       setOtpTimerNow(now);
+      if (
+        liveOtpTimer?.active &&
+        liveOtpTimer.updatedAt &&
+        now - liveOtpTimer.updatedAt > 20000
+      ) {
+        setLiveOtpTimer(null);
+      }
+      // Expire stale pending OTP watches after 4 minutes
+      setOtpRequestedAtByProfile((prev) => {
+        let changed = false;
+        const next: Record<string, number> = {};
+        for (const [pid, ts] of Object.entries(prev)) {
+          if (now - ts < 240_000) {
+            next[pid] = ts;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
       if (smartRetryRef.current.cooldownUntil && now >= smartRetryRef.current.cooldownUntil) {
         setSmartRetry((prev) => ({
           ...prev,
@@ -2934,15 +3466,58 @@ export default function App() {
       }
     }, 1000);
     return () => window.clearInterval(id);
-  }, [addLog, liveOtpTimer?.active, liveOtpTimer?.updatedAt, smartRetry.cooldownUntil]);
+  }, [
+    addLog,
+    liveOtpTimer?.active,
+    liveOtpTimer?.updatedAt,
+    pendingOtpRequestCount,
+    smartRetry.cooldownUntil,
+  ]);
 
-  // Inside Chrome Extension: receive real-time OTPs, OTP expiry timer & live IVAC step logs directly from background.js/content.js
+  const delayedOtpAlert = useMemo(() => {
+    let best: {profileId: string; profileLabel: string; elapsedSec: number; phone?: string} | null =
+      null;
+    for (const [profileId, startedAt] of Object.entries(otpRequestedAtByProfile)) {
+      const st = profileStates[profileId];
+      if (st?.loginOtp && st.loginOtp.length >= 4) continue;
+      const elapsedSec = Math.floor((otpTimerNow - startedAt) / 1000);
+      if (elapsedSec >= 45 && (!best || elapsedSec > best.elapsedSec)) {
+        const prof = profiles.find((p) => p.id === profileId);
+        if (prof) {
+          best = {
+            profileId,
+            profileLabel: prof.label,
+            elapsedSec,
+            phone: prof.simPhone || prof.phone,
+          };
+        }
+      }
+    }
+    return best;
+  }, [otpRequestedAtByProfile, otpTimerNow, profileStates, profiles]);
+
+  // Inside Chrome Extension: receive real-time OTPs, OTP expiry timer, per-tab stage tracker, Captcha & Session Logout alerts from background.js/content.js
   useEffect(() => {
     if (!isChromeExtension()) return;
     void readExtLiveOtpTimerState().then((cached) => {
       if (cached) {
         setLiveOtpTimer(cached);
         setOtpTimerNow(Date.now());
+      }
+    });
+    void readExtLiveTabStages().then((tabs) => {
+      setLiveTabStages(tabs);
+    });
+    void readExtLiveCaptchaAlert().then((alert) => {
+      if (alert?.active) {
+        lastCaptchaAlertIdRef.current = alert.id;
+        setLiveCaptchaAlert(alert);
+      }
+    });
+    void readExtLiveSessionLogoutAlert().then((alert) => {
+      if (alert?.active) {
+        lastLogoutAlertIdRef.current = alert.id;
+        setLiveSessionLogoutAlert(alert);
       }
     });
     return subscribeExtStorageEvents({
@@ -2967,6 +3542,9 @@ export default function App() {
         );
       },
       onLiveStep: (stepRec) => {
+        if (stepRec.step === 'otp_submit') {
+          setLiveOtpTimer(null);
+        }
         if (!stepRec.detailEn && !stepRec.detailBn) return;
         addLog(
           stepRec.level || 'info',
@@ -2996,8 +3574,85 @@ export default function App() {
         setLiveOtpTimer(timer);
         setOtpTimerNow(Date.now());
       },
+      onLiveTabStages: (tabs) => {
+        setLiveTabStages(tabs);
+      },
+      onLiveCaptchaAlert: (alert) => {
+        if (!alert.active) {
+          setLiveCaptchaAlert(null);
+          return;
+        }
+        setLiveCaptchaAlert(alert);
+        if (alert.id && alert.id !== lastCaptchaAlertIdRef.current) {
+          lastCaptchaAlertIdRef.current = alert.id;
+          if (audioRef.current.enabled) {
+            playSlotFoundSound(audioRef.current);
+          }
+          addLog(
+            'warn',
+            `CAPTCHA detected on "${alert.profileLabel || 'IVAC Tab'}" — automation auto-paused until solved.`,
+            `"${alert.profileLabel || 'IVAC ট্যাব'}"-এ ক্যাপচা এসেছে — সমাধান না হওয়া পর্যন্ত অটো-পজ করা হয়েছে।`,
+            {id: alert.profileId || 'live-ivac', label: alert.profileLabel || 'Live IVAC'}
+          );
+          if (audioRef.current.browserNotifications) {
+            triggerNotification(
+              'CAPTCHA / Turnstile Alert',
+              `${alert.profileLabel || 'IVAC Tab'} paused for manual captcha solve.`,
+              true
+            );
+          }
+        }
+      },
+      onLiveSessionLogoutAlert: (alert) => {
+        if (!alert.active) {
+          setLiveSessionLogoutAlert(null);
+          return;
+        }
+        setLiveSessionLogoutAlert(alert);
+        if (alert.id && alert.id !== lastLogoutAlertIdRef.current) {
+          lastLogoutAlertIdRef.current = alert.id;
+          if (audioRef.current.enabled) {
+            playSlotFoundSound(audioRef.current);
+          }
+          addLog(
+            'warn',
+            `Session logged out on "${alert.profileLabel || 'IVAC Tab'}" — re-sign-in before drop!`,
+            `"${alert.profileLabel || 'IVAC ট্যাব'}"-এর সেশন লগআউট হয়ে গেছে — স্লট ছাড়ার আগেই আবার সাইন-ইন করুন!`,
+            {id: alert.profileId || 'live-ivac', label: alert.profileLabel || 'Live IVAC'}
+          );
+          if (audioRef.current.browserNotifications) {
+            triggerNotification(
+              langRef.current === 'en' ? 'IVAC Session Logged Out!' : 'IVAC সেশন লগআউট হয়েছে!',
+              `${alert.profileLabel || 'IVAC Tab'} returned to /signin. Re-sign-in now.`,
+              true
+            );
+          }
+        }
+      },
     });
   }, [addLog, applyLiveDateServerStatus, handleIncomingAndroidOtp, triggerSlotFound]);
+
+  const handleToggleQuickAudioMute = useCallback(() => {
+    const nextEnabled = !audioRef.current.enabled;
+    setAudio((prev) => ({...prev, enabled: nextEnabled}));
+    if (!nextEnabled) {
+      handleStopEmergencySiren();
+      addLog(
+        'info',
+        'Sound alerts muted & emergency siren silenced (Alt+M).',
+        'সব অ্যালার্ট সাউন্ড মিউট এবং সাইরেন বন্ধ করা হয়েছে (Alt+M)।',
+        {id: 'system', label: 'Audio'}
+      );
+    } else {
+      unlockAudioContext();
+      addLog(
+        'success',
+        'Sound alerts unmuted and ready (Alt+M).',
+        'অ্যালার্ট সাউন্ড পুনরায় চালু করা হয়েছে (Alt+M)।',
+        {id: 'system', label: 'Audio'}
+      );
+    }
+  }, [addLog, handleStopEmergencySiren]);
 
   // Global non-intrusive keyboard hotkeys for live slot drops (never fires inside input/textarea/select)
   useEffect(() => {
@@ -3016,7 +3671,31 @@ export default function App() {
       const key = e.key.toLowerCase();
       if (key === 'm') {
         e.preventDefault();
-        handleStopEmergencySiren();
+        handleToggleQuickAudioMute();
+      } else if (key === 'f') {
+        e.preventDefault();
+        setDropFocusMode((prev) => !prev);
+      } else if (key === 't') {
+        e.preventDefault();
+        const nextPreset: RetryPresetId =
+          smartRetryRef.current.preset === 'turbo' ? 'balanced' : 'turbo';
+        handleSelectRetryPreset(nextPreset);
+      } else if (key === 'n') {
+        e.preventDefault();
+        const list = profilesRef.current;
+        if (list.length > 1) {
+          const curIdx = list.findIndex((p) => p.id === activeProfileRef.current.id);
+          const nextProfile = list[(curIdx + 1) % list.length];
+          if (nextProfile) {
+            setActiveProfileId(nextProfile.id);
+            addLog(
+              'info',
+              `Switched active profile to "${nextProfile.label}" (Alt+N).`,
+              `প্রোফাইল পরিবর্তন হয়েছে: "${nextProfile.label}" (Alt+N)।`,
+              nextProfile
+            );
+          }
+        }
       } else if (key === '1') {
         e.preventDefault();
         setConsoleViewMode('cards');
@@ -3048,11 +3727,13 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    addLog,
     handleCheckRealDateServer,
     handleHitSelectedSignIn,
     handlePauseSelected,
+    handleSelectRetryPreset,
     handleStartSelected,
-    handleStopEmergencySiren,
+    handleToggleQuickAudioMute,
   ]);
 
   const allPairingCodesKey = useMemo(
@@ -3068,6 +3749,37 @@ export default function App() {
         .join(','),
     [profiles]
   );
+
+  // Live Android OTP Sender phone heartbeat monitor (every 15s)
+  const refreshDeviceHeartbeats = useCallback(async () => {
+    if (!allPairingCodesKey) {
+      setDeviceHeartbeats([]);
+      return;
+    }
+    try {
+      const res = await fetch(
+        `/api/otp/heartbeats?codes=${encodeURIComponent(allPairingCodesKey)}`,
+        {cache: 'no-store'}
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as {ok?: boolean; devices?: AndroidDeviceHeartbeat[]};
+      if (data?.ok && Array.isArray(data.devices)) {
+        setDeviceHeartbeats(data.devices);
+      }
+    } catch {
+      // Non-fatal heartbeat poll error
+    }
+  }, [allPairingCodesKey]);
+
+  useEffect(() => {
+    if (!appEnabled || mobileSenderMode || !allPairingCodesKey) return;
+    void refreshDeviceHeartbeats();
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void refreshDeviceHeartbeats();
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [allPairingCodesKey, appEnabled, mobileSenderMode, refreshDeviceHeartbeats]);
 
   // Real-time Android OTP Relay Polling (/api/otp/latest) across ALL profiles' pairing codes (Web App only; Extension background.js handles relay polling natively)
   useEffect(() => {
@@ -3116,6 +3828,7 @@ export default function App() {
                   otpCode: msg.otpCode,
                   kind: msg.kind === 'payment' ? 'payment' : 'login',
                   receivedAt: new Date(msg.receivedAt).toLocaleTimeString(),
+                  simPhone: msg.simPhone || undefined,
                 },
                 false,
                 code
@@ -3530,6 +4243,90 @@ export default function App() {
     }
   }, [activeAppVersion]);
 
+  // Report installed extension/web version + login device history once per session
+  useEffect(() => {
+    if (!authReady || !hasVerifiedAuthUser || !authUser?.uid || !userSubscription) return;
+    if (userSubscription.status === 'suspended') return;
+    const mode: 'extension' | 'web' = isExtMode ? 'extension' : 'web';
+    const installedVer = BUILD_APP_VERSION;
+    const buildId = getInstalledExtensionBuildId() || BUILD_APP_VERSION;
+    const key = `${authUser.uid}:${mode}:${installedVer}:${buildId}:${browserDeviceId}`;
+    if (reportedClientVersionKeyRef.current === key) return;
+    reportedClientVersionKeyRef.current = key;
+    void reportSubscriberClientVersion(authUser.uid, {
+      version: installedVer,
+      buildId,
+      mode,
+      deviceId: browserDeviceId,
+      deviceLabel: browserDeviceLabel,
+      existingDevices: userSubscription.recentDevices,
+    });
+  }, [
+    authReady,
+    hasVerifiedAuthUser,
+    authUser?.uid,
+    userSubscription,
+    isExtMode,
+    browserDeviceId,
+    browserDeviceLabel,
+  ]);
+
+  // Track local sign-in timestamp & enforce Admin 1-Click Remote Logout in real time
+  useEffect(() => {
+    if (!authReady || !hasVerifiedAuthUser || !authUser?.uid || isAdminUser) return;
+    const key = `smp_local_signin_at_${authUser.uid}`;
+    let localSignInAtMs = 0;
+    try {
+      const existing = Number(window.localStorage.getItem(key) || '0');
+      if (existing > 0) {
+        localSignInAtMs = existing;
+      } else {
+        localSignInAtMs = Date.now();
+        window.localStorage.setItem(key, String(localSignInAtMs));
+      }
+    } catch {
+      localSignInAtMs = Date.now();
+    }
+
+    const forcedAt = Number(userSubscription?.forceLogoutAtMs || 0);
+    if (forcedAt > 0 && forcedAt > localSignInAtMs) {
+      try {
+        window.localStorage.removeItem(key);
+      } catch {
+        // ignore
+      }
+      setRemoteLogoutNotice(
+        langRef.current === 'bn'
+          ? 'নিরাপত্তার কারণে অ্যাডমিন আপনার সেশন রিমোটলি লগআউট করেছেন। পুনরায় লগইন করুন।'
+          : 'Your session was remotely logged out by Admin for security. Please sign in again.'
+      );
+      handleGlobalSignOut();
+    }
+  }, [
+    authReady,
+    hasVerifiedAuthUser,
+    authUser?.uid,
+    isAdminUser,
+    userSubscription?.forceLogoutAtMs,
+    handleGlobalSignOut,
+  ]);
+
+  // Subscribe to current user's own renewal/payment requests so we can show pending status in banner/modal
+  useEffect(() => {
+    if (!authReady || !hasVerifiedAuthUser || !authUser?.uid || isAdminUser) {
+      setMySubscriptionRequests([]);
+      return;
+    }
+    const unsub = subscribeMySubscriptionRequests(
+      authUser.uid,
+      (list) => setMySubscriptionRequests(list),
+      () => {
+        // ignore non-fatal listener error
+      }
+    );
+    return () => unsub();
+  }, [authReady, hasVerifiedAuthUser, authUser?.uid, isAdminUser]);
+
   useEffect(() => {
     if (!hasAppVersionUpdate) return;
     if (notifiedVersionRef.current === activeAppVersion) return;
@@ -3557,6 +4354,502 @@ export default function App() {
     lastSeenAppVersion,
     notificationPermission,
   ]);
+
+  const canUseCloudProfileSync = Boolean(
+    authReady && hasVerifiedAuthUser && authUser?.uid && hasSubscriptionAccess && !mobileSenderMode
+  );
+  const cloudSyncUid = canUseCloudProfileSync ? authUser?.uid || null : null;
+
+  const handleToggleCloudAutoSync = useCallback((next: boolean) => {
+    setCloudAutoSync(next);
+    try {
+      window.localStorage.setItem('smp_cloud_profile_autosync_v1', next ? '1' : '0');
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  // Real-time Multi-PC Cloud Profile Sync listener (strictly gated on verified auth; never writes inside onSnapshot)
+  useEffect(() => {
+    if (!cloudSyncUid) {
+      setCloudProfiles([]);
+      cloudInitializedUidRef.current = null;
+      return;
+    }
+    const unsub = subscribeUserCloudProfiles(
+      cloudSyncUid,
+      (docs) => {
+        setCloudProfiles(docs);
+        setCloudSyncError(null);
+        if (docs.length > 0) {
+          const newest = docs[0];
+          setCloudLastSyncedAtMs(newest.clientUpdatedAtMs || Date.now());
+          if (newest.sourceDeviceLabel) {
+            setCloudLastDeviceLabel(newest.sourceDeviceLabel);
+          }
+        }
+        cloudInitializedUidRef.current = cloudSyncUid;
+
+        if (!cloudAutoSync) return;
+        const merged = mergeCloudProfilesIntoLocal(profilesRef.current, docs);
+        if (merged.changed) {
+          for (const p of merged.mergedProfiles) {
+            if (!p.isDemo && p.id !== DEMO_PROFILE_ID) {
+              cloudSyncedFingerprintsRef.current.set(p.id, computeCloudProfileFingerprint(p));
+            }
+          }
+          setProfiles(ensureDemoSandboxProfile(merged.mergedProfiles));
+          addLog(
+            'sync',
+            `Cloud Sync: merged ${merged.addedCount} new & ${merged.updatedCount} updated profile(s) from another PC.`,
+            `ক্লাউড সিঙ্ক: অন্য পিসি থেকে ${merged.addedCount}টি নতুন এবং ${merged.updatedCount}টি আপডেট প্রোফাইল যুক্ত হয়েছে।`,
+            {id: 'system', label: 'Cloud Sync'}
+          );
+        } else {
+          for (const docItem of docs) {
+            const localMatch = profilesRef.current.find((p) => p.id === docItem.id);
+            if (localMatch) {
+              cloudSyncedFingerprintsRef.current.set(
+                localMatch.id,
+                computeCloudProfileFingerprint(localMatch)
+              );
+            }
+          }
+        }
+      },
+      (err) => {
+        console.warn('[SlotMasterPro] Cloud profile sync listener warning:', err);
+        setCloudSyncError(
+          lang === 'en' ? 'Cloud sync temporarily unavailable.' : 'ক্লাউড সিঙ্ক সাময়িকভাবে বিচ্ছিন্ন আছে।'
+        );
+      }
+    );
+    return () => unsub();
+  }, [addLog, cloudAutoSync, cloudSyncUid, lang]);
+
+  // Debounced Auto-Push of dirty local profiles (skipping no-op writes to conserve Firestore quota)
+  useEffect(() => {
+    if (!cloudSyncUid || !cloudAutoSync) return;
+    if (cloudInitializedUidRef.current !== cloudSyncUid) return;
+
+    const realLocal = profiles.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID);
+    const dirty = realLocal.filter(
+      (p) => cloudSyncedFingerprintsRef.current.get(p.id) !== computeCloudProfileFingerprint(p)
+    );
+    if (dirty.length === 0) return;
+
+    const timer = window.setTimeout(async () => {
+      try {
+        setCloudSyncBusy(true);
+        if (dirty.length === 1) {
+          const res = await syncSingleProfileToCloud(cloudSyncUid, dirty[0]);
+          cloudSyncedFingerprintsRef.current.set(
+            dirty[0].id,
+            computeCloudProfileFingerprint(dirty[0])
+          );
+          setCloudLastSyncedAtMs(res.syncedAtMs);
+          setCloudLastDeviceLabel(res.deviceLabel);
+        } else {
+          const res = await pushAllProfilesToCloud(cloudSyncUid, dirty);
+          for (const p of dirty) {
+            cloudSyncedFingerprintsRef.current.set(p.id, computeCloudProfileFingerprint(p));
+          }
+          setCloudLastSyncedAtMs(res.syncedAtMs);
+          setCloudLastDeviceLabel(res.deviceLabel);
+        }
+        setCloudSyncError(null);
+      } catch (err) {
+        console.warn('[SlotMasterPro] Auto cloud profile push failed:', err);
+        setCloudSyncError(
+          lang === 'en' ? 'Auto-sync failed — click Push All to retry.' : 'অটো-সিঙ্ক ব্যর্থ — আবার চেষ্টা করুন।'
+        );
+      } finally {
+        setCloudSyncBusy(false);
+      }
+    }, 1800);
+
+    return () => window.clearTimeout(timer);
+  }, [cloudAutoSync, cloudSyncUid, lang, profiles]);
+
+  const handlePushAllProfilesToCloud = useCallback(async () => {
+    if (!cloudSyncUid) return;
+    setCloudSyncBusy(true);
+    setCloudSyncError(null);
+    try {
+      const realLocal = profilesRef.current.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID);
+      const res = await pushAllProfilesToCloud(cloudSyncUid, realLocal);
+      for (const p of realLocal) {
+        cloudSyncedFingerprintsRef.current.set(p.id, computeCloudProfileFingerprint(p));
+      }
+      setCloudLastSyncedAtMs(res.syncedAtMs);
+      setCloudLastDeviceLabel(res.deviceLabel);
+      addLog(
+        'sync',
+        `Cloud Sync: pushed ${res.syncedCount} profile(s) from ${res.deviceLabel}.`,
+        `ক্লাউড সিঙ্ক: ${res.syncedCount}টি প্রোফাইল ক্লাউডে সংরক্ষণ করা হয়েছে (${res.deviceLabel})।`,
+        {id: 'system', label: 'Cloud Sync'}
+      );
+    } catch (err) {
+      console.error('[SlotMasterPro] Push all profiles failed:', err);
+      setCloudSyncError(
+        lang === 'en' ? 'Could not push profiles to cloud.' : 'প্রোফাইল ক্লাউডে পাঠানো যায়নি।'
+      );
+    } finally {
+      setCloudSyncBusy(false);
+    }
+  }, [addLog, cloudSyncUid, lang]);
+
+  const handlePullProfilesFromCloud = useCallback(async () => {
+    if (!cloudSyncUid) return;
+    setCloudSyncBusy(true);
+    setCloudSyncError(null);
+    try {
+      const docs = await fetchUserCloudProfiles(cloudSyncUid);
+      setCloudProfiles(docs);
+      const merged = mergeCloudProfilesIntoLocal(profilesRef.current, docs);
+      if (merged.changed) {
+        for (const p of merged.mergedProfiles) {
+          if (!p.isDemo && p.id !== DEMO_PROFILE_ID) {
+            cloudSyncedFingerprintsRef.current.set(p.id, computeCloudProfileFingerprint(p));
+          }
+        }
+        setProfiles(ensureDemoSandboxProfile(merged.mergedProfiles));
+      }
+      setCloudLastSyncedAtMs(Date.now());
+      if (docs[0]?.sourceDeviceLabel) {
+        setCloudLastDeviceLabel(docs[0].sourceDeviceLabel);
+      }
+      addLog(
+        'sync',
+        merged.changed
+          ? `Cloud Sync: pulled ${merged.addedCount} new & ${merged.updatedCount} updated profile(s).`
+          : `Cloud Sync: already up to date (${docs.length} cloud profile(s)).`,
+        merged.changed
+          ? `ক্লাউড সিঙ্ক: ${merged.addedCount}টি নতুন এবং ${merged.updatedCount}টি আপডেট প্রোফাইল আনা হয়েছে।`
+          : `ক্লাউড সিঙ্ক: সব প্রোফাইল ইতিমধ্যেই আপ-টু-ডেট আছে (ক্লাউডে ${docs.length}টি)।`,
+        {id: 'system', label: 'Cloud Sync'}
+      );
+    } catch (err) {
+      console.error('[SlotMasterPro] Pull profiles failed:', err);
+      setCloudSyncError(
+        lang === 'en' ? 'Could not pull profiles from cloud.' : 'ক্লাউড থেকে প্রোফাইল আনা যায়নি।'
+      );
+    } finally {
+      setCloudSyncBusy(false);
+    }
+  }, [addLog, cloudSyncUid, lang]);
+
+  // One-time quota-friendly fetch of encrypted Cloud Vault metadata when signed in
+  useEffect(() => {
+    if (!cloudSyncUid) {
+      setCloudVaultMeta(null);
+      return;
+    }
+    let cancelled = false;
+    void fetchUserCloudVault(cloudSyncUid)
+      .then((rec) => {
+        if (!cancelled) setCloudVaultMeta(rec);
+      })
+      .catch(() => {
+        // Silent fallback if vault does not exist yet
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [cloudSyncUid]);
+
+  const handleSyncSingleProfileToCloud = useCallback(
+    async (profileId: string) => {
+      if (!cloudSyncUid) return;
+      const target = profilesRef.current.find(
+        (p) => p.id === profileId && !p.isDemo && p.id !== DEMO_PROFILE_ID
+      );
+      if (!target) return;
+      setCloudSyncBusy(true);
+      setCloudSyncError(null);
+      try {
+        const res = await syncSingleProfileToCloud(cloudSyncUid, target);
+        cloudSyncedFingerprintsRef.current.set(
+          target.id,
+          computeCloudProfileFingerprint(target)
+        );
+        setCloudLastSyncedAtMs(res.syncedAtMs);
+        setCloudLastDeviceLabel(res.deviceLabel);
+        addLog(
+          'sync',
+          `Cloud Sync: uploaded "${target.label}" to your private cloud.`,
+          `ক্লাউড সিঙ্ক: "${target.label}" প্রোফাইলটি ক্লাউডে সংরক্ষণ করা হয়েছে।`,
+          target
+        );
+      } catch (err) {
+        console.error('[SlotMasterPro] Single profile cloud sync failed:', err);
+        setCloudSyncError(
+          lang === 'en' ? 'Could not sync profile to cloud.' : 'প্রোফাইল ক্লাউডে পাঠানো যায়নি।'
+        );
+      } finally {
+        setCloudSyncBusy(false);
+      }
+    },
+    [addLog, cloudSyncUid, lang]
+  );
+
+  const handleRemoveProfileFromCloud = useCallback(
+    async (profileId: string) => {
+      if (!cloudSyncUid) return;
+      const target = profilesRef.current.find((p) => p.id === profileId);
+      setCloudSyncBusy(true);
+      setCloudSyncError(null);
+      try {
+        await deleteCloudProfileById(cloudSyncUid, profileId);
+        // Keep current fingerprint cached so auto-sync does not immediately re-upload unless edited
+        if (target && !target.isDemo && target.id !== DEMO_PROFILE_ID) {
+          cloudSyncedFingerprintsRef.current.set(
+            target.id,
+            computeCloudProfileFingerprint(target)
+          );
+        }
+        addLog(
+          'sync',
+          `Cloud Sync: removed "${target?.label || profileId}" from Cloud (kept locally on this PC).`,
+          `ক্লাউড সিঙ্ক: "${target?.label || profileId}" ক্লাউড থেকে সরানো হয়েছে (এই পিসিতে সংরক্ষিত আছে)।`,
+          target || {id: 'system', label: 'Cloud Sync'}
+        );
+      } catch (err) {
+        console.error('[SlotMasterPro] Remove profile from cloud failed:', err);
+        setCloudSyncError(
+          lang === 'en' ? 'Could not remove profile from cloud.' : 'ক্লাউড থেকে প্রোফাইল সরানো যায়নি।'
+        );
+      } finally {
+        setCloudSyncBusy(false);
+      }
+    },
+    [addLog, cloudSyncUid, lang]
+  );
+
+  const handlePushEncryptedVaultToCloud = useCallback(async () => {
+    if (!cloudSyncUid) return;
+    const rawBlob = getRawEncryptedVaultBlob();
+    if (!rawBlob) {
+      setCloudVaultFeedback({
+        ok: false,
+        text:
+          lang === 'en'
+            ? 'Create or unlock your local vault first before pushing.'
+            : 'ক্লাউডে পাঠানোর আগে লোকাল ভল্ট তৈরি বা আনলক করুন।',
+      });
+      return;
+    }
+    setCloudVaultBusy(true);
+    setCloudVaultFeedback(null);
+    try {
+      const saved = await pushEncryptedVaultToCloud(
+        cloudSyncUid,
+        rawBlob,
+        vaultCredentials.length
+      );
+      setCloudVaultMeta(saved);
+      setCloudVaultFeedback({
+        ok: true,
+        text:
+          lang === 'en'
+            ? `Encrypted vault synced from ${saved.sourceDeviceLabel} (zero plaintext uploaded).`
+            : `এনক্রিপ্টেড ভল্ট ক্লাউডে সেভ হয়েছে (${saved.sourceDeviceLabel}) — কোনো পিন প্লেইনটেক্সটে যায়নি।`,
+      });
+      addLog(
+        'sync',
+        `Encrypted Cloud Vault pushed (${vaultCredentials.length} credential(s), AES-256-GCM ciphertext only).`,
+        `এনক্রিপ্টেড ক্লাউড ভল্ট সেভ হয়েছে (${vaultCredentials.length}টি পিন/কার্ড, সম্পূর্ণ এনক্রিপ্টেড)।`,
+        {id: 'system', label: 'Cloud Vault'}
+      );
+    } catch (err) {
+      console.error('[SlotMasterPro] Push encrypted cloud vault failed:', err);
+      setCloudVaultFeedback({
+        ok: false,
+        text:
+          lang === 'en'
+            ? 'Failed to upload encrypted vault to cloud.'
+            : 'এনক্রিপ্টেড ভল্ট ক্লাউডে আপলোড করা যায়নি।',
+      });
+    } finally {
+      setCloudVaultBusy(false);
+    }
+  }, [addLog, cloudSyncUid, lang, vaultCredentials.length]);
+
+  const handlePullEncryptedVaultFromCloud = useCallback(async () => {
+    if (!cloudSyncUid) return;
+    setCloudVaultBusy(true);
+    setCloudVaultFeedback(null);
+    try {
+      const rec = await fetchUserCloudVault(cloudSyncUid);
+      setCloudVaultMeta(rec);
+      if (!rec) {
+        setCloudVaultFeedback({
+          ok: false,
+          text:
+            lang === 'en'
+              ? 'No encrypted vault found in your cloud yet.'
+              : 'আপনার ক্লাউডে এখনো কোনো এনক্রিপ্টেড ভল্ট নেই।',
+        });
+        return;
+      }
+      restoreRawEncryptedVaultBlob({
+        salt: rec.salt,
+        iv: rec.iv,
+        ciphertext: rec.ciphertext,
+        updatedAt: new Date(rec.clientUpdatedAtMs || Date.now()).toISOString(),
+      });
+      setVaultInitialized(true);
+      setVaultUnlocked(false);
+      setVaultPassphrase(null);
+      setVaultCredentials([]);
+      setVaultError(null);
+      setCloudVaultFeedback({
+        ok: true,
+        text:
+          lang === 'en'
+            ? `Encrypted vault pulled (${rec.credentialCount} item(s)). Enter your Master Passphrase below to unlock.`
+            : `ক্লাউড থেকে এনক্রিপ্টেড ভল্ট আনা হয়েছে (${rec.credentialCount}টি পিন/কার্ড)। আনলক করতে নিচে মাস্টার পাসওয়ার্ড দিন।`,
+      });
+      addLog(
+        'sync',
+        `Pulled encrypted Cloud Vault from ${rec.sourceDeviceLabel || 'Cloud'} — ready to unlock locally with your passphrase.`,
+        `${rec.sourceDeviceLabel || 'ক্লাউড'} থেকে এনক্রিপ্টেড ভল্ট আনা হয়েছে — এখন মাস্টার পাসওয়ার্ড দিয়ে আনলক করুন।`,
+        {id: 'system', label: 'Cloud Vault'}
+      );
+    } catch (err) {
+      console.error('[SlotMasterPro] Pull encrypted cloud vault failed:', err);
+      setCloudVaultFeedback({
+        ok: false,
+        text:
+          lang === 'en'
+            ? 'Could not pull encrypted vault from cloud.'
+            : 'ক্লাউড থেকে এনক্রিপ্টেড ভল্ট আনা যায়নি।',
+      });
+    } finally {
+      setCloudVaultBusy(false);
+    }
+  }, [addLog, cloudSyncUid, lang]);
+
+  const handleDeleteEncryptedCloudVault = useCallback(async () => {
+    if (!cloudSyncUid) return;
+    setCloudVaultBusy(true);
+    setCloudVaultFeedback(null);
+    try {
+      await deleteUserCloudVault(cloudSyncUid);
+      setCloudVaultMeta(null);
+      setCloudVaultFeedback({
+        ok: true,
+        text:
+          lang === 'en'
+            ? 'Cloud Vault deleted permanently (local PC vault untouched).'
+            : 'ক্লাউড ভল্ট মুছে ফেলা হয়েছে (এই পিসির ভল্ট অক্ষত আছে)।',
+      });
+      addLog(
+        'warn',
+        'Deleted encrypted Cloud Vault copy (local vault kept intact).',
+        'ক্লাউডে থাকা এনক্রিপ্টেড ভল্ট মুছে ফেলা হয়েছে (লোকাল ভল্ট সুরক্ষিত আছে)।',
+        {id: 'system', label: 'Cloud Vault'}
+      );
+    } catch (err) {
+      console.error('[SlotMasterPro] Delete encrypted cloud vault failed:', err);
+      setCloudVaultFeedback({
+        ok: false,
+        text:
+          lang === 'en'
+            ? 'Could not delete cloud vault.'
+            : 'ক্লাউড ভল্ট মুছে ফেলা যায়নি।',
+      });
+    } finally {
+      setCloudVaultBusy(false);
+    }
+  }, [addLog, cloudSyncUid, lang]);
+
+  const localRealProfilesCount = useMemo(
+    () => profiles.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID).length,
+    [profiles]
+  );
+
+  const cloudSyncedIds = useMemo(
+    () => cloudProfiles.map((c) => c.id),
+    [cloudProfiles]
+  );
+
+  const cloudSyncProps = useMemo(
+    () => ({
+      enabled: cloudAutoSync,
+      canSync: canUseCloudProfileSync,
+      userEmail: authUser?.email || null,
+      cloudCount: cloudProfiles.length,
+      localRealCount: localRealProfilesCount,
+      cloudSyncedIds,
+      busy: cloudSyncBusy,
+      lastSyncedAtMs: cloudLastSyncedAtMs,
+      lastDeviceLabel: cloudLastDeviceLabel,
+      error: cloudSyncError,
+      onToggleAutoSync: handleToggleCloudAutoSync,
+      onPushAll: () => {
+        void handlePushAllProfilesToCloud();
+      },
+      onPullNow: () => {
+        void handlePullProfilesFromCloud();
+      },
+      onSyncProfile: (profileId: string) => {
+        void handleSyncSingleProfileToCloud(profileId);
+      },
+      onRemoveProfileFromCloud: (profileId: string) => {
+        void handleRemoveProfileFromCloud(profileId);
+      },
+    }),
+    [
+      authUser?.email,
+      canUseCloudProfileSync,
+      cloudAutoSync,
+      cloudLastDeviceLabel,
+      cloudLastSyncedAtMs,
+      cloudProfiles.length,
+      cloudSyncBusy,
+      cloudSyncError,
+      cloudSyncedIds,
+      handlePullProfilesFromCloud,
+      handlePushAllProfilesToCloud,
+      handleRemoveProfileFromCloud,
+      handleSyncSingleProfileToCloud,
+      handleToggleCloudAutoSync,
+      localRealProfilesCount,
+    ]
+  );
+
+  const vaultCloudSyncProps = useMemo(
+    () => ({
+      canSync: canUseCloudProfileSync,
+      userEmail: authUser?.email || null,
+      hasCloudVault: Boolean(cloudVaultMeta),
+      cloudCredentialCount: cloudVaultMeta?.credentialCount ?? 0,
+      cloudUpdatedAtMs: cloudVaultMeta?.clientUpdatedAtMs ?? null,
+      cloudDeviceLabel: cloudVaultMeta?.sourceDeviceLabel || '',
+      busy: cloudVaultBusy,
+      feedback: cloudVaultFeedback,
+      onPushVault: () => {
+        void handlePushEncryptedVaultToCloud();
+      },
+      onPullVault: () => {
+        void handlePullEncryptedVaultFromCloud();
+      },
+      onDeleteCloudVault: () => {
+        void handleDeleteEncryptedCloudVault();
+      },
+    }),
+    [
+      authUser?.email,
+      canUseCloudProfileSync,
+      cloudVaultBusy,
+      cloudVaultFeedback,
+      cloudVaultMeta,
+      handleDeleteEncryptedCloudVault,
+      handlePullEncryptedVaultFromCloud,
+      handlePushEncryptedVaultToCloud,
+    ]
+  );
 
   const handleAcknowledgeAppVersion = useCallback(() => {
     saveLastSeenAppVersion(activeAppVersion);
@@ -3733,6 +5026,48 @@ export default function App() {
           }, 120);
         }}
       />
+
+      {/* Global Live Admin Broadcast Notice Banner */}
+      <LiveBroadcastBanner
+        lang={lang}
+        active={Boolean(subConfig.broadcastActive)}
+        level={subConfig.broadcastLevel || 'info'}
+        titleEn={subConfig.broadcastTitleEn || ''}
+        titleBn={subConfig.broadcastTitleBn || ''}
+        messageEn={subConfig.broadcastMessageEn || ''}
+        messageBn={subConfig.broadcastMessageBn || ''}
+        updatedAtMs={subConfig.broadcastUpdatedAtMs || 0}
+      />
+
+      {/* Remote Logout Notice Banner (if triggered) */}
+      {remoteLogoutNotice && (
+        <div className="bg-rose-600 text-white px-4 py-2 text-xs font-semibold flex items-center justify-between gap-2">
+          <span>{remoteLogoutNotice}</span>
+          <button
+            type="button"
+            onClick={() => setRemoteLogoutNotice(null)}
+            className="underline cursor-pointer shrink-0"
+          >
+            {lang === 'en' ? 'Dismiss' : 'বন্ধ করুন'}
+          </button>
+        </div>
+      )}
+
+      {/* 3-Day Auto-Expiry Renewal Reminder Banner */}
+      {hasSubscriptionAccess && !isAdminUser && (
+        <ExpiryRenewalBanner
+          lang={lang}
+          subscription={userSubscription}
+          isAdmin={isAdminUser}
+          nowMs={accessClockMs}
+          hasPendingRenewal={mySubscriptionRequests.some(
+            (r) =>
+              r.status === 'pending' &&
+              (!r.requestType || r.requestType === 'payment')
+          )}
+          onOpenRenewModal={() => setRenewalModalOpen(true)}
+        />
+      )}
 
       {/* Universal Copyable OTP Receive Webhook Link — Visible on ALL Panels */}
       <OtpReceiveLinkBar
@@ -3956,8 +5291,46 @@ export default function App() {
             }}
             schedule={schedule}
             onScheduleChange={setSchedule}
+            audioEnabled={audio.enabled}
+            onToggleAudioMute={handleToggleQuickAudioMute}
+            bookingHistory={bookingHistory}
+            onUpdateBookingRecord={handleUpdateBookingRecord}
+            onDeleteBookingRecord={handleDeleteBookingRecord}
+            onClearBookingHistory={handleClearBookingHistory}
             sirenActive={sirenActive}
             onStopSiren={handleStopEmergencySiren}
+            liveTabStages={liveTabStages}
+            liveCaptchaAlert={liveCaptchaAlert}
+            liveSessionLogoutAlert={liveSessionLogoutAlert}
+            onFocusLiveTab={(tabId) => focusExtTab(tabId)}
+            onDismissCaptchaAlert={() => {
+              setLiveCaptchaAlert(null);
+              clearExtCaptchaAlert();
+            }}
+            onDismissSessionLogoutAlert={() => {
+              setLiveSessionLogoutAlert(null);
+              clearExtSessionLogoutAlert();
+            }}
+            dropFocusMode={dropFocusMode}
+            onToggleDropFocusMode={() => setDropFocusMode((prev) => !prev)}
+            deviceHeartbeats={deviceHeartbeats}
+            delayedOtpAlert={delayedOtpAlert}
+            onSendDelayedOtpTelegramAlert={handleSendDelayedOtpTelegramAlert}
+            slotDropHistory={slotDropHistory}
+            onLogManualSlotOpening={(missionName, centerName, dateCount) => {
+              recordSlotDropHistory(missionName, centerName, [], 'manual', dateCount);
+              addLog(
+                'slot',
+                `Logged manual slot opening for ${centerName} (${missionName}).`,
+                `${centerName} (${missionName})-এ ম্যানুয়াল স্লট ওপেন রেকর্ড করা হয়েছে।`
+              );
+            }}
+            onClearSlotDropHistory={() => setSlotDropHistory([])}
+            operators={operators}
+            activeOperator={activeOperator}
+            onSelectActiveOperator={setActiveOperator}
+            onAddOperator={handleAddOperator}
+            onRemoveOperator={handleRemoveOperator}
             onLog={(level, en, bn) => addLog(level, en, bn)}
           />
         )}
@@ -3985,6 +5358,7 @@ export default function App() {
               onRunPdfUploadQueue={runPdfUploadQueue}
               onDownloadSlip={handleDownloadSlip}
               onShareSlip={handleShareSlip}
+              cloudSync={cloudSyncProps}
               onLog={(level, en, bn) => addLog(level, en, bn)}
             />
           </Suspense>
@@ -4006,6 +5380,7 @@ export default function App() {
               onSaveCredential={handleSaveCredential}
               onDeleteCredential={handleDeleteCredential}
               onUpdateProfile={updateProfile}
+              vaultCloudSync={vaultCloudSyncProps}
             />
           </Suspense>
         )}
@@ -4161,6 +5536,8 @@ export default function App() {
                   onSelectProfile={setActiveProfileId}
                   onUpdateProfile={updateProfile}
                   otpEvents={otpEvents}
+                  deviceHeartbeats={deviceHeartbeats}
+                  onRefreshHeartbeats={() => void refreshDeviceHeartbeats()}
                   liveSyncEnabled={liveSyncEnabled}
                   onToggleLiveSync={() => setLiveSyncEnabled((prev) => !prev)}
                   lastSyncStatus={lastSyncStatus}
@@ -4273,6 +5650,23 @@ export default function App() {
           />
         </Suspense>
       )}
+
+      <SelfRenewalModal
+        open={renewalModalOpen}
+        lang={lang}
+        user={authUser}
+        config={subConfig}
+        subscription={userSubscription}
+        myRequests={mySubscriptionRequests}
+        onClose={() => setRenewalModalOpen(false)}
+        onSubmitted={(req) => {
+          addLog(
+            'payment',
+            `Submitted renewal request (${req.planName || req.planId} · TrxID: ${req.transactionId}).`,
+            `রিনিউয়াল রিকোয়েস্ট পাঠানো হয়েছে (${req.planName || req.planId} · TrxID: ${req.transactionId})।`
+          );
+        }}
+      />
     </div>
   );
 }

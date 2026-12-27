@@ -42,14 +42,48 @@ interface StoredOtpMessage {
   sender: string;
   otpCode: string;
   kind: 'login' | 'payment';
+  simPhone?: string;
   preview: string;
   receivedAt: number; // epoch ms
   consumed: boolean;
 }
 
+interface DeviceHeartbeatRecord {
+  pairingCode: string;
+  deviceName: string;
+  simPhone: string;
+  batteryLevel: number | null;
+  lastSeenMs: number;
+}
+
 const OTP_TTL_MS = 3 * 60 * 1000;
+const HEARTBEAT_ONLINE_WINDOW_MS = 45 * 1000;
+const HEARTBEAT_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_MESSAGES_PER_CODE = 15;
 const otpStore = new Map<string, StoredOtpMessage[]>();
+const deviceHeartbeats = new Map<string, DeviceHeartbeatRecord>();
+
+function upsertDeviceHeartbeat(
+  pairingCode: string,
+  opts?: {deviceName?: string; simPhone?: string; batteryLevel?: number | null}
+): DeviceHeartbeatRecord {
+  const existing = deviceHeartbeats.get(pairingCode);
+  const cleanSim = (opts?.simPhone ?? existing?.simPhone ?? '').replace(/[^\d+]/g, '').slice(0, 20);
+  const cleanName = (opts?.deviceName ?? existing?.deviceName ?? '').trim().slice(0, 60);
+  const bat =
+    typeof opts?.batteryLevel === 'number' && Number.isFinite(opts.batteryLevel)
+      ? Math.max(0, Math.min(100, Math.round(opts.batteryLevel)))
+      : existing?.batteryLevel ?? null;
+  const next: DeviceHeartbeatRecord = {
+    pairingCode,
+    deviceName: cleanName || 'Android Phone',
+    simPhone: cleanSim,
+    batteryLevel: bat,
+    lastSeenMs: Date.now(),
+  };
+  deviceHeartbeats.set(pairingCode, next);
+  return next;
+}
 
 // Simple per-IP rate limiter for OTP push endpoint (max 30 requests / min)
 const rateLimits = new Map<string, {count: number; resetAt: number}>();
@@ -196,6 +230,8 @@ async function startServer() {
 
     const senderRaw = typeof body?.sender === 'string' ? body.sender.trim().slice(0, 60) : 'Android';
     const messageRaw = typeof body?.message === 'string' ? body.message.trim().slice(0, 500) : '';
+    const simPhoneRaw = typeof body?.simPhone === 'string' ? body.simPhone.replace(/[^\d+]/g, '').slice(0, 20) : '';
+    const deviceNameRaw = typeof body?.deviceName === 'string' ? body.deviceName.trim().slice(0, 60) : '';
     const explicitOtp =
       typeof body?.otp === 'string' || typeof body?.otp === 'number'
         ? String(body.otp).trim().slice(0, 12)
@@ -221,12 +257,17 @@ async function startServer() {
       sender: senderRaw || 'Android',
       otpCode: extracted.otpCode,
       kind: kindOverride,
+      simPhone: simPhoneRaw || undefined,
       preview: safePreview,
       receivedAt: Date.now(),
       consumed: false,
     };
 
     pruneExpired();
+    upsertDeviceHeartbeat(pairingCode, {
+      deviceName: deviceNameRaw || undefined,
+      simPhone: simPhoneRaw || undefined,
+    });
     const list = otpStore.get(pairingCode) || [];
     const updated = [entry, ...list].slice(0, MAX_MESSAGES_PER_CODE);
     otpStore.set(pairingCode, updated);
@@ -237,7 +278,68 @@ async function startServer() {
       pairingCode: entry.pairingCode,
       otpCode: entry.otpCode,
       kind: entry.kind,
+      simPhone: entry.simPhone || '',
       receivedAt: entry.receivedAt,
+    });
+  });
+
+  // 2b. Android phone live heartbeat endpoint (shows Online/Offline & SIM health in Run Console)
+  app.post('/api/otp/heartbeat', (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const pairingCode = normalizePairingCode(body?.pairingCode);
+    if (!pairingCode) {
+      res.status(400).json({ok: false, error: 'Valid pairingCode is required.'});
+      return;
+    }
+    const deviceName = typeof body?.deviceName === 'string' ? body.deviceName.trim().slice(0, 60) : undefined;
+    const simPhone = typeof body?.simPhone === 'string' ? body.simPhone.replace(/[^\d+]/g, '').slice(0, 20) : undefined;
+    const batteryLevel = typeof body?.batteryLevel === 'number' ? body.batteryLevel : null;
+    const rec = upsertDeviceHeartbeat(pairingCode, {deviceName, simPhone, batteryLevel});
+    res.json({
+      ok: true,
+      heartbeat: {
+        ...rec,
+        online: true,
+      },
+    });
+  });
+
+  // 2c. Query live online/offline heartbeat status for one or more pairing codes
+  app.get('/api/otp/heartbeats', (req: Request, res: Response) => {
+    const now = Date.now();
+    for (const [k, v] of deviceHeartbeats.entries()) {
+      if (now - v.lastSeenMs > HEARTBEAT_TTL_MS) {
+        deviceHeartbeats.delete(k);
+      }
+    }
+    const rawCodes = typeof req.query.codes === 'string' ? req.query.codes : '';
+    const requestedCodes = rawCodes
+      .split(',')
+      .map((c) => normalizePairingCode(c))
+      .filter((c): c is string => Boolean(c));
+
+    const items = requestedCodes.map((code) => {
+      const rec = deviceHeartbeats.get(code);
+      if (!rec) {
+        return {
+          pairingCode: code,
+          deviceName: '',
+          simPhone: '',
+          batteryLevel: null,
+          lastSeenMs: 0,
+          online: false,
+        };
+      }
+      return {
+        ...rec,
+        online: now - rec.lastSeenMs <= HEARTBEAT_ONLINE_WINDOW_MS,
+      };
+    });
+
+    res.json({
+      ok: true,
+      serverTime: now,
+      devices: items,
     });
   });
 
@@ -373,6 +475,11 @@ async function startServer() {
     const kindParam = pickString(['kind', 'type'], 16).toLowerCase();
     const kindOverride: 'login' | 'payment' =
       kindParam === 'payment' || kindParam === 'login' ? kindParam : extracted.kind;
+    const simPhoneRaw = pickString(['simPhone', 'sim', 'phone', 'receiver', 'to'], 20).replace(
+      /[^\d+]/g,
+      ''
+    );
+    const deviceNameRaw = pickString(['deviceName', 'device'], 60);
 
     const safePreview = messageRaw
       ? messageRaw.slice(0, 140)
@@ -384,12 +491,17 @@ async function startServer() {
       sender: senderRaw,
       otpCode: extracted.otpCode,
       kind: kindOverride,
+      simPhone: simPhoneRaw || undefined,
       preview: safePreview,
       receivedAt: Date.now(),
       consumed: false,
     };
 
     pruneExpired();
+    upsertDeviceHeartbeat(pairingCode, {
+      deviceName: deviceNameRaw || undefined,
+      simPhone: simPhoneRaw || undefined,
+    });
     const list = otpStore.get(pairingCode) || [];
     otpStore.set(pairingCode, [entry, ...list].slice(0, MAX_MESSAGES_PER_CODE));
 
@@ -400,6 +512,7 @@ async function startServer() {
       otpCode: entry.otpCode,
       kind: entry.kind,
       sender: entry.sender,
+      simPhone: entry.simPhone || '',
       receivedAt: entry.receivedAt,
     });
   };
@@ -993,6 +1106,7 @@ async function startServer() {
     const eventType =
       rawPayload.eventType === 'slot_found' ||
       rawPayload.eventType === 'booking_confirmed' ||
+      rawPayload.eventType === 'otp_delayed' ||
       rawPayload.eventType === 'test'
         ? rawPayload.eventType
         : 'slot_found';
@@ -1012,11 +1126,13 @@ async function startServer() {
     const titleMap = {
       slot_found: 'Appointment Slot Found',
       booking_confirmed: 'Appointment Booking Confirmed',
+      otp_delayed: 'OTP Delayed Alert (Check SIM / Resend)',
       test: 'Webhook Test Notification',
     } as const;
     const colorMap = {
       slot_found: 0x10b981, // emerald
       booking_confirmed: 0x06b6d4, // cyan
+      otp_delayed: 0xf43f5e, // rose
       test: 0xf59e0b, // amber
     } as const;
     const title = titleMap[eventType];
@@ -1500,6 +1616,7 @@ async function startServer() {
           description: `${SERVER_APP_BRAND} — Exact 1:1 Indian Visa appointment assistant, analytics dashboard, multi-profile webfile PDF uploader, encrypted payment vault, payment slip generator, and Android OTP bridge.`,
           permissions: [
             'storage',
+            'unlimitedStorage',
             'alarms',
             'notifications',
             'cookies',
@@ -1657,6 +1774,7 @@ async function startServer() {
   const SUB_PASS_SECRET =
     process.env.SUBSCRIPTION_TOKEN_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
   const revokedExtUids = new Set<string>();
+  const forcedLogoutAtMsByUid = new Map<string, number>();
 
   interface LiveQuotaOverride {
     allowMultiBrowser: boolean;
@@ -1893,6 +2011,11 @@ async function startServer() {
         return null;
       }
       if (revokedExtUids.has(parsed.uid)) {
+        return null;
+      }
+      const forcedLogoutAt = forcedLogoutAtMsByUid.get(parsed.uid) || 0;
+      const tokenIssuedAt = Number(parsed.issuedAtMs || 0);
+      if (forcedLogoutAt > 0 && tokenIssuedAt <= forcedLogoutAt) {
         return null;
       }
       const isAdminRole = parsed.role === 'admin';
@@ -2290,6 +2413,31 @@ async function startServer() {
       revokedExtUids.delete(targetUid);
     }
     res.json({ok: true, uid: targetUid, revoked});
+  });
+
+  app.post('/api/subscription/force-logout', async (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization || '';
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const verifiedUser = idToken ? await verifyFirebaseIdTokenOnServer(idToken) : null;
+    if (
+      !verifiedUser ||
+      !verifiedUser.emailVerified ||
+      verifiedUser.email.toLowerCase() !== OWNER_ADMIN_EMAIL.toLowerCase()
+    ) {
+      res.status(403).json({ok: false, error: 'Admin authorization required.'});
+      return;
+    }
+
+    const targetUid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(targetUid)) {
+      res.status(400).json({ok: false, error: 'Invalid target UID.'});
+      return;
+    }
+
+    const nowMs = Date.now();
+    forcedLogoutAtMsByUid.set(targetUid, nowMs);
+    activeSessionsByUid.delete(targetUid);
+    res.json({ok: true, uid: targetUid, forceLogoutAtMs: nowMs});
   });
 
   // ---- Payment Confirmation Email Notification (Admin-Authenticated) ----

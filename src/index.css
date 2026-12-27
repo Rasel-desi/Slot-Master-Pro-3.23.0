@@ -69,45 +69,54 @@
   }
 }
 
-/* Refined subtle stage elevation glow for active profile runner cards */
+/* Refined stage & status elevation glows for active profile runner cards */
 @keyframes runnerPulseLogin {
   0%, 100% {
-    box-shadow: 0 2px 10px -3px rgba(14, 165, 233, 0.14);
+    box-shadow: 0 2px 12px -3px rgba(14, 165, 233, 0.2), 0 0 0 1px rgba(56, 189, 248, 0.16);
   }
   50% {
-    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.12), 0 6px 18px -4px rgba(14, 165, 233, 0.22);
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.22), 0 8px 24px -4px rgba(14, 165, 233, 0.34);
   }
 }
 
 @keyframes runnerPulseSlot {
   0%, 100% {
-    box-shadow: 0 2px 10px -3px rgba(20, 184, 166, 0.15);
+    box-shadow: 0 2px 12px -3px rgba(20, 184, 166, 0.22), 0 0 0 1px rgba(45, 212, 191, 0.18);
   }
   50% {
-    box-shadow: 0 0 0 2px rgba(45, 212, 191, 0.14), 0 6px 18px -4px rgba(20, 184, 166, 0.24);
+    box-shadow: 0 0 0 3px rgba(45, 212, 191, 0.24), 0 8px 24px -4px rgba(20, 184, 166, 0.36);
   }
 }
 
 @keyframes runnerPulsePayment {
   0%, 100% {
-    box-shadow: 0 2px 10px -3px rgba(245, 158, 11, 0.16);
+    box-shadow: 0 2px 12px -3px rgba(245, 158, 11, 0.22), 0 0 0 1px rgba(251, 191, 36, 0.2);
   }
   50% {
-    box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.16), 0 6px 18px -4px rgba(245, 158, 11, 0.24);
+    box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.26), 0 8px 24px -4px rgba(245, 158, 11, 0.38);
+  }
+}
+
+@keyframes runnerPulsePaused {
+  0%, 100% {
+    box-shadow: 0 2px 10px -3px rgba(245, 158, 11, 0.14);
+  }
+  50% {
+    box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.18), 0 6px 16px -4px rgba(245, 158, 11, 0.22);
   }
 }
 
 @keyframes stageDotPing {
   0% {
     transform: scale(0.95);
-    opacity: 0.9;
+    opacity: 0.92;
   }
   70% {
-    transform: scale(2.1);
+    transform: scale(2.25);
     opacity: 0;
   }
   100% {
-    transform: scale(2.1);
+    transform: scale(2.25);
     opacity: 0;
   }
 }
@@ -117,19 +126,23 @@
 }
 
 .runner-pulse-login {
-  animation: runnerPulseLogin 2s ease-in-out infinite;
+  animation: runnerPulseLogin 1.95s ease-in-out infinite;
 }
 
 .runner-pulse-slot {
-  animation: runnerPulseSlot 1.75s ease-in-out infinite;
+  animation: runnerPulseSlot 1.65s ease-in-out infinite;
 }
 
 .runner-pulse-payment {
-  animation: runnerPulsePayment 1.45s ease-in-out infinite;
+  animation: runnerPulsePayment 1.4s ease-in-out infinite;
+}
+
+.runner-pulse-paused {
+  animation: runnerPulsePaused 2.5s ease-in-out infinite;
 }
 
 .stage-dot-ping {
-  animation: stageDotPing 1.6s cubic-bezier(0, 0, 0.2, 1) infinite;
+  animation: stageDotPing 1.55s cubic-bezier(0, 0, 0.2, 1) infinite;
 }
 
 /* Animated multi-color border line system for navigation menus */
@@ -487,14 +500,32 @@
 
 .status-led-glow-green {
   box-shadow:
-    0 0 0 2px rgba(34, 197, 94, 0.32),
-    0 0 10px 2px rgba(34, 197, 94, 0.72);
+    0 0 0 2px rgba(34, 197, 94, 0.34),
+    0 0 12px 2px rgba(34, 197, 94, 0.78);
 }
 
 .status-led-glow-amber {
   box-shadow:
-    0 0 0 2px rgba(245, 158, 11, 0.34),
-    0 0 10px 2px rgba(245, 158, 11, 0.75);
+    0 0 0 2px rgba(245, 158, 11, 0.36),
+    0 0 12px 2px rgba(245, 158, 11, 0.78);
+}
+
+.status-led-glow-sky {
+  box-shadow:
+    0 0 0 2px rgba(56, 189, 248, 0.36),
+    0 0 12px 2px rgba(14, 165, 233, 0.78);
+}
+
+.status-led-glow-teal {
+  box-shadow:
+    0 0 0 2px rgba(45, 212, 191, 0.38),
+    0 0 12px 2px rgba(20, 184, 166, 0.8);
+}
+
+.status-led-glow-rose {
+  box-shadow:
+    0 0 0 2px rgba(244, 63, 94, 0.32),
+    0 0 10px 2px rgba(244, 63, 94, 0.65);
 }
 
 .no-scrollbar::-webkit-scrollbar {
@@ -538,6 +569,7 @@
   .runner-pulse-login,
   .runner-pulse-slot,
   .runner-pulse-payment,
+  .runner-pulse-paused,
   .runner-pulse-confirmed,
   .stage-dot-ping,
   .header-border-flow,
