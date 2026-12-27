@@ -1,6 +1,7 @@
-import {useEffect, useMemo, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import type {User} from 'firebase/auth';
 import {
+  ArrowUpCircle,
   CheckCircle2,
   Clock,
   Copy,
@@ -65,6 +66,7 @@ import {
 } from '../utils/subscriptionService';
 import {PreApprovalDemoSandbox} from './PreApprovalDemoSandbox';
 import {VersionUpdateBanner} from './VersionUpdateBanner';
+import {ExtensionQuickUpdaterModal} from './ExtensionQuickUpdaterModal';
 import {
   APP_BASE_NAME,
   BUILD_APP_VERSION,
@@ -172,6 +174,129 @@ export function SubscriptionGate({
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [loginBusy, setLoginBusy] = useState(false);
+  const [emailFilledFlash, setEmailFilledFlash] = useState(false);
+  const [quickUpdaterOpen, setQuickUpdaterOpen] = useState(false);
+  const loginEmailRef = useRef<HTMLInputElement | null>(null);
+  const loginPasswordRef = useRef<HTMLInputElement | null>(null);
+
+  const collectEmailsFromList = (rawList: unknown): string[] => {
+    if (!Array.isArray(rawList)) return [];
+    const found: string[] = [];
+    for (const item of rawList) {
+      if (typeof item === 'string') {
+        const clean = item.trim().toLowerCase();
+        if (clean.includes('@') && clean.includes('.')) found.push(clean);
+      } else if (item && typeof item === 'object') {
+        const obj = item as {email?: unknown; extractedApplicant?: {email?: unknown}};
+        for (const candidate of [obj.email, obj.extractedApplicant?.email]) {
+          const clean = String(candidate || '').trim().toLowerCase();
+          if (clean.includes('@') && clean.includes('.')) found.push(clean);
+        }
+      }
+    }
+    return Array.from(new Set(found)).slice(0, 6);
+  };
+
+  const [savedLoginEmails, setSavedLoginEmails] = useState<string[]>(() => {
+    const merged: string[] = [];
+    try {
+      const raw = window.localStorage.getItem('smp_saved_login_emails_v1');
+      if (raw) merged.push(...collectEmailsFromList(JSON.parse(raw)));
+    } catch {
+      // ignore storage errors
+    }
+    try {
+      const rawProfiles = window.localStorage.getItem('ivac_pro_profiles_v1');
+      if (rawProfiles) merged.push(...collectEmailsFromList(JSON.parse(rawProfiles)));
+    } catch {
+      // ignore storage errors
+    }
+    return Array.from(new Set(merged)).slice(0, 6);
+  });
+
+  const rememberLoginEmail = (rawEmail: string) => {
+    const clean = rawEmail.trim().toLowerCase();
+    if (!clean || !clean.includes('@')) return;
+    setSavedLoginEmails((prev) => {
+      const next = [clean, ...prev.filter((e) => e !== clean)].slice(0, 6);
+      try {
+        window.localStorage.setItem('smp_saved_login_emails_v1', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      try {
+        const ch = (window as unknown as {
+          chrome?: {storage?: {local?: {set?: (items: Record<string, unknown>) => void}}};
+        }).chrome;
+        ch?.storage?.local?.set?.({smp_saved_login_emails_v1: next});
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  // Also hydrate saved emails from chrome.storage.local (saved logins + profile emails) inside Chrome Extension
+  useEffect(() => {
+    if (!isExtensionMode) return;
+    try {
+      const ch = (window as unknown as {
+        chrome?: {
+          storage?: {
+            local?: {
+              get?: (
+                keys: string[],
+                cb: (items: Record<string, unknown>) => void
+              ) => void;
+            };
+          };
+        };
+      }).chrome;
+      ch?.storage?.local?.get?.(
+        ['smp_saved_login_emails_v1', 'ivac_pro_profiles_v1', 'profiles'],
+        (items) => {
+          const fromStorage = [
+            ...collectEmailsFromList(items?.smp_saved_login_emails_v1),
+            ...collectEmailsFromList(items?.ivac_pro_profiles_v1),
+            ...collectEmailsFromList(items?.profiles),
+          ];
+          if (fromStorage.length > 0) {
+            setSavedLoginEmails((prev) =>
+              Array.from(new Set([...fromStorage, ...prev])).slice(0, 6)
+            );
+          }
+        }
+      );
+    } catch {
+      // ignore
+    }
+  }, [isExtensionMode]);
+
+  const applySavedEmail = (em: string) => {
+    const clean = em.trim();
+    if (!clean) return;
+    const el = loginEmailRef.current;
+    if (el) {
+      const nativeSetter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        'value'
+      )?.set;
+      if (nativeSetter) {
+        nativeSetter.call(el, clean);
+      } else {
+        el.value = clean;
+      }
+      el.setAttribute('value', clean);
+      el.dispatchEvent(new Event('input', {bubbles: true}));
+      el.dispatchEvent(new Event('change', {bubbles: true}));
+    }
+    setLoginEmail(clean);
+    setEmailFilledFlash(true);
+    window.setTimeout(() => setEmailFilledFlash(false), 1600);
+    window.setTimeout(() => {
+      loginPasswordRef.current?.focus();
+    }, 80);
+  };
 
   const [signupName, setSignupName] = useState('');
   const [signupEmail, setSignupEmail] = useState('');
@@ -303,10 +428,29 @@ export function SubscriptionGate({
     e.preventDefault();
     setAuthNotice(null);
     setAuthError(null);
+    const effectiveEmail = (loginEmailRef.current?.value || loginEmail || '').trim();
+    const effectivePassword = loginPasswordRef.current?.value || loginPassword || '';
+    if (effectiveEmail && effectiveEmail !== loginEmail) {
+      setLoginEmail(effectiveEmail);
+    }
+    if (!effectiveEmail || !effectivePassword) {
+      setAuthNotice({
+        type: 'err',
+        text:
+          lang === 'en'
+            ? 'Please enter both your email address and password.'
+            : 'অনুগ্রহ করে ইমেইল ঠিকানা এবং পাসওয়ার্ড দিন।',
+      });
+      return;
+    }
     setLoginBusy(true);
     try {
-      const signedIn = await signInWithEmailPassword(loginEmail, loginPassword);
+      const signedIn = await signInWithEmailPassword(effectiveEmail, effectivePassword);
+      rememberLoginEmail(effectiveEmail);
       setLoginPassword('');
+      if (loginPasswordRef.current) {
+        loginPasswordRef.current.value = '';
+      }
       if (signedIn.emailVerified) {
         onRefreshStatus();
       } else {
@@ -371,6 +515,7 @@ export function SubscriptionGate({
         email: signupEmail,
         password: signupPassword,
       });
+      rememberLoginEmail(signupEmail);
       setSignupPassword('');
       setSignupConfirmPassword('');
       setAuthNotice({
@@ -395,7 +540,8 @@ export function SubscriptionGate({
 
   const handleForgotPassword = async () => {
     setAuthNotice(null);
-    if (!loginEmail.trim()) {
+    const effectiveEmail = (loginEmailRef.current?.value || loginEmail || '').trim();
+    if (!effectiveEmail) {
       setAuthNotice({
         type: 'err',
         text:
@@ -407,13 +553,13 @@ export function SubscriptionGate({
     }
     setResetBusy(true);
     try {
-      await sendPasswordReset(loginEmail);
+      await sendPasswordReset(effectiveEmail);
       setAuthNotice({
         type: 'ok',
         text:
           lang === 'en'
-            ? `Password reset link sent to ${loginEmail.trim()}. Check your inbox or spam folder.`
-            : `${loginEmail.trim()} ঠিকানায় পাসওয়ার্ড রিসেট লিংক পাঠানো হয়েছে। ইনবক্স বা স্প্যাম ফোল্ডার চেক করুন।`,
+            ? `Password reset link sent to ${effectiveEmail}. Check your inbox or spam folder.`
+            : `${effectiveEmail} ঠিকানায় পাসওয়ার্ড রিসেট লিংক পাঠানো হয়েছে। ইনবক্স বা স্প্যাম ফোল্ডার চেক করুন।`,
       });
     } catch (err) {
       setAuthNotice({
@@ -684,6 +830,21 @@ export function SubscriptionGate({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {isExtensionMode && (
+              <button
+                type="button"
+                onClick={() => setQuickUpdaterOpen(true)}
+                title={
+                  lang === 'en'
+                    ? 'Update Chrome Extension without removing it'
+                    : 'রিমুভ না করেই এক্সটেনশন আপডেট করুন'
+                }
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-emerald-500/50 bg-emerald-500/12 hover:bg-emerald-500/22 px-2.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{lang === 'en' ? 'Update' : 'আপডেট'}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onLangChange(lang === 'en' ? 'bn' : 'en')}
@@ -1080,35 +1241,89 @@ export function SubscriptionGate({
               {/* TAB 1: Email & Password Login Form */}
               {authPanelTab === 'login' && (
                 <form
+                  method="post"
+                  autoComplete="on"
                   onSubmit={handleEmailLogin}
                   className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#08101C] p-4 space-y-3"
                 >
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div className="space-y-1">
-                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
-                        {lang === 'en' ? 'Email Address' : 'ইমেইল ঠিকানা'}
-                      </label>
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="smp-login-email"
+                          className="block text-[11px] font-bold text-slate-700 dark:text-slate-300"
+                        >
+                          {lang === 'en' ? 'Email Address' : 'ইমেইল ঠিকানা'}
+                        </label>
+                        {emailFilledFlash && (
+                          <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">
+                            {lang === 'en' ? '✓ Filled' : '✓ বসানো হয়েছে'}
+                          </span>
+                        )}
+                      </div>
                       <input
+                        ref={loginEmailRef}
+                        id="smp-login-email"
+                        name="email"
                         type="email"
+                        inputMode="email"
                         required
                         autoComplete="email"
-                        value={loginEmail}
+                        list={savedLoginEmails.length > 0 ? 'smp-saved-emails-list' : undefined}
+                        defaultValue={loginEmail}
                         onChange={(e) => setLoginEmail(e.target.value)}
+                        onInput={(e) => setLoginEmail(e.currentTarget.value)}
                         placeholder="example@gmail.com"
-                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-3 py-2.5 text-xs text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
+                        className={`w-full rounded-lg border bg-white dark:bg-[#0D1624] px-3 py-2.5 text-xs text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none transition-colors ${
+                          emailFilledFlash
+                            ? 'border-emerald-500 ring-1 ring-emerald-500/40'
+                            : 'border-slate-300 dark:border-slate-700'
+                        }`}
                       />
+                      {savedLoginEmails.length > 0 && (
+                        <>
+                          <datalist id="smp-saved-emails-list">
+                            {savedLoginEmails.map((em) => (
+                              <option key={em} value={em} />
+                            ))}
+                          </datalist>
+                          <div className="flex flex-wrap items-center gap-1 pt-1">
+                            <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                              {lang === 'en' ? 'Saved:' : 'সেভ করা:'}
+                            </span>
+                            {savedLoginEmails.map((em) => (
+                              <button
+                                key={em}
+                                type="button"
+                                onMouseDown={(ev) => ev.preventDefault()}
+                                onClick={() => applySavedEmail(em)}
+                                className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] hover:border-emerald-500 hover:text-emerald-700 dark:hover:text-emerald-300 px-1.5 py-0.5 text-[10px] font-mono text-slate-700 dark:text-slate-200 cursor-pointer truncate max-w-[220px]"
+                              >
+                                {em}
+                              </button>
+                            ))}
+                          </div>
+                        </>
+                      )}
                     </div>
                     <div className="space-y-1">
-                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                      <label
+                        htmlFor="smp-login-password"
+                        className="block text-[11px] font-bold text-slate-700 dark:text-slate-300"
+                      >
                         {lang === 'en' ? 'Password' : 'পাসওয়ার্ড'}
                       </label>
                       <div className="relative">
                         <input
+                          ref={loginPasswordRef}
+                          id="smp-login-password"
+                          name="password"
                           type={showLoginPassword ? 'text' : 'password'}
                           required
                           autoComplete="current-password"
-                          value={loginPassword}
+                          defaultValue={loginPassword}
                           onChange={(e) => setLoginPassword(e.target.value)}
+                          onInput={(e) => setLoginPassword(e.currentTarget.value)}
                           placeholder="••••••••"
                           className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-3 py-2.5 pr-9 text-xs text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
                         />
@@ -2176,6 +2391,14 @@ export function SubscriptionGate({
         {lang === 'en' ? 'Developer:' : 'ডেভেলপার:'} মোঃ মনিরুজ্জামান রাসেল · 017rasel@gmail.com ·
         WhatsApp: 01740610375
       </footer>
+
+      {isExtensionMode && (
+        <ExtensionQuickUpdaterModal
+          open={quickUpdaterOpen}
+          onClose={() => setQuickUpdaterOpen(false)}
+          lang={lang}
+        />
+      )}
     </div>
   );
 }

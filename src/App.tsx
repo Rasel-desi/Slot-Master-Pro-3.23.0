@@ -1,5 +1,5 @@
 import {Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Crown, Power, Puzzle, Settings, ShieldCheck, Smartphone} from 'lucide-react';
+import {Copy, CreditCard, Crown, ExternalLink, Power, Puzzle, Settings, ShieldCheck, Smartphone, X} from 'lucide-react';
 import {onAuthStateChanged, type User} from 'firebase/auth';
 import {ExtensionHeader} from './components/ExtensionHeader';
 import {OtpReceiveLinkBar} from './components/OtpReceiveLinkBar';
@@ -95,6 +95,7 @@ const SettingsPanel = lazy(() =>
 );
 import {SubscriptionAdminPanel} from './components/SubscriptionAdminPanel';
 import {SubscriptionGate} from './components/SubscriptionGate';
+import {ExtensionQuickUpdaterModal} from './components/ExtensionQuickUpdaterModal';
 import {COPY} from './data/i18n';
 import {
   createDefaultProfile,
@@ -115,9 +116,12 @@ import type {
   DateServerSyncStatus,
   Language,
   LiveOtpTimerState,
+  LivePaymentLinkAlert,
+  LivePaymentSlipCapturedEvent,
   LiveSessionLogoutAlert,
   LiveTabStageInfo,
   LogEntry,
+  PaymentProvider,
   PaymentSlipRecord,
   ProfileSettings,
   RetryPresetId,
@@ -162,10 +166,11 @@ import {
   getTriggerKey,
   mergeScheduleConfig,
 } from './utils/cronScheduler';
-import {downloadPaymentSlipPng, sharePaymentSlip} from './utils/paymentSlip';
+import {downloadPaymentSlipPng, printPaymentSlip, sharePaymentSlip} from './utils/paymentSlip';
 import {
   buildExtProfilePayload,
   clearExtCaptchaAlert,
+  clearExtPaymentLinkAlert,
   clearExtSessionLogoutAlert,
   focusExtTab,
   getInstalledExtensionBuildId,
@@ -174,19 +179,25 @@ import {
   isChromeExtension,
   loadExtUiState,
   openProfileLiveTab,
+  openSafeExternalUrl,
   pushOtpToLiveTab,
   queryBoundProfileTabs,
+  readExtLatestOtp,
   readExtLiveCaptchaAlert,
   readExtLiveDateServerStatus,
   readExtLiveOtpTimerState,
+  readExtLivePaymentLinkAlert,
+  readExtLivePaymentSlipEvent,
   readExtLiveSessionLogoutAlert,
   readExtLiveTabStages,
   requestExtLiveDateServerCheck,
+  requestExtPollOtpNow,
   resendLiveOtp,
   saveExtUiState,
   sendExtMessage,
   subscribeExtStorageEvents,
   syncExtActiveProfile,
+  syncExtensionAudioPrefs,
   type ExtLiveCaptchaAlert,
   type ExtLiveDateServerStatus,
 } from './utils/extRuntime';
@@ -598,6 +609,9 @@ export default function App() {
   const [liveCaptchaAlert, setLiveCaptchaAlert] = useState<ExtLiveCaptchaAlert | null>(null);
   const [liveSessionLogoutAlert, setLiveSessionLogoutAlert] =
     useState<LiveSessionLogoutAlert | null>(null);
+  const [livePaymentLinkAlert, setLivePaymentLinkAlert] =
+    useState<LivePaymentLinkAlert | null>(null);
+  const [copiedPayLink, setCopiedPayLink] = useState(false);
   const [dropFocusMode, setDropFocusMode] = useState(false);
   const [otpRequestedAtByProfile, setOtpRequestedAtByProfile] = useState<Record<string, number>>(
     {}
@@ -620,6 +634,8 @@ export default function App() {
   });
   const lastCaptchaAlertIdRef = useRef<string>('');
   const lastLogoutAlertIdRef = useRef<string>('');
+  const lastPayLinkAlertIdRef = useRef<string>('');
+  const lastCapturedSlipIdRef = useRef<string>('');
   const reportedClientVersionKeyRef = useRef<string>('');
   const [otpTimerNow, setOtpTimerNow] = useState<number>(() => Date.now());
   const [liveSyncEnabled, setLiveSyncEnabled] = useState(true);
@@ -634,6 +650,7 @@ export default function App() {
   });
 
   const [extUpdateInfo, setExtUpdateInfo] = useState<ExtensionUpdateInfo | null>(null);
+  const [quickUpdaterOpen, setQuickUpdaterOpen] = useState(false);
   const [lastSeenAppVersion, setLastSeenAppVersion] = useState<string>(() =>
     getLastSeenAppVersion()
   );
@@ -797,6 +814,11 @@ export default function App() {
     }, 280);
     return () => window.clearTimeout(timer);
   }, [activeProfile, profiles]);
+
+  useEffect(() => {
+    if (!isChromeExtension()) return;
+    syncExtensionAudioPrefs(audio.enabled, audio.volume);
+  }, [audio.enabled, audio.volume]);
 
   const handleCheckExtensionUpdate = useCallback(
     async (silent = false) => {
@@ -1195,17 +1217,30 @@ export default function App() {
     (profileId: string) => {
       const target = profilesRef.current.find((p) => p.id === profileId);
       if (!target) return;
-      const signInPhone = (target.phone || target.extractedApplicant?.mobileNo || '').trim();
-      const signInId = signInPhone || (target.email || '').trim();
-      if (!signInId) {
+      const enteredPhone = (target.phone || '').trim();
+      const pdfPrimaryPhone = (target.extractedApplicant?.mobileNo || '').trim();
+      const enteredLast10 = enteredPhone.replace(/\D/g, '').slice(-10);
+      const pdfLast10 = pdfPrimaryPhone.replace(/\D/g, '').slice(-10);
+      if (pdfLast10.length >= 10 && enteredLast10.length >= 10 && pdfLast10 !== enteredLast10) {
         addLog(
           'warn',
-          `Enter Mobile Number / Sign-In ID in ${target.label} before hitting Sign-In.`,
-          `সাইন-ইন হিট করার আগে ${target.label}-এ মোবাইল নম্বর / সাইন-ইন আইডি দিন।`,
+          `Blocked OTP Send (${target.label}): Entered mobile (${enteredPhone}) does not match this profile's primary mobile number (${pdfPrimaryPhone}).`,
+          `OTP পাঠানো ব্লক করা হয়েছে (${target.label}): প্রোফাইলের মূল মোবাইল নাম্বার (${pdfPrimaryPhone}) ছাড়া অন্য নাম্বারে (${enteredPhone}) OTP পাঠানো যাবে না।`,
           target
         );
         return;
       }
+      const signInPhone = enteredPhone || pdfPrimaryPhone;
+      if (!signInPhone || signInPhone.replace(/\D/g, '').length < 10) {
+        addLog(
+          'warn',
+          `Enter this profile's primary Mobile Number in ${target.label} before sending OTP.`,
+          `OTP পাঠানোর আগে ${target.label}-এর মূল মোবাইল নম্বর সঠিকভাবে দিন।`,
+          target
+        );
+        return;
+      }
+      const signInId = signInPhone;
 
       lastSignInProfileIdRef.current = target.id;
       setActiveProfileId(target.id);
@@ -1271,20 +1306,36 @@ export default function App() {
     const selected = profilesRef.current.filter((p) => selectedIdsRef.current.includes(p.id));
     if (selected.length === 0) return;
 
+    const mismatchedLabels: string[] = [];
     const prepared = selected
       .map((target) => {
-        const signInPhone = (target.phone || target.extractedApplicant?.mobileNo || '').trim();
-        const signInId = signInPhone || (target.email || '').trim();
-        if (!signInId) return null;
+        const enteredPhone = (target.phone || '').trim();
+        const pdfPrimaryPhone = (target.extractedApplicant?.mobileNo || '').trim();
+        const enteredLast10 = enteredPhone.replace(/\D/g, '').slice(-10);
+        const pdfLast10 = pdfPrimaryPhone.replace(/\D/g, '').slice(-10);
+        if (pdfLast10.length >= 10 && enteredLast10.length >= 10 && pdfLast10 !== enteredLast10) {
+          mismatchedLabels.push(`${target.label} (${enteredPhone} ≠ ${pdfPrimaryPhone})`);
+          return null;
+        }
+        const signInPhone = enteredPhone || pdfPrimaryPhone;
+        if (!signInPhone || signInPhone.replace(/\D/g, '').length < 10) return null;
         return signInPhone && !target.phone ? {...target, phone: signInPhone} : target;
       })
       .filter((p): p is ProfileSettings => Boolean(p));
 
+    if (mismatchedLabels.length > 0) {
+      addLog(
+        'warn',
+        `Skipped profile(s) with non-matching mobile number: ${mismatchedLabels.join(', ')}.`,
+        `মূল মোবাইল নাম্বার না মেলায় OTP ব্লক করা হয়েছে: ${mismatchedLabels.join(', ')}।`
+      );
+    }
+
     if (prepared.length === 0) {
       addLog(
         'warn',
-        'Selected profile(s) have no Mobile Number or Email configured for Sign-In.',
-        'নির্বাচিত প্রোফাইলগুলোতে সাইন-ইনের জন্য কোনো মোবাইল নম্বর বা ইমেইল দেওয়া নেই।'
+        'Selected profile(s) have no valid primary Mobile Number configured for OTP Sign-In.',
+        'নির্বাচিত প্রোফাইলগুলোতে OTP সাইন-ইনের জন্য সঠিক মূল মোবাইল নম্বর দেওয়া নেই।'
       );
       return;
     }
@@ -2149,6 +2200,127 @@ export default function App() {
       }
     },
     [addLog]
+  );
+
+  const handlePrintSlip = useCallback(
+    async (target: ProfileSettings) => {
+      if (!target.lastConfirmed) return;
+      const ok = await printPaymentSlip(target, target.lastConfirmed);
+      if (ok) {
+        addLog(
+          'success',
+          `Opened print dialog for payment slip (${target.lastConfirmed.refId}).`,
+          `পেমেন্ট স্লিপ প্রিন্টের জন্য প্রস্তুত করা হয়েছে (${target.lastConfirmed.refId})।`,
+          target
+        );
+      } else {
+        addLog(
+          'warn',
+          'Could not open print dialog — please download the payment slip and print.',
+          'প্রিন্ট ডায়ালগ খোলা যায়নি — অনুগ্রহ করে স্লিপটি ডাউনলোড করে প্রিন্ট করুন।',
+          target
+        );
+      }
+    },
+    [addLog]
+  );
+
+  const handleCapturedLivePaymentSlip = useCallback(
+    (evt: LivePaymentSlipCapturedEvent) => {
+      if (!evt || !evt.id || evt.id === lastCapturedSlipIdRef.current) return;
+      lastCapturedSlipIdRef.current = evt.id;
+
+      const normalizedBgdr = String(evt.bgdrNo || '').trim().toUpperCase();
+      const target =
+        (evt.profileId ? profilesRef.current.find((p) => p.id === evt.profileId) : undefined) ||
+        (normalizedBgdr
+          ? profilesRef.current.find(
+              (p) =>
+                String(p.extractedApplicant?.bgdrNo || '').trim().toUpperCase() === normalizedBgdr
+            )
+          : undefined) ||
+        activeProfileRef.current;
+
+      if (!target) return;
+
+      const mission = IVAC_MISSIONS.find((m) => m.id === target.missionId);
+      const center = mission?.centers.find((c) => c.id === target.centerId);
+      const validProviders: PaymentProvider[] = ['bkash', 'nagad', 'rocket', 'upay', 'card'];
+      const provider: PaymentProvider = validProviders.includes(evt.paymentProvider as PaymentProvider)
+        ? (evt.paymentProvider as PaymentProvider)
+        : target.paymentProvider || 'bkash';
+
+      const nowIso = new Date().toISOString();
+      const slipRecord: PaymentSlipRecord = {
+        refId: evt.refId,
+        date: evt.date || target.preferredDates[0] || nowIso.slice(0, 10),
+        timeSlot: evt.timeSlot || 'Confirmed (See Invoice)',
+        paymentProvider: provider,
+        missionName: evt.missionName || mission?.nameEn || target.missionId,
+        centerName: evt.centerName || center?.nameEn || target.centerId,
+        visaCategory: evt.visaCategory || target.visaCategory,
+        applicantName:
+          evt.applicantName ||
+          target.extractedApplicant?.fullName ||
+          target.applicantName ||
+          target.label,
+        bgdrNo: evt.bgdrNo || target.extractedApplicant?.bgdrNo || undefined,
+        passportNo: evt.passportNo || target.extractedApplicant?.passportNo || undefined,
+        mobileNo: evt.mobileNo || target.extractedApplicant?.mobileNo || target.phone || undefined,
+        email: evt.email || target.extractedApplicant?.email || target.email || undefined,
+        serviceFeeBdt: target.serviceFeeBdt,
+        paidAmountBdt: target.paidAmountBdt,
+        billingNote: target.billingNote,
+        operatorName: target.assignedOperator || undefined,
+        downloadedSlipDataUrl: evt.slipDataUrl || undefined,
+        downloadedSlipMime: evt.slipMime || undefined,
+        downloadedSlipFileName: evt.slipFileName || undefined,
+        downloadedSlipSourceUrl: evt.slipUrl || undefined,
+        autoDownloadedAt: nowIso,
+        confirmedAt: nowIso,
+      };
+
+      const updatedTarget: ProfileSettings = {...target, lastConfirmed: slipRecord};
+      updateProfile(updatedTarget);
+      setBookingHistory((prev) => {
+        const filtered = prev.filter((item) => item.refId !== slipRecord.refId);
+        return [slipRecord, ...filtered].slice(0, 200);
+      });
+      updateProfileState(target.id, (prev) => ({
+        ...prev,
+        stage: 'confirmed',
+        status: 'completed',
+        paymentStep: 'paid',
+        foundDate: slipRecord.date,
+        foundTimeSlot: slipRecord.timeSlot,
+      }));
+      setLivePaymentLinkAlert(null);
+
+      if (audioRef.current.enabled) {
+        playPaymentConfirmedSound(audioRef.current);
+      }
+      if (audioRef.current.browserNotifications) {
+        triggerNotification(
+          langRef.current === 'en'
+            ? 'Payment Completed & Slip Saved!'
+            : 'পেমেন্ট সম্পন্ন ও স্লিপ সেভ হয়েছে!',
+          `${slipRecord.applicantName} (${slipRecord.refId}) — Download, Print & Share ready on Profile.`,
+          true
+        );
+      }
+      addLog(
+        'payment',
+        `Payment completed on live server (${slipRecord.refId}) — slip auto-downloaded and attached to "${target.label}".`,
+        `লাইভ সার্ভারে পেমেন্ট সম্পন্ন (${slipRecord.refId}) — পেমেন্ট স্লিপ অটো-ডাউনলোড হয়ে "${target.label}" প্রোফাইলে যুক্ত হয়েছে।`,
+        target
+      );
+
+      // If browser didn't already download the server file directly (e.g., HTML invoice page), auto-download the crisp slip PNG now
+      if (!evt.autoDownloaded) {
+        void downloadPaymentSlipPng(updatedTarget, slipRecord).catch(() => {});
+      }
+    },
+    [addLog, triggerNotification, updateProfile, updateProfileState]
   );
 
   const handleShareSlip = useCallback(
@@ -3365,17 +3537,16 @@ export default function App() {
 
   const handleIncomingAndroidOtp = useCallback(
     (evt: AndroidOtpEvent, fromExtStorage = false, pairingCode?: string) => {
-      setOtpEvents((prev) => [evt, ...prev.filter((x) => x.id !== evt.id)].slice(0, 30));
-
       const normalizedCode = (pairingCode || '').trim().toUpperCase();
       const simDigits = (evt.simPhone || '').replace(/\D/g, '').slice(-10);
+      const getPrimaryLast10 = (p?: ProfileSettings) =>
+        (p?.phone || p?.extractedApplicant?.mobileNo || '').replace(/\D/g, '').slice(-10);
+
       const simTarget =
-        simDigits.length >= 8
+        simDigits.length >= 10
           ? profilesRef.current.find((p) => {
-              const pSim = (p.simPhone || p.phone || p.extractedApplicant?.mobileNo || '')
-                .replace(/\D/g, '')
-                .slice(-10);
-              return pSim.length >= 8 && pSim === simDigits;
+              const pPrimary = getPrimaryLast10(p);
+              return pPrimary.length >= 10 && pPrimary === simDigits;
             })
           : undefined;
       const signInTarget = lastSignInProfileIdRef.current
@@ -3386,7 +3557,23 @@ export default function App() {
             (p) => (p.androidPairingCode || '').trim().toUpperCase() === normalizedCode
           )
         : undefined;
-      const targetProfile = simTarget || signInTarget || pairingTarget || activeProfileRef.current;
+
+      // Strict primary-profile mobile check: if incoming SMS reports a SIM phone that does NOT match
+      // any profile's primary phone (or mismatches the targeted profile's primary phone), block auto-fill!
+      const candidateProfile = simTarget || signInTarget || pairingTarget || activeProfileRef.current;
+      const expectedPrimary10 = getPrimaryLast10(candidateProfile);
+      if (simDigits.length >= 10 && expectedPrimary10.length >= 10 && simDigits !== expectedPrimary10) {
+        addLog(
+          'warn',
+          `Ignored OTP ${evt.otpCode} from mismatched mobile (${evt.simPhone}) — only ${candidateProfile?.label || 'active profile'}'s primary mobile number is allowed.`,
+          `ভিন্ন মোবাইল নাম্বার (${evt.simPhone}) থেকে আসা OTP ${evt.otpCode} ব্লক করা হয়েছে — শুধুমাত্র ${candidateProfile?.label || 'প্রোফাইল'}-এর মূল মোবাইল নাম্বারের OTP কাজ করবে।`,
+          candidateProfile
+        );
+        return;
+      }
+
+      setOtpEvents((prev) => [evt, ...prev.filter((x) => x.id !== evt.id)].slice(0, 30));
+      const targetProfile = candidateProfile;
 
       if (targetProfile) {
         setOtpRequestedAtByProfile((prev) => {
@@ -3499,6 +3686,26 @@ export default function App() {
   // Inside Chrome Extension: receive real-time OTPs, OTP expiry timer, per-tab stage tracker, Captcha & Session Logout alerts from background.js/content.js
   useEffect(() => {
     if (!isChromeExtension()) return;
+    void readExtLatestOtp().then((cachedOtp) => {
+      if (cachedOtp?.otpCode && cachedOtp.source !== 'manual') {
+        const dedupId = cachedOtp.id || `ext-${cachedOtp.otpCode}-${cachedOtp.receivedAt || 0}`;
+        if (!seenOtpIdsRef.current.has(dedupId)) {
+          seenOtpIdsRef.current.add(dedupId);
+          handleIncomingAndroidOtp(
+            {
+              id: dedupId,
+              sender: cachedOtp.sender || 'Android',
+              rawSms: `OTP ${cachedOtp.otpCode} (Synced via OTP Receive Link)`,
+              otpCode: cachedOtp.otpCode,
+              kind: cachedOtp.kind === 'payment' ? 'payment' : 'login',
+              receivedAt: new Date(cachedOtp.receivedAt || Date.now()).toLocaleTimeString(),
+            },
+            true,
+            cachedOtp.pairingCode
+          );
+        }
+      }
+    });
     void readExtLiveOtpTimerState().then((cached) => {
       if (cached) {
         setLiveOtpTimer(cached);
@@ -3518,6 +3725,17 @@ export default function App() {
       if (alert?.active) {
         lastLogoutAlertIdRef.current = alert.id;
         setLiveSessionLogoutAlert(alert);
+      }
+    });
+    void readExtLivePaymentLinkAlert().then((alert) => {
+      if (alert?.active) {
+        lastPayLinkAlertIdRef.current = alert.id;
+        setLivePaymentLinkAlert(alert);
+      }
+    });
+    void readExtLivePaymentSlipEvent().then((evt) => {
+      if (evt?.id) {
+        handleCapturedLivePaymentSlip(evt);
       }
     });
     return subscribeExtStorageEvents({
@@ -3629,8 +3847,39 @@ export default function App() {
           }
         }
       },
+      onLivePaymentLinkAlert: (alert) => {
+        if (!alert.active || !alert.url) {
+          setLivePaymentLinkAlert(null);
+          return;
+        }
+        setLivePaymentLinkAlert(alert);
+        if (alert.id && alert.id !== lastPayLinkAlertIdRef.current) {
+          lastPayLinkAlertIdRef.current = alert.id;
+          if (audioRef.current.enabled) {
+            playSlotFoundSound(audioRef.current);
+          }
+          addLog(
+            'payment',
+            `Payment Link Found (${alert.provider}) for "${alert.applicantName || alert.profileLabel}" — open now!`,
+            `"${alert.applicantName || alert.profileLabel}"-এর পেমেন্ট লিংক পাওয়া গেছে (${alert.provider}) — এখনই পেমেন্ট করুন!`,
+            {id: alert.profileId || 'live-ivac', label: alert.profileLabel || 'Live IVAC'}
+          );
+          if (audioRef.current.browserNotifications) {
+            triggerNotification(
+              langRef.current === 'en'
+                ? `Payment Link Ready (${alert.provider})!`
+                : `পেমেন্ট লিংক পাওয়া গেছে (${alert.provider})!`,
+              `${alert.applicantName || alert.profileLabel} — Click to complete payment now.`,
+              true
+            );
+          }
+        }
+      },
+      onLivePaymentSlipCaptured: (evt) => {
+        handleCapturedLivePaymentSlip(evt);
+      },
     });
-  }, [addLog, applyLiveDateServerStatus, handleIncomingAndroidOtp, triggerSlotFound]);
+  }, [addLog, applyLiveDateServerStatus, handleCapturedLivePaymentSlip, handleIncomingAndroidOtp, triggerNotification, triggerSlotFound]);
 
   const handleToggleQuickAudioMute = useCallback(() => {
     const nextEnabled = !audioRef.current.enabled;
@@ -3781,28 +4030,40 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [allPairingCodesKey, appEnabled, mobileSenderMode, refreshDeviceHeartbeats]);
 
-  // Real-time Android OTP Relay Polling (/api/otp/latest) across ALL profiles' pairing codes (Web App only; Extension background.js handles relay polling natively)
+  // Real-time Android OTP Relay Polling (/api/otp/latest) across ALL profiles' pairing codes.
+  // Runs in BOTH Web App and Chrome Extension (keeps MV3 service worker awake and guarantees
+  // forwarded SMS OTPs always display immediately & auto-fill/sign-in even with client clock skew).
   useEffect(() => {
-    if (isChromeExtension()) return;
     const codes = allPairingCodesKey ? allPairingCodesKey.split(',').filter(Boolean) : [];
     if (!appEnabled || !liveSyncEnabled || mobileSenderMode || codes.length === 0) return;
 
-    for (const code of codes) {
-      if (lastOtpTsByCodeRef.current[code] === undefined) {
-        lastOtpTsByCodeRef.current[code] = Date.now() - 120_000;
-      }
-    }
-
+    const inExt = isChromeExtension();
     let cancelled = false;
-    const inExt = false;
+
     const poll = async () => {
       try {
+        if (inExt) {
+          requestExtPollOtpNow();
+        }
         for (const code of codes) {
           if (cancelled) return;
+          // Use server-side last timestamp (0 on first poll) so client PC clock skew never hides fresh OTPs
           const sinceTs = lastOtpTsByCodeRef.current[code] || 0;
-          const url = `/api/otp/latest?pairingCode=${encodeURIComponent(
-            code
-          )}&since=${sinceTs}`;
+          const boundProfiles = profilesRef.current.filter(
+            (p) => (p.androidPairingCode || '').trim().toUpperCase() === code
+          );
+          const uniquePrimaryPhones = Array.from(
+            new Set(
+              boundProfiles
+                .map((p) => (p.phone || p.extractedApplicant?.mobileNo || '').replace(/\D/g, '').slice(-10))
+                .filter((d) => d.length >= 10)
+            )
+          );
+          const expectedPhoneParam =
+            uniquePrimaryPhones.length === 1
+              ? `&expectedPhone=${encodeURIComponent(uniquePrimaryPhones[0])}`
+              : '';
+          const url = `/api/otp/latest?pairingCode=${encodeURIComponent(code)}&since=${sinceTs}${expectedPhoneParam}`;
           const res = await fetch(url, {cache: 'no-store'});
           if (!res.ok) {
             if (!cancelled) setLastSyncStatus('error');
@@ -3812,29 +4073,38 @@ export default function App() {
           if (cancelled) return;
           setLastSyncStatus('connected');
 
+          const serverNow = Number(data?.serverTime || Date.now());
           if (data?.ok && Array.isArray(data.messages) && data.messages.length > 0) {
             const fresh = [...data.messages].reverse();
             for (const msg of fresh) {
-              if (seenOtpIdsRef.current.has(msg.id)) continue;
-              seenOtpIdsRef.current.add(msg.id);
-              if (msg.receivedAt > (lastOtpTsByCodeRef.current[code] || 0)) {
-                lastOtpTsByCodeRef.current[code] = msg.receivedAt;
+              if (!msg || !msg.otpCode) continue;
+              const msgId = msg.id || `srv-${msg.otpCode}-${msg.receivedAt || 0}`;
+              if (seenOtpIdsRef.current.has(msgId)) continue;
+              // Ignore stale messages older than 2.5 minutes relative to server clock
+              const serverAgeMs = serverNow - Number(msg.receivedAt || serverNow);
+              if (serverAgeMs > 150_000) {
+                seenOtpIdsRef.current.add(msgId);
+                continue;
+              }
+              seenOtpIdsRef.current.add(msgId);
+              if (Number(msg.receivedAt || 0) > (lastOtpTsByCodeRef.current[code] || 0)) {
+                lastOtpTsByCodeRef.current[code] = Number(msg.receivedAt || 0);
               }
               handleIncomingAndroidOtp(
                 {
-                  id: msg.id,
-                  sender: msg.sender || 'Android',
+                  id: msgId,
+                  sender: msg.sender || 'OTP Forwarder',
                   rawSms: msg.preview || `OTP ${msg.otpCode}`,
-                  otpCode: msg.otpCode,
+                  otpCode: String(msg.otpCode).trim(),
                   kind: msg.kind === 'payment' ? 'payment' : 'login',
-                  receivedAt: new Date(msg.receivedAt).toLocaleTimeString(),
+                  receivedAt: new Date().toLocaleTimeString(),
                   simPhone: msg.simPhone || undefined,
                 },
                 false,
                 code
               );
-              // Inside Chrome Extension, background.js owns /api/otp/ack so popup never steals OTP from live tabs
-              if (!inExt) {
+              // Only ack from web app; inside extension, background.js also tracks & acks cleanly
+              if (!inExt && msg.id) {
                 fetch('/api/otp/ack', {
                   method: 'POST',
                   headers: {'Content-Type': 'application/json'},
@@ -3849,7 +4119,7 @@ export default function App() {
       }
     };
 
-    const timer = window.setInterval(poll, 2000);
+    const timer = window.setInterval(poll, 1800);
     poll();
     return () => {
       cancelled = true;
@@ -4992,15 +5262,11 @@ export default function App() {
         pendingRequestCount={adminPendingRequestCount}
         userEmail={activeIdentityEmail}
         onSignOut={handleGlobalSignOut}
+        audio={audio}
+        onAudioChange={setAudio}
+        onOpenAudioSettings={() => setAudioPanelOpen(true)}
         onOpenExtensionUpdater={() => {
-          setActiveTab('settings');
-          setSettingsSubTab('extension');
-          window.setTimeout(() => {
-            document.getElementById('extension-updater-section')?.scrollIntoView({
-              behavior: 'smooth',
-              block: 'start',
-            });
-          }, 120);
+          setQuickUpdaterOpen(true);
         }}
       />
 
@@ -5016,14 +5282,7 @@ export default function App() {
         onAcknowledge={handleAcknowledgeAppVersion}
         onApplyAndReload={handleApplyVersionUpdate}
         onOpenExtensionUpdater={() => {
-          setActiveTab('settings');
-          setSettingsSubTab('extension');
-          window.setTimeout(() => {
-            document.getElementById('extension-updater-section')?.scrollIntoView({
-              behavior: 'smooth',
-              block: 'start',
-            });
-          }, 120);
+          setQuickUpdaterOpen(true);
         }}
       />
 
@@ -5101,6 +5360,90 @@ export default function App() {
           }, 120);
         }}
       />
+
+      {/* Instant Payment Link Found Notification Banner — Visible on ALL Tabs */}
+      {livePaymentLinkAlert?.active && livePaymentLinkAlert.url && (
+        <div
+          role="alert"
+          className="border-b-2 border-emerald-500 bg-emerald-600 text-white px-4 py-2.5 shadow-md"
+        >
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-white/20 shrink-0 animate-pulse">
+                <CreditCard className="h-4 w-4" />
+              </span>
+              <div className="min-w-0">
+                <div className="font-extrabold flex flex-wrap items-center gap-1.5">
+                  <span>
+                    {lang === 'en'
+                      ? `Payment Link Found (${livePaymentLinkAlert.provider})!`
+                      : `পেমেন্ট লিংক পাওয়া গেছে (${livePaymentLinkAlert.provider})!`}
+                  </span>
+                  {(livePaymentLinkAlert.applicantName || livePaymentLinkAlert.profileLabel) && (
+                    <span className="rounded bg-black/25 px-1.5 py-0.5 font-mono text-[11px]">
+                      {livePaymentLinkAlert.applicantName || livePaymentLinkAlert.profileLabel}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-emerald-100 font-mono truncate max-w-[380px] sm:max-w-[540px]">
+                  {livePaymentLinkAlert.url}
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  if (livePaymentLinkAlert.tabId > 0) {
+                    focusExtTab(livePaymentLinkAlert.tabId);
+                  } else {
+                    openSafeExternalUrl(livePaymentLinkAlert.url);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-white text-emerald-900 hover:bg-emerald-50 px-3 py-1.5 text-xs font-extrabold cursor-pointer shadow-xs"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>{lang === 'en' ? 'Open Payment' : 'পেমেন্ট খুলুন'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(livePaymentLinkAlert.url);
+                    setCopiedPayLink(true);
+                    window.setTimeout(() => setCopiedPayLink(false), 1800);
+                  } catch {
+                    // ignore clipboard errors
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-lg bg-white/15 hover:bg-white/25 px-2.5 py-1.5 text-xs font-bold text-white cursor-pointer"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                <span>
+                  {copiedPayLink
+                    ? lang === 'en'
+                      ? 'Copied!'
+                      : 'কপি হয়েছে!'
+                    : lang === 'en'
+                    ? 'Copy Link'
+                    : 'লিংক কপি'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLivePaymentLinkAlert(null);
+                  clearExtPaymentLinkAlert();
+                }}
+                aria-label={lang === 'en' ? 'Dismiss payment link alert' : 'বন্ধ করুন'}
+                className="inline-flex items-center justify-center rounded-lg bg-black/20 hover:bg-black/35 p-1.5 text-white cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Master App OFF Status Banner */}
       {!appEnabled && (
@@ -5180,6 +5523,7 @@ export default function App() {
             onPauseResumeProfile={handlePauseResumeProfileById}
             onStopProfile={handleStopProfileById}
             onDownloadSlip={handleDownloadSlip}
+            onPrintSlip={handlePrintSlip}
             onShareSlip={handleShareSlip}
             onAddProfile={handleAddProfile}
             onSimulateServerUpdate={handleSimulateServerUpdate}
@@ -5357,6 +5701,7 @@ export default function App() {
               onBulkCreateOrMergeProfiles={handleBulkCreateOrMergeProfiles}
               onRunPdfUploadQueue={runPdfUploadQueue}
               onDownloadSlip={handleDownloadSlip}
+              onPrintSlip={handlePrintSlip}
               onShareSlip={handleShareSlip}
               cloudSync={cloudSyncProps}
               onLog={(level, en, bn) => addLog(level, en, bn)}
@@ -5666,6 +6011,17 @@ export default function App() {
             `রিনিউয়াল রিকোয়েস্ট পাঠানো হয়েছে (${req.planName || req.planId} · TrxID: ${req.transactionId})।`
           );
         }}
+      />
+
+      <ExtensionQuickUpdaterModal
+        open={quickUpdaterOpen}
+        onClose={() => setQuickUpdaterOpen(false)}
+        lang={lang}
+        profiles={profiles}
+        prefs={{lang, theme, audio, webhook, schedule, appEnabled}}
+        initialUpdateInfo={extUpdateInfo}
+        onUpdateInfoChange={(info) => setExtUpdateInfo(info)}
+        onLog={(level, en, bn) => addLog(level, en, bn)}
       />
     </div>
   );

@@ -133,15 +133,58 @@ function extractOtp(
     lower.includes('নগদ') ||
     lower.includes('রকেট');
 
-  const candidateSource = explicitOtp
-    ? bengaliToEnglishDigits(String(explicitOtp))
-    : bengaliToEnglishDigits(message);
-  const match = candidateSource.match(/\b(\d{4,8})\b/);
-  if (!match) return null;
+  const kind: 'login' | 'payment' = isPayment ? 'payment' : 'login';
+
+  if (explicitOtp) {
+    const cleanExplicit = bengaliToEnglishDigits(String(explicitOtp)).trim();
+    const explicitMatch = cleanExplicit.match(/\b(\d{4,8})\b/) || cleanExplicit.match(/(\d{4,8})/);
+    if (explicitMatch) {
+      return {otpCode: explicitMatch[1], kind};
+    }
+  }
+
+  const normalized = bengaliToEnglishDigits(String(message || ''));
+  if (!normalized.trim()) return null;
+
+  // 1. Highest priority: digits directly adjacent to OTP / verification / code / pin keywords
+  const afterKw = normalized.match(
+    /(?:otp|one[- ]?time\s*(?:password|passcode|code)|verification\s*code|verify\s*code|security\s*code|passcode|login\s*code|sms\s*code|code|pin|ওটিপি|কোড|পিন)[^\d]{0,24}(\d{4,8})(?!\d)/i
+  );
+  if (afterKw) {
+    return {otpCode: afterKw[1], kind};
+  }
+  const beforeKw = normalized.match(
+    /(?<!\d)(\d{4,8})\b[^\d]{0,24}(?:is\s+your|your\s+ivac|otp|verification|passcode|security\s*code|ওটিপি|কোড|পিন)/i
+  );
+  if (beforeKw) {
+    return {otpCode: beforeKw[1], kind};
+  }
+
+  // 2. Strip dates, timestamps, phone numbers, currency amounts, and calendar years so they aren't mistaken for OTP
+  const stripped = normalized
+    .replace(/\b\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}\b/g, ' ')
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, ' ')
+    .replace(/(?:\+?880|01)\d{8,11}\b/g, ' ')
+    .replace(/\b(?:bdt|tk|taka)\.?\s*\d+(?:\.\d+)?/gi, ' ')
+    .replace(/\b20\d{2}\b/g, ' ');
+
+  // Prefer 6-digit OTPs first (standard for IVAC, bKash, Nagad), then 4-8 digit codes
+  const sixDigit = stripped.match(/(?<!\d)(\d{6})(?!\d)/);
+  if (sixDigit) {
+    return {otpCode: sixDigit[1], kind};
+  }
+  const anyClean = stripped.match(/(?<!\d)(\d{4,8})(?!\d)/);
+  if (anyClean) {
+    return {otpCode: anyClean[1], kind};
+  }
+
+  // 3. Final fallback if the entire SMS was just a 4-8 digit number
+  const fallback = normalized.match(/(?<!\d)(\d{4,8})(?!\d)/);
+  if (!fallback) return null;
 
   return {
-    otpCode: match[1],
-    kind: isPayment ? 'payment' : 'login',
+    otpCode: fallback[1],
+    kind,
   };
 }
 
@@ -165,9 +208,83 @@ async function startServer() {
   const smallJsonParser = express.json({limit: '32kb'});
   const smallUrlEncodedParser = express.urlencoded({extended: false, limit: '32kb'});
   const smallTextParser = express.text({type: ['text/plain', 'text/html'], limit: '32kb'});
+  const tolerantRawOtpParser = express.raw({type: '*/*', limit: '32kb'});
   app.use((req: Request, res: Response, next) => {
     if (req.path === '/api/pdf/extract-applicant' || req.path === '/api/extension/build-zip') {
       next();
+      return;
+    }
+    // Universal SMS Forwarder apps often omit Content-Type or send malformed JSON/multipart/plain text.
+    // Parse /api/otp/receive payloads tolerantly so forwarded SMS never fail with HTTP 400 parse errors.
+    if (req.path.startsWith('/api/otp/receive') && req.method === 'POST') {
+      tolerantRawOtpParser(req, res, (err) => {
+        if (err) {
+          res.status(400).json({ok: false, error: 'Payload too large or unreadable.'});
+          return;
+        }
+        const rawStr = Buffer.isBuffer(req.body)
+          ? req.body.toString('utf8').trim()
+          : typeof req.body === 'string'
+          ? req.body.trim()
+          : '';
+        if (!rawStr) {
+          req.body = {};
+          next();
+          return;
+        }
+        const ct = String(req.headers['content-type'] || '').toLowerCase();
+        // 1. Try JSON (also tolerate raw unescaped newlines inside JSON string values from Android forwarders)
+        if (ct.includes('json') || rawStr.startsWith('{') || rawStr.startsWith('[')) {
+          try {
+            req.body = JSON.parse(rawStr);
+            next();
+            return;
+          } catch {
+            try {
+              const sanitized = rawStr.replace(/\r?\n/g, ' ');
+              req.body = JSON.parse(sanitized);
+              next();
+              return;
+            } catch {
+              // Fall through to form/plain-text extraction
+            }
+          }
+        }
+        // 2. Try application/x-www-form-urlencoded
+        if (ct.includes('application/x-www-form-urlencoded') || (/^[^=\s]+=/.test(rawStr) && !rawStr.includes('\n'))) {
+          try {
+            const params = new URLSearchParams(rawStr);
+            const obj: Record<string, string> = {};
+            for (const [k, v] of params.entries()) {
+              if (k) obj[k] = v;
+            }
+            if (Object.keys(obj).length > 0) {
+              req.body = obj;
+              next();
+              return;
+            }
+          } catch {
+            // Fall through to plain text
+          }
+        }
+        // 3. Try lightweight multipart/form-data text field extraction
+        if (ct.includes('multipart/form-data')) {
+          const obj: Record<string, string> = {};
+          const partRegex = /name="([^"]+)"\r?\n\r?\n([\s\S]*?)(?:\r?\n--|$)/g;
+          let m: RegExpExecArray | null;
+          while ((m = partRegex.exec(rawStr)) !== null) {
+            if (m[1]) obj[m[1]] = m[2].trim();
+          }
+          if (Object.keys(obj).length > 0) {
+            req.body = obj;
+            next();
+            return;
+          }
+        }
+        // 4. Plain text fallback
+        req.body = rawStr;
+        next();
+      });
       return;
     }
     const ct = String(req.headers['content-type'] || '').toLowerCase();
@@ -352,15 +469,31 @@ async function startServer() {
     }
 
     pruneExpired();
-    const since = Number(req.query.since || 0);
+    const now = Date.now();
+    const rawSince = Number(req.query.since || 0);
+    // Protect against client PCs whose clock is ahead of server time (which otherwise filters out every fresh OTP)
+    const effectiveSince =
+      Number.isFinite(rawSince) && rawSince > 0 && rawSince <= now + 5000 ? rawSince : 0;
+    const unconsumedOnly = String(req.query.unconsumedOnly || '') === '1';
+    const expectedPhoneDigits = String(req.query.expectedPhone || '').replace(/\D/g, '');
+    const expectedTail10 = expectedPhoneDigits.length >= 10 ? expectedPhoneDigits.slice(-10) : '';
     const list = otpStore.get(pairingCode) || [];
-    const filtered = list.filter((m) => (Number.isFinite(since) && since > 0 ? m.receivedAt > since : true));
+    const filtered = list.filter((m) => {
+      if (unconsumedOnly && m.consumed) return false;
+      if (expectedTail10 && m.simPhone) {
+        const simDigits = String(m.simPhone).replace(/\D/g, '');
+        if (simDigits.length >= 10 && simDigits.slice(-10) !== expectedTail10) {
+          return false;
+        }
+      }
+      return effectiveSince > 0 ? m.receivedAt > effectiveSince : true;
+    });
 
     res.json({
       ok: true,
       pairingCode,
       messages: filtered,
-      serverTime: Date.now(),
+      serverTime: now,
     });
   });
 
@@ -411,40 +544,108 @@ async function startServer() {
       return;
     }
 
+    // Flatten nested JSON objects (up to depth 3) so apps sending { data: { sms: "..." } } work seamlessly
+    const flatBody: Record<string, string> = {};
+    const flattenInto = (obj: unknown, depth: number) => {
+      if (!obj || typeof obj !== 'object' || depth > 3) return;
+      if (Array.isArray(obj)) {
+        for (const item of obj.slice(0, 10)) flattenInto(item, depth + 1);
+        return;
+      }
+      for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+        const lowerKey = k.toLowerCase();
+        if (typeof v === 'string' && v.trim()) {
+          if (!flatBody[lowerKey]) flatBody[lowerKey] = v.trim();
+        } else if (typeof v === 'number' && Number.isFinite(v)) {
+          if (!flatBody[lowerKey]) flatBody[lowerKey] = String(v);
+        } else if (v && typeof v === 'object') {
+          flattenInto(v, depth + 1);
+        }
+      }
+    };
+    flattenInto(bodyObj, 0);
+
+    const flatQuery: Record<string, string> = {};
+    for (const [k, v] of Object.entries(queryObj)) {
+      if (typeof v === 'string' && v.trim()) flatQuery[k.toLowerCase()] = v.trim();
+    }
+
     const pickString = (keys: string[], maxLen: number): string => {
       for (const k of keys) {
-        const bv = bodyObj[k];
-        if (typeof bv === 'string' && bv.trim()) return bv.trim().slice(0, maxLen);
-        if (typeof bv === 'number' && Number.isFinite(bv)) return String(bv).slice(0, maxLen);
-        const qv = queryObj[k];
-        if (typeof qv === 'string' && qv.trim()) return qv.trim().slice(0, maxLen);
+        const lk = k.toLowerCase();
+        if (flatBody[lk]) return flatBody[lk].slice(0, maxLen);
+        if (flatQuery[lk]) return flatQuery[lk].slice(0, maxLen);
       }
       return '';
     };
 
     const senderRaw =
-      pickString(['sender', 'from', 'phone', 'number', 'address', 'title', 'app', 'source'], 60) ||
-      'OTP Forwarder';
+      pickString(
+        ['sender', 'from', 'from_number', 'sender_name', 'address', 'title', 'app', 'source', 'contact'],
+        60
+      ) || 'OTP Forwarder';
 
     let messageRaw = pickString(
-      ['message', 'text', 'body', 'sms', 'msg', 'content', 'notification', 'value', 'data'],
+      [
+        'message',
+        'sms_body',
+        'smsbody',
+        'message_body',
+        'msg_body',
+        'content_text',
+        'text',
+        'body',
+        'sms',
+        'msg',
+        'in_msg',
+        'content',
+        'notification',
+        'payload',
+        'value',
+        'data',
+        'raw',
+      ],
       600
     );
     if (!messageRaw && typeof rawBody === 'string' && rawBody.trim()) {
       messageRaw = rawBody.trim().slice(0, 600);
     }
-    if (!messageRaw && Object.keys(bodyObj).length > 0) {
-      // Fallback: inspect string values in custom forwarder JSON payloads (e.g. Tasker / MacroDroid / SMS Forwarder)
-      const collected = Object.entries(bodyObj)
-        .filter(([k]) => k !== 'pairingCode' && k !== 'pair' && k !== 'token')
-        .map(([, v]) => (typeof v === 'string' || typeof v === 'number' ? String(v) : ''))
-        .filter(Boolean)
-        .join(' ')
-        .trim();
-      if (collected) messageRaw = collected.slice(0, 600);
+    if (!messageRaw && Object.keys(flatBody).length > 0) {
+      // Fallback: prefer fields containing OTP keywords or 4-8 digits over timestamps/metadata
+      const ignoredKeys = new Set([
+        'pairingcode',
+        'pair',
+        'token',
+        'time',
+        'timestamp',
+        'date',
+        'received_at',
+        'sent_at',
+        'sim',
+        'sim_slot',
+        'slot',
+        'device',
+        'devicename',
+      ]);
+      const values = Object.entries(flatBody)
+        .filter(([k]) => !ignoredKeys.has(k))
+        .map(([, v]) => v)
+        .filter(Boolean);
+      const otpFirst = values.find((v) => /otp|code|verify|ivac|bkash|nagad|\b\d{6}\b/i.test(v));
+      messageRaw = (otpFirst || values.join(' ')).trim().slice(0, 600);
+    }
+    if (!messageRaw && Object.keys(flatQuery).length > 0) {
+      const ignoredQuery = new Set(['pairingcode', 'pair', 'code', 'token', 'time', 'timestamp', 'date']);
+      const qVals = Object.entries(flatQuery)
+        .filter(([k]) => !ignoredQuery.has(k))
+        .map(([, v]) => v)
+        .filter(Boolean);
+      if (qVals.length > 0) messageRaw = qVals.join(' ').slice(0, 600);
     }
 
-    const explicitOtp = pickString(['otp', 'otpCode', 'pin', 'verificationCode'], 12) || undefined;
+    const explicitOtp =
+      pickString(['otp', 'otpcode', 'otp_code', 'pin', 'verificationcode', 'verification_code'], 12) ||
+      undefined;
 
     // If a forwarder app sends an empty GET request to test connectivity, respond 200 OK
     const hasAnyInput = Boolean(messageRaw || explicitOtp);
@@ -1487,6 +1688,7 @@ async function startServer() {
         builtAt: meta.builtAt,
         fileCount: meta.fileCount,
         entryScript: meta.entryScript,
+        liveRulesVersion: `rules-${SERVER_APP_VERSION}-r1`,
         dateServer: {
           schemaVersion: dateServerState.schemaVersion,
           endpointRevision: dateServerState.endpointRevision,
@@ -1500,6 +1702,100 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Could not inspect extension build metadata.',
       });
     }
+  });
+
+  // 6a-2. Declarative Live IVAC Automation Rules (zero remote code execution; synced automatically by extension)
+  app.get('/api/extension/live-rules', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.json({
+      ok: true,
+      rulesVersion: `rules-${SERVER_APP_VERSION}-r1`,
+      appVersion: SERVER_APP_VERSION,
+      updatedAt: Date.now(),
+      serverUpdatePhrases: [
+        'new version available',
+        'update available',
+        'app updated',
+        'version updated',
+        'please refresh',
+        'please reload',
+        'reload the page',
+        'refresh the page',
+        'loading chunk',
+        'failed to fetch dynamically imported module',
+        'chunkloaderror',
+        'application error: a client-side exception',
+        'unexpected application error',
+        'session updated',
+        'server updated',
+      ],
+      extraAdvanceLabels: [
+        'confirm mission & ivac center',
+        'confirm mission',
+        'confirm all information is correct',
+        'confirm all information',
+        'confirm to continue',
+        'confirm appointment',
+        'confirm date',
+        'confirm slot',
+        'confirm & proceed',
+        'confirm & pay',
+        'proceed to payment',
+        'make payment',
+        'go to payment',
+        'pay now',
+        'take your appointment',
+        'verify & continue',
+        'save & continue',
+      ],
+      extraNoticeDismissLabels: [
+        'ok, got it',
+        'i understand',
+        'close notice',
+        'acknowledge',
+        'got it',
+        'understand',
+      ],
+      paymentHostPatterns: [
+        'sslcommerz.com',
+        'bka.sh',
+        'bkash.com',
+        'mynagad.com',
+        'nagad.com.bd',
+        'upaybd.com',
+        'dutchbanglabank.com',
+        'aamarpay.com',
+        'shurjopay.com',
+        'portwallet.com',
+      ],
+      paymentSuccessPhrases: [
+        'payment successful',
+        'payment completed',
+        'payment confirmed',
+        'transaction successful',
+        'appointment confirmed',
+        'payment invoice',
+        'download invoice',
+        'download receipt',
+        'download slip',
+        'download appointment slip',
+        'print invoice',
+        'print receipt',
+        'payment status: paid',
+        'successfully paid',
+      ],
+      slipLinkPatterns: [
+        'invoice',
+        'receipt',
+        'slip',
+        'voucher',
+        'appointment-slip',
+        'payment-slip',
+        'download-pdf',
+        '.pdf',
+      ],
+    });
   });
 
   app.post(
@@ -1619,6 +1915,7 @@ async function startServer() {
             'unlimitedStorage',
             'alarms',
             'notifications',
+            'downloads',
             'cookies',
             'tabs',
             'activeTab',
@@ -1632,7 +1929,6 @@ async function startServer() {
             '128': 'icons/icon-128.png',
           },
           action: {
-            default_popup: 'popup.html',
             default_title: SERVER_APP_BRAND,
             default_icon: {
               '16': 'icons/icon-16.png',
@@ -1688,7 +1984,7 @@ async function startServer() {
             `window.__SLOT_MASTER_API_BASE__ = ${JSON.stringify(relayOrigin)};\n` +
             `window.__SLOT_MASTER_BUILD_ID__ = ${JSON.stringify(buildMeta.buildId)};\n` +
             `window.__SLOT_MASTER_BUILT_AT__ = ${JSON.stringify(buildMeta.builtAt)};\n` +
-            `(function(){try{var p=new URLSearchParams(location.search).get('mode');` +
+            `(function(){try{document.documentElement.classList.add('ext-mode');var p=new URLSearchParams(location.search).get('mode');` +
             `if(p!=='window'&&p!=='tab'&&p!=='sidepanel'){document.documentElement.classList.add('ext-popup-mode');}` +
             `var raw=localStorage.getItem('ivac_pro_prefs_v1');` +
             `if(raw){var pr=JSON.parse(raw);if(pr&&pr.theme==='light'){document.documentElement.classList.remove('dark');}}` +
@@ -1758,7 +2054,7 @@ async function startServer() {
         res.setHeader('X-Extension-Built-At', buildMeta.builtAt);
         res.setHeader(
           'Content-Disposition',
-          `attachment; filename="Slot-Master-Pro-${buildMeta.buildId}-Extension.zip"`
+          'attachment; filename="Slot-Master-Pro-Extension.zip"'
         );
         res.send(zipBuffer);
       } catch (err) {

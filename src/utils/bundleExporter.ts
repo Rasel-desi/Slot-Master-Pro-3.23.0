@@ -105,8 +105,7 @@ export async function exportChromeExtensionZip(
     if (res.ok && (ct.includes('application/zip') || ct.includes('application/octet-stream'))) {
       const serverZipBlob = await res.blob();
       if (serverZipBlob.size > 10_000) {
-        const buildId = res.headers.get('X-Extension-Build-Id') || '3.26.5';
-        triggerDownload(serverZipBlob, `Slot-Master-Pro-${buildId}-Chrome-Extension.zip`);
+        triggerDownload(serverZipBlob, 'Slot-Master-Pro-Extension.zip');
         return;
       }
     }
@@ -151,10 +150,12 @@ export async function exportChromeExtensionZip(
       'unlimitedStorage',
       'alarms',
       'notifications',
+      'downloads',
       'cookies',
       'tabs',
       'activeTab',
       'scripting',
+      'sidePanel',
     ],
     host_permissions: hostPermissions,
     icons: {
@@ -163,13 +164,15 @@ export async function exportChromeExtensionZip(
       '128': 'icons/icon-128.png',
     },
     action: {
-      default_popup: 'popup.html',
       default_title: 'Slot Master Pro 3.26.5',
       default_icon: {
         '16': 'icons/icon-16.png',
         '48': 'icons/icon-48.png',
         '128': 'icons/icon-128.png',
       },
+    },
+    side_panel: {
+      default_path: 'popup.html?mode=sidepanel',
     },
     background: {
       service_worker: 'background.js',
@@ -1155,11 +1158,11 @@ export async function exportChromeExtensionZip(
   zip.file(
     'popup.css',
     `* { box-sizing: border-box; font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
-body { margin: 0; width: 455px; height: 590px; overflow: hidden; background: #070e17; color: #f1f5f9; }
-html.light body { background: #f8fafc; color: #0f172a; }
-html.standalone-mode body { width: 100%; height: 100vh; }
+html, body { margin: 0; width: 455px; height: 590px; overflow: hidden; overscroll-behavior: none; scroll-behavior: auto; background: #070e17; color: #f1f5f9; }
+html.light, html.light body { background: #f8fafc; color: #0f172a; }
+html.standalone-mode, html.standalone-mode body { width: 100%; height: 100vh; }
 .hidden { display: none !important; }
-.shell { display: flex; flex-direction: column; height: 590px; width: 455px; }
+.shell { display: flex; flex-direction: column; height: 590px; width: 455px; overflow: hidden; }
 html.standalone-mode .shell { width: 100%; max-width: 680px; height: 100vh; margin: 0 auto; }
 
 .topbar { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px 8px; background: #0a1423; border-bottom: 1px solid #1e293b; flex-shrink: 0; }
@@ -1185,7 +1188,7 @@ html.light .power-banner { background: #fff1f2; color: #be123c; }
 .guide-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; background: rgba(16,185,129,.16); border-bottom: 1px solid rgba(16,185,129,.45); font-size: 11px; color: #a7f3d0; flex-shrink: 0; }
 html.light .guide-banner { background: #ecfdf5; color: #047857; }
 
-.content { flex: 1; overflow-y: auto; padding: 10px 12px 14px; }
+.content { flex: 1; overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable; overscroll-behavior: none; padding: 10px 12px 14px; }
 .panel { display: none; flex-direction: column; gap: 9px; }
 .panel.active { display: flex; }
 
@@ -1584,7 +1587,38 @@ async function openStandaloneWindow(opts) {
   }
   const targetUrl = chrome.runtime.getURL('popup.html?' + params.toString());
   if (chrome.windows && chrome.windows.create) {
-    chrome.windows.create({ url: targetUrl, type: 'popup', width: 510, height: 730 });
+    const winW = 468;
+    const winH = 680;
+    const openRight = (anchor) => {
+      const availLeft = typeof window.screen?.availLeft === 'number' ? window.screen.availLeft : 0;
+      const availTop = typeof window.screen?.availTop === 'number' ? window.screen.availTop : 0;
+      const availW = typeof window.screen?.availWidth === 'number' && window.screen.availWidth > 0 ? window.screen.availWidth : 1280;
+      const availH = typeof window.screen?.availHeight === 'number' && window.screen.availHeight > 0 ? window.screen.availHeight : 800;
+      const rightEdge =
+        anchor && typeof anchor.left === 'number' && typeof anchor.width === 'number' && anchor.width > 300
+          ? anchor.left + anchor.width
+          : availLeft + availW;
+      const topEdge = anchor && typeof anchor.top === 'number' ? anchor.top : availTop;
+      const left = Math.max(availLeft, Math.min(availLeft + Math.max(0, availW - winW), Math.round(rightEdge - winW - 16)));
+      const top = Math.max(availTop, Math.min(availTop + Math.max(0, availH - winH), Math.round(topEdge + 76)));
+      chrome.windows.create({ url: targetUrl, type: 'popup', width: winW, height: winH, left, top, focused: true }, (created) => {
+        if (created && created.id && chrome.windows.update) {
+          chrome.windows.update(created.id, { left, top, focused: true }, () => {
+            if (!isStandaloneWindow) window.close();
+          });
+        } else if (!isStandaloneWindow) {
+          window.close();
+        }
+      });
+    };
+    if (chrome.windows.getLastFocused) {
+      chrome.windows.getLastFocused({ windowTypes: ['normal'] }, (win) => openRight(win));
+    } else if (chrome.windows.getCurrent) {
+      chrome.windows.getCurrent((win) => openRight(win));
+    } else {
+      openRight(null);
+    }
+    return;
   } else {
     chrome.tabs.create({ url: targetUrl });
   }
@@ -3501,11 +3535,152 @@ function updateBadge(state) {
     } else if (state === 'open') {
       chrome.action.setBadgeText({ text: 'OPEN' });
       chrome.action.setBadgeBackgroundColor({ color: '#059669' });
+    } else if (state === 'pay') {
+      chrome.action.setBadgeText({ text: 'PAY' });
+      chrome.action.setBadgeBackgroundColor({ color: '#10b981' });
+    } else if (state === 'paid') {
+      chrome.action.setBadgeText({ text: 'PAID' });
+      chrome.action.setBadgeBackgroundColor({ color: '#16a34a' });
     } else {
       chrome.action.setBadgeText({ text: '' });
     }
   } catch (_e) {}
 }
+
+const notifActionTargets = new Map();
+const notifiedPayLinkUrls = new Set();
+const capturedSlipRefs = new Set();
+
+function isSafeHttpsUrlBg(raw) {
+  try {
+    const u = new URL(String(raw || ''));
+    return u.protocol === 'https:' ? u.toString() : '';
+  } catch (_e) {
+    return '';
+  }
+}
+
+try {
+  if (chrome.notifications && chrome.notifications.onClicked) {
+    chrome.notifications.onClicked.addListener((notifId) => {
+      const target = notifActionTargets.get(notifId);
+      if (!target) return;
+      notifActionTargets.delete(notifId);
+      chrome.notifications.clear(notifId, () => { void chrome.runtime.lastError; });
+      if (target.tabId) {
+        chrome.tabs.update(Number(target.tabId), { active: true }, (tab) => {
+          if (chrome.runtime.lastError || !tab) {
+            if (target.url) chrome.tabs.create({ url: target.url, active: true });
+            return;
+          }
+          if (tab.windowId) {
+            chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+          }
+        });
+      } else if (target.url) {
+        chrome.tabs.create({ url: target.url, active: true });
+      }
+    });
+  }
+} catch (_e) {}
+
+async function syncLiveAutomationRules() {
+  try {
+    const cfg = await getRelayConfig();
+    const base = (cfg.relayBaseUrl || DEFAULT_RELAY_BASE_URL).replace(/\\/+$/, '');
+    const resp = await fetch(\`\${base}/api/extension/live-rules?t=\${Date.now()}\`, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json().catch(() => null);
+    if (!data || !data.ok) return null;
+    const sanitizeList = (arr) =>
+      Array.isArray(arr)
+        ? arr.filter((x) => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim().slice(0, 80)).slice(0, 40)
+        : [];
+    const rules = {
+      rulesVersion: String(data.rulesVersion || ''),
+      appVersion: String(data.appVersion || ''),
+      updatedAt: Number(data.updatedAt || Date.now()),
+      serverUpdatePhrases: sanitizeList(data.serverUpdatePhrases),
+      extraAdvanceLabels: sanitizeList(data.extraAdvanceLabels),
+      extraNoticeDismissLabels: sanitizeList(data.extraNoticeDismissLabels),
+      paymentHostPatterns: sanitizeList(data.paymentHostPatterns),
+      paymentSuccessPhrases: sanitizeList(data.paymentSuccessPhrases),
+      slipLinkPatterns: sanitizeList(data.slipLinkPatterns),
+      syncedAt: Date.now(),
+    };
+    await chrome.storage.local.set({ liveAutomationRules: rules }).catch(() => {});
+    await broadcastToPortalTabs({ type: 'EXT_LIVE_RULES_UPDATED', rules }).catch(() => {});
+    return rules;
+  } catch (_e) {
+    return null;
+  }
+}
+
+try {
+  if (chrome.downloads && chrome.downloads.onChanged) {
+    chrome.downloads.onChanged.addListener((delta) => {
+      if (!delta || !delta.state || delta.state.current !== 'complete') return;
+      chrome.downloads.search({ id: delta.id }, async (items) => {
+        try {
+          const item = Array.isArray(items) ? items[0] : null;
+          if (!item) return;
+          const urlStr = String(item.finalUrl || item.url || '').toLowerCase();
+          const fname = String(item.filename || '');
+          const baseName = fname.split(/[\\\\/]/).pop() || '';
+          const lowerName = baseName.toLowerCase();
+          const fromIvacOrPay =
+            urlStr.includes('ivacbd.com') ||
+            urlStr.includes('sslcommerz') ||
+            urlStr.includes('bkash') ||
+            urlStr.includes('bka.sh') ||
+            urlStr.includes('nagad') ||
+            urlStr.includes('upay');
+          const looksLikeSlip =
+            lowerName.includes('invoice') ||
+            lowerName.includes('receipt') ||
+            lowerName.includes('slip') ||
+            lowerName.includes('payment') ||
+            lowerName.includes('appointment') ||
+            (fromIvacOrPay && lowerName.endsWith('.pdf'));
+          if (!fromIvacOrPay || !looksLikeSlip) return;
+          if (lowerName.startsWith('ivac-payment-slip-')) return;
+
+          const s = await chrome.storage.local.get(['activeProfile']);
+          const prof = s.activeProfile || {};
+          const refId = \`IVAC-\${Date.now().toString(36).toUpperCase()}\`;
+          const slipEvt = {
+            id: \`dl-slip-\${delta.id}-\${Date.now()}\`,
+            tabId: 0,
+            profileId: String(prof.id || ''),
+            profileLabel: String(prof.label || prof.applicantName || 'Client'),
+            applicantName: String(prof.applicantName || prof.label || ''),
+            bgdrNo: String(prof.bgdrNo || ''),
+            passportNo: String(prof.passportNo || ''),
+            mobileNo: String(prof.phone || ''),
+            email: String(prof.email || ''),
+            refId,
+            date: new Date().toISOString().slice(0, 10),
+            timeSlot: 'Confirmed (See Invoice)',
+            paymentProvider: String(prof.paymentProvider || 'bkash'),
+            missionName: String(prof.missionName || prof.missionId || ''),
+            centerName: String(prof.centerName || prof.centerId || ''),
+            visaCategory: String(prof.visaCategory || ''),
+            slipUrl: isSafeHttpsUrlBg(item.finalUrl || item.url || ''),
+            slipFileName: baseName || \`IVAC-Payment-Slip-\${refId}.pdf\`,
+            autoDownloaded: true,
+            ts: Date.now(),
+          };
+          await chrome.storage.local.set({ livePaymentSlipEvent: slipEvt }).catch(() => {});
+          updateBadge('paid');
+          await appendBgLog(\`Payment slip downloaded from server: \${baseName}\`);
+        } catch (_e2) {}
+      });
+    });
+  }
+} catch (_e) {}
 
 async function appendBgLog(msg) {
   try {
@@ -3647,6 +3822,9 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
       if (fastPollTimer) startFastPoll(nextMs);
     }
   }
+  if (changes.pairingCode || changes.allPairingCodes || changes.relayBaseUrl) {
+    ensureAlarmAndFastPoll().catch(() => {});
+  }
 });
 
 function stopFastPoll() {
@@ -3686,20 +3864,61 @@ async function ensureAlarmAndFastPoll() {
   } catch (_e) {}
 }
 
-chrome.runtime.onInstalled.addListener(() => {
+function enableSidePanelOnActionClick() {
+  try {
+    if (chrome.sidePanel && typeof chrome.sidePanel.setPanelBehavior === 'function') {
+      chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+    }
+  } catch (_e) {}
+}
+
+enableSidePanelOnActionClick();
+
+try {
+  if (chrome.action && chrome.action.onClicked) {
+    chrome.action.onClicked.addListener((tab) => {
+      try {
+        if (chrome.sidePanel && typeof chrome.sidePanel.open === 'function') {
+          if (tab && typeof tab.windowId === 'number') {
+            chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
+          } else if (tab && typeof tab.id === 'number') {
+            chrome.sidePanel.open({ tabId: tab.id }).catch(() => {});
+          }
+        }
+      } catch (_e) {}
+    });
+  }
+} catch (_e) {}
+
+chrome.runtime.onInstalled.addListener((details) => {
+  enableSidePanelOnActionClick();
   (async () => {
     try {
       await getRelayConfig();
       await ensureAlarmAndFastPoll();
+      await syncLiveAutomationRules();
       await injectIntoExistingPortalTabs();
+      if (details && details.reason === 'update') {
+        const ver = chrome.runtime.getManifest?.()?.version || '3.26.5';
+        await appendBgLog(\`Extension updated in-place to v\${ver} (all profiles & slips preserved).\`);
+        await safeNotify(
+          \`Slot Master Pro v\${ver} Updated!\`,
+          'Updated in-place without removing. All saved profiles, pairing codes & slips are intact.',
+          1,
+          'smp-updated-inplace',
+          6000
+        );
+      }
     } catch (_e) {}
   })();
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  enableSidePanelOnActionClick();
   (async () => {
     try {
       await ensureAlarmAndFastPoll();
+      await syncLiveAutomationRules();
       await injectIntoExistingPortalTabs();
     } catch (_e) {}
   })();
@@ -3969,6 +4188,14 @@ async function testRelayServer(urlOverride) {
   }
 }
 
+const seenBgOtpIds = new Set();
+
+function normalizeBgPairingCode(raw) {
+  const cleaned = String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (cleaned.length < 4 || cleaned.length > 12) return '';
+  return cleaned.length === 6 ? \`\${cleaned.slice(0, 3)}-\${cleaned.slice(3)}\` : cleaned;
+}
+
 async function pollAndroidOtp() {
   if (isPollingNow) return { ok: true };
   isPollingNow = true;
@@ -3976,34 +4203,74 @@ async function pollAndroidOtp() {
     const cfg = await getRelayConfig();
     if (!cfg.appEnabled || !cfg.autoOtpSync || cfg.allPairingCodes.length === 0) return { ok: true };
 
-    const sinceBase = cfg.lastOtpTs > 0 ? cfg.lastOtpTs : Date.now() - 120000;
-    let latestMatched = null;
-    let matchedCode = cfg.pairingCode;
+    const prevMeta = await chrome.storage.local.get(['processedOtpIds', 'lastOtpId']);
+    const storedIds = Array.isArray(prevMeta.processedOtpIds) ? prevMeta.processedOtpIds : [];
+    for (const sid of storedIds) seenBgOtpIds.add(sid);
+    if (prevMeta.lastOtpId) seenBgOtpIds.add(prevMeta.lastOtpId);
 
-    for (const code of cfg.allPairingCodes) {
-      const url = \`\${cfg.relayBaseUrl}/api/otp/latest?pairingCode=\${encodeURIComponent(code)}&since=\${sinceBase}\`;
-      const resp = await fetch(url, { cache: 'no-store' });
+    const normalizedCodes = Array.from(
+      new Set(cfg.allPairingCodes.map((c) => normalizeBgPairingCode(c)).filter(Boolean))
+    );
+    if (normalizedCodes.length === 0) return { ok: true };
+
+    let latestMatched = null;
+    let matchedCode = normalizedCodes[0];
+    let anySuccess = false;
+    let lastError = '';
+
+    for (const code of normalizedCodes) {
+      // Pass expectedPhone when profile has a primary mobile number so mismatched SIM OTPs are ignored
+      const codeProfile = Array.isArray(cfg.profiles)
+        ? cfg.profiles.find((p) => normalizeBgPairingCode(p?.androidPairingCode) === code)
+        : null;
+      const expectedPhoneDigits = String(codeProfile?.phone || '').replace(/\\D/g, '');
+      const expectedParam =
+        expectedPhoneDigits.length >= 10
+          ? \`&expectedPhone=\${encodeURIComponent(expectedPhoneDigits.slice(-11))}\`
+          : '';
+      const url = \`\${cfg.relayBaseUrl}/api/otp/latest?pairingCode=\${encodeURIComponent(code)}&since=0\${expectedParam}\`;
+      let resp;
+      try {
+        resp = await fetch(url, { cache: 'no-store' });
+      } catch (netErr) {
+        lastError = netErr?.message || 'Network error';
+        continue;
+      }
       const ct = (resp.headers.get('content-type') || '').toLowerCase();
       if (!resp.ok || !ct.includes('application/json')) {
-        const errMsg = ct.includes('text/html')
+        lastError = ct.includes('text/html')
           ? 'Relay URL redirected (use ais-pre URL)'
           : \`Relay HTTP \${resp.status}\`;
-        await chrome.storage.local.set({ relayStatus: 'error', relayError: errMsg });
-        return { ok: false, error: errMsg };
+        continue;
       }
 
       const data = await resp.json();
-      await chrome.storage.local.set({ relayStatus: 'connected', relayError: '' });
+      anySuccess = true;
+      const serverNow = Number(data?.serverTime || Date.now());
 
       if (data.ok && Array.isArray(data.messages) && data.messages.length > 0) {
-        const candidate = data.messages[0];
-        if (candidate && candidate.otpCode && (!candidate.id || candidate.id !== cfg.lastOtpId)) {
+        for (const candidate of data.messages) {
+          if (!candidate || !candidate.otpCode) continue;
+          const candId = String(candidate.id || \`otp-\${candidate.otpCode}-\${candidate.receivedAt || 0}\`);
+          if (seenBgOtpIds.has(candId)) continue;
+          const serverAgeMs = serverNow - Number(candidate.receivedAt || serverNow);
+          if (serverAgeMs > 160000) {
+            seenBgOtpIds.add(candId);
+            continue;
+          }
           if (!latestMatched || Number(candidate.receivedAt || 0) >= Number(latestMatched.receivedAt || 0)) {
-            latestMatched = candidate;
+            latestMatched = { ...candidate, id: candId };
             matchedCode = code;
           }
         }
       }
+    }
+
+    if (anySuccess) {
+      await chrome.storage.local.set({ relayStatus: 'connected', relayError: '' });
+    } else if (lastError) {
+      await chrome.storage.local.set({ relayStatus: 'error', relayError: lastError });
+      return { ok: false, error: lastError };
     }
 
     if (!latestMatched) {
@@ -4011,26 +4278,55 @@ async function pollAndroidOtp() {
     }
 
     const latest = latestMatched;
-    const nextTs = Math.max(sinceBase, Number(latest.receivedAt || Date.now()));
-    const prevStore = await chrome.storage.local.get(['otpHistory', 'activeProfile']);
-    const autoFillAllowed = !prevStore.activeProfile || prevStore.activeProfile.autoFillOtp !== false;
+    const localNow = Date.now();
+    const serverTs = Number(latest.receivedAt || localNow);
+    const prevStore = await chrome.storage.local.get(['otpHistory', 'activeProfile', 'profiles']);
+    const matchedProfile =
+      (Array.isArray(prevStore.profiles)
+        ? prevStore.profiles.find((p) => normalizeBgPairingCode(p?.androidPairingCode) === matchedCode)
+        : null) || prevStore.activeProfile;
+    // Strict profile primary mobile number verification when SIM phone metadata is present
+    const targetPhoneDigits = String(matchedProfile?.phone || '').replace(/\\D/g, '');
+    const incomingSimDigits = String(latest.simPhone || '').replace(/\\D/g, '');
+    if (
+      targetPhoneDigits.length >= 10 &&
+      incomingSimDigits.length >= 10 &&
+      targetPhoneDigits.slice(-10) !== incomingSimDigits.slice(-10)
+    ) {
+      seenBgOtpIds.add(latest.id);
+      await appendBgLog(
+        \`Blocked OTP \${latest.otpCode}: SIM \${incomingSimDigits.slice(-11)} does not match profile primary phone \${targetPhoneDigits.slice(-11)}.\`
+      );
+      return { ok: true };
+    }
+    const autoFillAllowed = !matchedProfile || matchedProfile.autoFillOtp !== false;
+
+    seenBgOtpIds.add(latest.id);
+    const nextProcessedIds = Array.from(seenBgOtpIds).slice(-40);
+
     const otpRecord = {
-      id: latest.id || \`otp-\${latest.otpCode}-\${nextTs}\`,
+      id: latest.id,
       otpCode: String(latest.otpCode).trim(),
-      sender: latest.sender || 'Android',
+      sender: latest.sender || 'OTP Forwarder',
       kind: latest.kind || 'login',
       pairingCode: matchedCode,
-      receivedAt: nextTs,
+      simPhone: latest.simPhone || '',
+      targetPhone: targetPhoneDigits.length >= 10 ? targetPhoneDigits.slice(-11) : '',
+      // Always stamp local browser epoch so content.js age checks never drop OTPs on skewed PC clocks
+      receivedAt: localNow,
+      serverReceivedAt: serverTs,
       source: 'webhook',
       forceManual: false,
+      consumed: false,
     };
 
     const prevHist = Array.isArray(prevStore.otpHistory) ? prevStore.otpHistory : [];
     const nextHist = [otpRecord, ...prevHist.filter((x) => x.id !== otpRecord.id)].slice(0, 15);
 
     await chrome.storage.local.set({
-      lastOtpTs: nextTs,
+      lastOtpTs: serverTs,
       lastOtpId: otpRecord.id,
+      processedOtpIds: nextProcessedIds,
       lastReceivedOtp: otpRecord,
       otpHistory: nextHist,
     });
@@ -4952,11 +5248,211 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }, sendResponse);
   }
 
+  if (msg.type === 'SYNC_LIVE_RULES_NOW') {
+    return runMessageAsync(async () => {
+      const rules = await syncLiveAutomationRules();
+      return { ok: Boolean(rules), rules };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'PAYMENT_LINK_FOUND') {
+    return runMessageAsync(async () => {
+      const safeUrl = isSafeHttpsUrlBg(msg.url);
+      if (!safeUrl) return { ok: false, error: 'Invalid payment URL' };
+      const tabId = Number(sender?.tab?.id || msg.tabId || 0);
+      const dedupKey = \`\${tabId}|\${safeUrl.slice(0, 180)}\`;
+      if (notifiedPayLinkUrls.has(dedupKey)) {
+        return { ok: true, deduplicated: true };
+      }
+      notifiedPayLinkUrls.add(dedupKey);
+      if (notifiedPayLinkUrls.size > 40) notifiedPayLinkUrls.clear();
+
+      const s = await chrome.storage.local.get(['telegramConfig', 'activeProfile']);
+      const prof = s.activeProfile || {};
+      const provider = String(msg.provider || prof.paymentProvider || 'Payment Gateway').toUpperCase();
+      const profileLabel = String(msg.profileLabel || prof.label || prof.applicantName || 'Active Profile');
+      const applicantName = String(msg.applicantName || prof.applicantName || profileLabel);
+      const bgdrNo = String(msg.bgdrNo || prof.bgdrNo || '');
+      const ts = Date.now();
+      const alertObj = {
+        id: \`paylink-\${ts}-\${Math.random().toString(36).slice(2, 6)}\`,
+        active: true,
+        tabId,
+        profileId: String(msg.profileId || prof.id || ''),
+        profileLabel,
+        applicantName,
+        bgdrNo,
+        provider,
+        url: safeUrl,
+        ts,
+      };
+
+      updateBadge('pay');
+      await chrome.storage.local.set({ livePaymentLinkAlert: alertObj }).catch(() => {});
+
+      const notifId = \`smp-paylink-\${ts}\`;
+      notifActionTargets.set(notifId, { tabId, url: safeUrl });
+      try {
+        const ns = await chrome.storage.local.get(['notifEnabled']);
+        if (ns.notifEnabled !== false) {
+          chrome.notifications.create(
+            notifId,
+            {
+              type: 'basic',
+              iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
+              title: \`💳 Payment Link Ready (\${provider})!\`,
+              message: \`\${applicantName}\${bgdrNo ? ' (' + bgdrNo + ')' : ''} — Click to open payment now!\`,
+              priority: 2,
+              requireInteraction: true,
+              silent: false,
+            },
+            () => { void chrome.runtime.lastError; }
+          );
+        }
+      } catch (_e) {}
+
+      await appendBgLog(\`PAYMENT LINK FOUND (\${provider}): \${applicantName} — \${safeUrl.slice(0, 90)}\`);
+      if (s.telegramConfig?.enabled) {
+        await sendTelegramAlert(
+          s.telegramConfig,
+          \`[PAYMENT LINK READY] Slot Master Pro\\nApplicant: \${applicantName}\\nGateway: \${provider}\\nLink: \${safeUrl}\`
+        );
+      }
+      return { ok: true, alert: alertObj };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'CLEAR_PAYMENT_LINK_ALERT') {
+    return runMessageAsync(async () => {
+      await chrome.storage.local
+        .set({
+          livePaymentLinkAlert: {
+            id: \`paylink-clr-\${Date.now()}\`,
+            active: false,
+            tabId: 0,
+            profileId: '',
+            profileLabel: '',
+            provider: '',
+            url: '',
+            ts: Date.now(),
+          },
+        })
+        .catch(() => {});
+      const s = await chrome.storage.local.get(['ivacState']);
+      updateBadge(s.ivacState || 'idle');
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'PAYMENT_SLIP_CAPTURED') {
+    return runMessageAsync(async () => {
+      const refId = String(msg.refId || \`IVAC-\${Date.now().toString(36).toUpperCase()}\`).slice(0, 64);
+      const safeSlipUrl = isSafeHttpsUrlBg(msg.slipUrl || '');
+      const rawDataUrl = typeof msg.slipDataUrl === 'string' ? msg.slipDataUrl : '';
+      const validDataUrl =
+        /^data:(application\\/pdf|image\\/(?:png|jpeg|jpg|webp));base64,[A-Za-z0-9+/=\\s]+$/i.test(rawDataUrl) &&
+        rawDataUrl.length <= 4800000
+          ? rawDataUrl
+          : '';
+      const dedupKey = \`\${refId}|\${safeSlipUrl.slice(0, 120)}\`;
+      if (capturedSlipRefs.has(dedupKey)) {
+        return { ok: true, deduplicated: true };
+      }
+      capturedSlipRefs.add(dedupKey);
+      if (capturedSlipRefs.size > 40) capturedSlipRefs.clear();
+
+      const tabId = Number(sender?.tab?.id || msg.tabId || 0);
+      const s = await chrome.storage.local.get(['activeProfile', 'telegramConfig']);
+      const prof = s.activeProfile || {};
+      const profileId = String(msg.profileId || prof.id || '');
+      const profileLabel = String(msg.profileLabel || prof.label || prof.applicantName || 'Applicant');
+      const applicantName = String(msg.applicantName || prof.applicantName || profileLabel);
+      const bgdrNo = String(msg.bgdrNo || prof.bgdrNo || '');
+      const safeSlug = (bgdrNo || refId || profileId || 'booking').replace(/[^A-Za-z0-9_-]/g, '');
+      const ext =
+        msg.slipMime === 'application/pdf' || safeSlipUrl.toLowerCase().includes('.pdf')
+          ? 'pdf'
+          : msg.slipMime === 'image/jpeg'
+          ? 'jpg'
+          : 'png';
+      const fileName = String(
+        (msg.slipFileName && String(msg.slipFileName).replace(/[^A-Za-z0-9._-]/g, '_')) ||
+          \`IVAC-Payment-Slip-\${safeSlug}.\${ext}\`
+      );
+
+      let autoDownloaded = false;
+      const downloadTarget = validDataUrl || safeSlipUrl;
+      if (downloadTarget && chrome.downloads && chrome.downloads.download) {
+        try {
+          await new Promise((resolve) => {
+            chrome.downloads.download(
+              {
+                url: downloadTarget,
+                filename: fileName,
+                conflictAction: 'uniquify',
+                saveAs: false,
+              },
+              (dlId) => {
+                void chrome.runtime.lastError;
+                if (typeof dlId === 'number') autoDownloaded = true;
+                resolve(true);
+              }
+            );
+          });
+        } catch (_e) {}
+      }
+
+      const slipEvt = {
+        id: \`slip-\${Date.now()}-\${Math.random().toString(36).slice(2, 6)}\`,
+        tabId,
+        profileId,
+        profileLabel,
+        applicantName,
+        bgdrNo,
+        passportNo: String(msg.passportNo || prof.passportNo || ''),
+        mobileNo: String(msg.mobileNo || prof.phone || ''),
+        email: String(msg.email || prof.email || ''),
+        refId,
+        date: String(msg.date || new Date().toISOString().slice(0, 10)),
+        timeSlot: String(msg.timeSlot || 'Confirmed (See Invoice)'),
+        paymentProvider: String(msg.paymentProvider || prof.paymentProvider || 'bkash'),
+        missionName: String(msg.missionName || prof.missionName || prof.missionId || ''),
+        centerName: String(msg.centerName || prof.centerName || prof.centerId || ''),
+        visaCategory: String(msg.visaCategory || prof.visaCategory || ''),
+        slipUrl: safeSlipUrl,
+        slipDataUrl: validDataUrl || undefined,
+        slipMime: validDataUrl ? String(msg.slipMime || '') : undefined,
+        slipFileName: fileName,
+        autoDownloaded,
+        ts: Date.now(),
+      };
+
+      updateBadge('paid');
+      await chrome.storage.local.set({ livePaymentSlipEvent: slipEvt }).catch(() => {});
+      await safeNotify(
+        '✅ Payment Completed & Slip Saved!',
+        \`\${applicantName} (\${refId}) — Slip downloaded & ready on Profile (Download / Print / Share).\`,
+        2,
+        \`smp-slip-\${Date.now()}\`,
+        9000
+      );
+      await appendBgLog(\`PAYMENT COMPLETED & SLIP CAPTURED: \${applicantName} (\${refId})\${autoDownloaded ? ' [Auto-Downloaded]' : ''}\`);
+      if (s.telegramConfig?.enabled) {
+        await sendTelegramAlert(
+          s.telegramConfig,
+          \`[PAYMENT CONFIRMED] Slot Master Pro\\nApplicant: \${applicantName}\\nRef ID: \${refId}\\nDate: \${slipEvt.date}\\nSlip Auto-Downloaded: \${autoDownloaded ? 'Yes' : 'Ready in Profile'}\`
+        );
+      }
+      return { ok: true, slip: slipEvt, autoDownloaded };
+    }, sendResponse);
+  }
+
   safeReply(sendResponse, { ok: false, error: 'Unknown action' });
   return false;
 });
 
 ensureAlarmAndFastPoll().catch(() => {});
+syncLiveAutomationRules().catch(() => {});
 `;
 }
 
@@ -4995,10 +5491,19 @@ export function getExtensionContentJs(): string {
   let attachedPdfKeys = new Set();
   let lastPdfAttachedAt = 0;
   let lastModalDismissAt = 0;
+  let lastConfirmModalAt = 0;
+  let lastWebfileRetryAt = 0;
+  let webfileRetryCount = 0;
+  let lastSelectedSlotSig = '';
+  let lastCalendarNavAt = 0;
+  let lastOtpWakePingAt = 0;
   let lastNoPdfHintAt = 0;
   let captchaPaused = false;
   let captchaSoundMuted = false;
+  let masterSoundEnabled = true;
+  let masterSoundVolume = 0.8;
   let lastCaptchaBeepAt = 0;
+  let continueBookingRetryTimers = [];
   let currentTabStage = 'signin';
   let lastTabStageSig = '';
   let lastTabStageSentAt = 0;
@@ -5032,6 +5537,13 @@ export function getExtensionContentJs(): string {
   let hudHost = null;
   let hudFlashTimer = null;
   let observer = null;
+  let liveAutomationRules = null;
+  let lastServerUpdateHealAt = 0;
+  let lastAdaptiveFallbackAt = 0;
+  let lastAdaptiveFallbackSig = '';
+  let notifiedPayLinks = new Set();
+  let capturedPaymentSlipKeys = new Set();
+  let slipButtonClickedAt = 0;
 
   function isContextValid() {
     if (!contextAlive) return false;
@@ -5187,6 +5699,155 @@ export function getExtensionContentJs(): string {
     }
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
+  }
+
+  function smartClickElement(el) {
+    if (!el) return false;
+    try {
+      const rect = el.getBoundingClientRect();
+      if (rect.top < 0 || rect.bottom > window.innerHeight) {
+        el.scrollIntoView({ behavior: 'instant', block: 'center' });
+      }
+    } catch (_e) {}
+    try {
+      const r = el.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy };
+      el.dispatchEvent(new PointerEvent('pointerdown', { ...opts, isPrimary: true, button: 0 }));
+      el.dispatchEvent(new MouseEvent('mousedown', { ...opts, button: 0 }));
+      el.dispatchEvent(new PointerEvent('pointerup', { ...opts, isPrimary: true, button: 0 }));
+      el.dispatchEvent(new MouseEvent('mouseup', { ...opts, button: 0 }));
+      el.click();
+      return true;
+    } catch (_e) {
+      try {
+        el.click();
+        return true;
+      } catch (_e2) {
+        return false;
+      }
+    }
+  }
+
+  function normalizeBdPhone11(raw) {
+    const digits = String(raw || '').replace(/\\D/g, '');
+    if (!digits) return '';
+    if (digits.length === 10 && digits.startsWith('1')) return \`0\${digits}\`;
+    if (digits.length >= 11 && digits.slice(-11).startsWith('01')) return digits.slice(-11);
+    if (digits.length >= 10 && digits.slice(-10).startsWith('1')) return \`0\${digits.slice(-10)}\`;
+    return digits;
+  }
+
+  function getProfilePrimaryPhone11(profile) {
+    if (!profile) return '';
+    return normalizeBdPhone11(profile.phone || profile.extractedApplicant?.mobileNo || '');
+  }
+
+  function findVisiblePagePhoneInput() {
+    const inputs = Array.from(
+      document.querySelectorAll('input[type="tel"], input[type="text"], input[type="number"], input:not([type])')
+    ).filter((el) => {
+      if (!isVisible(el) || el.closest('#slot-master-pro-hud')) return false;
+      const ctx = getFieldContext(el).toLowerCase();
+      if (
+        el.hasAttribute('data-input-otp') ||
+        ctx.includes('otp') ||
+        ctx.includes('captcha') ||
+        ctx.includes('password') ||
+        ctx.includes('passport') ||
+        ctx.includes('bgdr') ||
+        ctx.includes('webfile') ||
+        ctx.includes('search')
+      ) {
+        return false;
+      }
+      return (
+        el.type === 'tel' ||
+        ctx.includes('mobile') ||
+        ctx.includes('phone') ||
+        ctx.includes('01x') ||
+        ctx.includes('880') ||
+        hasBdPhonePrefix(el)
+      );
+    });
+    return inputs[0] || null;
+  }
+
+  function showPhoneMismatchGuardBanner(entered11, expected11, profileLabel, phoneInputEl) {
+    try {
+      const existing = document.getElementById('smp-phone-guard-toast');
+      if (existing) existing.remove();
+      const toast = document.createElement('div');
+      toast.id = 'smp-phone-guard-toast';
+      toast.style.cssText =
+        'position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:2147483647;max-width:460px;width:92%;background:#1e0a12;color:#ffe4e6;border:2px solid #f43f5e;border-radius:12px;padding:12px 14px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;font-size:12px;box-shadow:0 14px 36px rgba(0,0,0,0.55);';
+      const titleDiv = document.createElement('div');
+      titleDiv.style.cssText = 'font-weight:800;color:#fda4af;margin-bottom:4px;';
+      titleDiv.textContent = '⛔ অন্য মোবাইল নাম্বারে OTP পাঠানো ব্লক করা হয়েছে!';
+      const bodyDiv = document.createElement('div');
+      bodyDiv.style.cssText = 'line-height:1.45;color:#fecdd3;margin-bottom:8px;';
+      bodyDiv.textContent = \`সক্রিয় প্রোফাইল (\${profileLabel || 'Profile'})-এর মূল মোবাইল নাম্বার \${expected11}। আপনি \${entered11} দিয়েছেন—শুধু মূল নাম্বার দিলেই এই প্রোফাইলে OTP যাবে।\`;
+      const btnRow = document.createElement('div');
+      btnRow.style.cssText = 'display:flex;gap:8px;';
+      const fixBtn = document.createElement('button');
+      fixBtn.type = 'button';
+      fixBtn.style.cssText =
+        'flex:1;background:#10b981;color:#022c22;border:none;border-radius:8px;padding:6px 10px;font-size:11px;font-weight:800;cursor:pointer;';
+      fixBtn.textContent = \`মূল নাম্বার বসান (\${expected11})\`;
+      fixBtn.addEventListener('click', () => {
+        if (phoneInputEl) {
+          setNativeValue(phoneInputEl, normalizePhoneForInput(phoneInputEl, expected11));
+          phoneInputEl.style.outline = '2px solid #10b981';
+        }
+        toast.remove();
+      });
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.style.cssText =
+        'background:rgba(255,255,255,0.1);color:#ffe4e6;border:1px solid rgba(255,255,255,0.2);border-radius:8px;padding:6px 10px;font-size:11px;font-weight:700;cursor:pointer;';
+      closeBtn.textContent = 'বন্ধ';
+      closeBtn.addEventListener('click', () => toast.remove());
+      btnRow.appendChild(fixBtn);
+      btnRow.appendChild(closeBtn);
+      toast.appendChild(titleDiv);
+      toast.appendChild(bodyDiv);
+      toast.appendChild(btnRow);
+      document.documentElement.appendChild(toast);
+      setTimeout(() => {
+        try { toast.remove(); } catch (_e) {}
+      }, 9000);
+    } catch (_e) {}
+  }
+
+  function verifyPagePhoneMatchesActiveProfile(profile, showAlert) {
+    const expected11 = getProfilePrimaryPhone11(profile || activeProfile);
+    if (!expected11 || expected11.length < 10) return { ok: true };
+    const phoneEl = findVisiblePagePhoneInput();
+    if (!phoneEl) return { ok: true };
+    const enteredRaw = String(phoneEl.value || '').trim();
+    const entered11 = normalizeBdPhone11(enteredRaw);
+    if (!entered11 || entered11.length < 10) return { ok: true };
+    if (entered11.slice(-10) !== expected11.slice(-10)) {
+      try {
+        phoneEl.style.outline = '2px solid #f43f5e';
+        phoneEl.scrollIntoView({ behavior: 'instant', block: 'center' });
+      } catch (_e) {}
+      if (showAlert) {
+        const label = String((profile || activeProfile)?.label || 'Profile');
+        flashHud('WRONG PHONE!');
+        setHudHint(\`Only \${expected11} allowed for \${label}\`);
+        showPhoneMismatchGuardBanner(entered11, expected11, label, phoneEl);
+        reportLiveStep(
+          'otp_phone_blocked',
+          \`Blocked OTP send: entered phone \${entered11} does not match active profile primary phone \${expected11}.\`,
+          \`অন্য মোবাইল নাম্বার (\${entered11}) দেওয়ায় OTP পাঠানো ব্লক করা হয়েছে। এই প্রোফাইলের মূল নাম্বার \${expected11} দিতে হবে।\`,
+          'warn'
+        );
+      }
+      return { ok: false, entered11, expected11, phoneEl };
+    }
+    return { ok: true, entered11, expected11, phoneEl };
   }
 
   function getFieldContext(el) {
@@ -5716,6 +6377,9 @@ export function getExtensionContentJs(): string {
       if (el.querySelector('input[type="file"]')) return false;
       const href = String(el.getAttribute('href') || '').toLowerCase();
       if (href.includes('.pdf') || href.includes('download')) return false;
+      const st = window.getComputedStyle(el);
+      if (st.pointerEvents === 'none' || st.cursor === 'not-allowed') return false;
+      if (parseFloat(st.opacity || '1') < 0.58) return false;
       if (isElementBlockedByOverlay(el)) return false;
       return true;
     });
@@ -5771,7 +6435,7 @@ export function getExtensionContentJs(): string {
 
     otpSubmitLockUntil = Date.now() + 4500;
 
-    const attemptClick = (delayMs, isRetry) => {
+    const attemptClick = (delayMs, attemptNo) => {
       setTimeout(() => {
         try {
           if (!findOtpInputs()) {
@@ -5780,7 +6444,7 @@ export function getExtensionContentJs(): string {
           }
           const target = findActionButton(submitKeywords);
           if (!target) {
-            if (!isRetry) attemptClick(520, true);
+            if (attemptNo < 3) attemptClick(attemptNo === 1 ? 520 : 850, attemptNo + 1);
             else otpSubmitLockUntil = 0;
             return;
           }
@@ -5789,7 +6453,7 @@ export function getExtensionContentJs(): string {
             target.btn.getAttribute('aria-disabled') === 'true' ||
             target.btn.classList.contains('disabled');
           if (isDisabled) {
-            if (!isRetry) attemptClick(520, true);
+            if (attemptNo < 3) attemptClick(attemptNo === 1 ? 520 : 850, attemptNo + 1);
             else otpSubmitLockUntil = 0;
             return;
           }
@@ -5812,7 +6476,7 @@ export function getExtensionContentJs(): string {
       }, delayMs);
     };
 
-    attemptClick(240, false);
+    attemptClick(240, 1);
     return true;
   }
 
@@ -5829,18 +6493,26 @@ export function getExtensionContentJs(): string {
     const found = findOtpInputs();
     if (!found) return false;
 
+    latestOtpCodeDisplay = cleanOtp;
+    otpBarDismissed = false;
+    otpBarSuppressedUntil = 0;
+
     if (found.kind === 'boxes') {
       cleanOtp.split('').forEach((ch, idx) => {
         if (found.inputs[idx]) {
+          try { found.inputs[idx].focus({ preventScroll: true }); } catch (_e) {}
           setNativeValue(found.inputs[idx], ch);
+          found.inputs[idx].dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: ch }));
           found.inputs[idx].dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: ch }));
         }
       });
     } else {
+      try { found.inputs[0].focus({ preventScroll: true }); } catch (_e) {}
       setNativeValue(found.inputs[0], cleanOtp);
       found.inputs[0].dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
     }
 
+    updateHud();
     flashHud(forceManual ? 'OTP SENT' : 'OTP OK');
     setHudHint(\`Filled OTP \${cleanOtp} (\${forceManual ? 'Manual' : 'Auto'})\`);
     if (allowAutoSubmit !== false) {
@@ -6123,6 +6795,16 @@ export function getExtensionContentJs(): string {
   }
 
   function executeResendOtpOnPage() {
+    const phoneCheck = verifyPagePhoneMatchesActiveProfile(activeProfile, true);
+    if (!phoneCheck.ok) {
+      flashHud('WRONG PHONE');
+      setHudHint(\`Blocked Resend OTP: expected \${phoneCheck.expected11}, got \${phoneCheck.entered11}\`);
+      return {
+        ok: false,
+        reason: \`Profile mobile mismatch: only \${phoneCheck.expected11} can receive OTP for this profile (found \${phoneCheck.entered11})\`,
+      };
+    }
+
     const resendInfo = findResendOtpButton();
     if (!resendInfo) {
       flashHud('NO RESEND');
@@ -6196,26 +6878,329 @@ export function getExtensionContentJs(): string {
     return false;
   }
 
+  function expandIvacLocationKeywords(rawValues) {
+    const aliasGroups = [
+      ['dhaka', 'jamuna future park', 'jfp', 'dhaka (jfp)', 'ivac dhaka'],
+      ['chattogram', 'chittagong', 'ctg'],
+      ['rajshahi', 'ivac rajshahi'],
+      ['sylhet', 'ivac sylhet'],
+      ['khulna', 'ivac khulna'],
+      ['rangpur', 'ivac rangpur'],
+      ['bogura', 'bogra'],
+      ['jashore', 'jessore'],
+      ['barishal', 'barisal'],
+      ['cumilla', 'comilla'],
+      ['mymensingh', 'ivac mymensingh'],
+      ['noakhali', 'ivac noakhali'],
+      ['kushtia', 'ivac kushtia'],
+      ['satkhira', 'ivac satkhira'],
+      ['thakurgaon', 'ivac thakurgaon'],
+      ['brahmanbaria', 'ivac brahmanbaria'],
+    ];
+    const out = [];
+    const seen = new Set();
+    const pushKey = (val) => {
+      const k = String(val || '').toLowerCase().trim();
+      if (k.length >= 2 && !seen.has(k)) {
+        seen.add(k);
+        out.push(k);
+      }
+    };
+    for (const raw of rawValues) {
+      if (!raw) continue;
+      const base = String(raw).toLowerCase().trim();
+      pushKey(base);
+      const withoutIvac = base.replace(/^ivac\\s*/i, '').replace(/\\s*ivac$/i, '').trim();
+      if (withoutIvac) pushKey(withoutIvac);
+      for (const grp of aliasGroups) {
+        if (grp.some((g) => base.includes(g) || g.includes(withoutIvac || base))) {
+          for (const g of grp) pushKey(g);
+        }
+      }
+    }
+    return out;
+  }
+
+  function findIvacCardDropdownTriggers() {
+    // Handles appointment.ivacbd.com custom dropdown cards ("Select a mission" / "Select your IVAC center")
+    // which are often styled div/button cards without role="combobox"
+    const found = { mission: null, center: null };
+    const candidates = Array.from(
+      document.querySelectorAll('button, [role="button"], [role="combobox"], [aria-haspopup], [tabindex="0"], div')
+    ).filter((el) => {
+      if (!el || !isVisible(el) || el.closest('#slot-master-pro-hud')) return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.height < 34 || rect.height > 155 || rect.width < 140) return false;
+      if (el.querySelector('select, input[type="file"]')) return false;
+      const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (!txt || txt.length > 120) return false;
+      const lower = txt.toLowerCase();
+      if (lower.includes('confirm mission') || lower.includes('ensure you select')) return false;
+      const isMissionCard = lower.includes('select a mission') || lower.includes('select mission');
+      const isCenterCard = lower.includes('select your ivac center') || lower.includes('select ivac center') || lower.includes('select center');
+      if (!isMissionCard && !isCenterCard) return false;
+      // Avoid outer wrapper containing both cards
+      if (isMissionCard && isCenterCard) return false;
+      return true;
+    });
+
+    // Prefer clickable buttons or innermost card container containing a chevron/svg
+    const pickBest = (list) => {
+      if (list.length === 0) return null;
+      const sorted = [...list].sort((a, b) => {
+        const aIsBtn = a.tagName === 'BUTTON' || a.getAttribute('role') === 'combobox' || a.getAttribute('role') === 'button' ? 1 : 0;
+        const bIsBtn = b.tagName === 'BUTTON' || b.getAttribute('role') === 'combobox' || b.getAttribute('role') === 'button' ? 1 : 0;
+        if (bIsBtn !== aIsBtn) return bIsBtn - aIsBtn;
+        const aArea = a.getBoundingClientRect().width * a.getBoundingClientRect().height;
+        const bArea = b.getBoundingClientRect().width * b.getBoundingClientRect().height;
+        // Prefer innermost card with icon/chevron
+        const aSvg = a.querySelector('svg') ? 1 : 0;
+        const bSvg = b.querySelector('svg') ? 1 : 0;
+        if (bSvg !== aSvg) return bSvg - aSvg;
+        return aArea - bArea;
+      });
+      return sorted[0];
+    };
+
+    const missionCards = candidates.filter((el) => {
+      const lower = String(el.innerText || el.textContent || '').toLowerCase();
+      return lower.includes('select a mission') || lower.includes('select mission');
+    });
+    const centerCards = candidates.filter((el) => {
+      const lower = String(el.innerText || el.textContent || '').toLowerCase();
+      return lower.includes('select your ivac center') || lower.includes('select ivac center') || lower.includes('select center');
+    });
+
+    found.mission = pickBest(missionCards);
+    found.center = pickBest(centerCards);
+    return found;
+  }
+
+  function extractCardDropdownValue(el, labelPrefixPattern) {
+    if (!el) return '';
+    const lines = String(el.innerText || el.textContent || '')
+      .split(/\\r?\\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (lines.length >= 2) {
+      return lines[lines.length - 1].toLowerCase();
+    }
+    return String(el.innerText || el.textContent || '')
+      .replace(labelPrefixPattern, '')
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
+
+  function isPlaceholderDropdownVal(val) {
+    const v = String(val || '').trim().toLowerCase();
+    return (
+      !v ||
+      v === 'select' ||
+      v.startsWith('select ') ||
+      v.startsWith('choose ') ||
+      v.includes('select ivac') ||
+      v.includes('select mission') ||
+      v.includes('select a mission') ||
+      v.includes('select your ivac')
+    );
+  }
+
+  function isMissionCenterSelectionIncomplete() {
+    if (!isIvacSite) return false;
+    const bodyLower = String(document.body?.innerText || '').toLowerCase();
+    if (!bodyLower.includes('confirm mission') && !bodyLower.includes('select your ivac center')) {
+      return false;
+    }
+    const cards = findIvacCardDropdownTriggers();
+    if (cards.mission) {
+      const mv = extractCardDropdownValue(cards.mission, /select\\s+a?\\s*mission/i);
+      if (isPlaceholderDropdownVal(mv)) return true;
+    }
+    if (cards.center) {
+      const cv = extractCardDropdownValue(cards.center, /select\\s+your\\s+ivac\\s+center/i);
+      if (isPlaceholderDropdownVal(cv)) return true;
+    }
+    return false;
+  }
+
+  function pickVisibleDropdownOption(triggerEl, cleanKeys, allowSingleFallback) {
+    const normTxt = (s) =>
+      String(s || '')
+        .toLowerCase()
+        .replace(/[,().\\-_/]+/g, ' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+
+    const selectors =
+      '[role="option"], [role="menuitem"], .vs__dropdown-option, .ant-select-item-option, [data-radix-collection-item], [data-radix-popper-content-wrapper] button, [data-radix-popper-content-wrapper] div, [data-headlessui-state] button, [data-headlessui-state] li, ul li, [role="listbox"] button, [role="listbox"] div, [class*="dropdown" i] li, [class*="dropdown" i] button, [class*="dropdown" i] div, [class*="menu" i] button, [class*="menu" i] div, [class*="option" i], [class*="popover" i] button, [class*="popover" i] div, [class*="absolute" i] button, [class*="absolute" i] li, [class*="absolute" i] div';
+
+    const trigRect = triggerEl ? triggerEl.getBoundingClientRect() : null;
+    const rawOpts = Array.from(document.querySelectorAll(selectors)).filter((opt) => {
+      if (!opt || opt === triggerEl || (triggerEl && (triggerEl.contains(opt) || opt.contains(triggerEl)))) {
+        return false;
+      }
+      if (!isVisible(opt) || opt.closest('#slot-master-pro-hud')) return false;
+      const rect = opt.getBoundingClientRect();
+      if (rect.height < 20 || rect.height > 96 || rect.width < 55) return false;
+      const ot = String(opt.innerText || opt.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (!ot || ot.length > 75) return false;
+      const lower = normTxt(ot);
+      if (
+        lower.includes('confirm mission') ||
+        lower.includes('select a mission') ||
+        lower.includes('select your ivac') ||
+        lower.includes('select ivac center') ||
+        lower.includes('ensure you select') ||
+        lower.includes('cannot be changed') ||
+        lower === 'logout' ||
+        lower === 'sign out' ||
+        lower === 'home' ||
+        lower === 'dashboard'
+      ) {
+        return false;
+      }
+      // Prefer leaf-ish option elements
+      if (opt.querySelector('ul, table, form, [role="option"]')) return false;
+      // For generic absolute/div elements, verify they look like an actual dropdown option (cursor:pointer or inside listbox/ul/popover or near trigger)
+      const isExplicitOpt =
+        opt.getAttribute('role') === 'option' ||
+        opt.getAttribute('role') === 'menuitem' ||
+        opt.tagName === 'LI' ||
+        opt.tagName === 'BUTTON' ||
+        Boolean(opt.closest('[role="listbox"], [role="menu"], [data-radix-popper-content-wrapper], ul'));
+      if (!isExplicitOpt) {
+        const st = window.getComputedStyle(opt);
+        if (st.cursor !== 'pointer') return false;
+        if (trigRect && (Math.abs(rect.left - trigRect.left) > 220 || rect.top < trigRect.top - 360 || rect.top > trigRect.bottom + 520)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    // Deduplicate nested elements keeping innermost clickable option
+    const leafOpts = rawOpts.filter((o) => !rawOpts.some((other) => other !== o && o.contains(other)));
+    const normKeys = cleanKeys.map((k) => normTxt(k)).filter(Boolean);
+
+    // Pass 1: exact normalized match
+    for (const k of normKeys) {
+      const exact = leafOpts.find((o) => normTxt(o.innerText || o.textContent) === k);
+      if (exact) {
+        smartClickElement(exact);
+        return true;
+      }
+    }
+    // Pass 2: includes match
+    for (const k of normKeys) {
+      const partial = leafOpts.find((o) => {
+        const nt = normTxt(o.innerText || o.textContent);
+        return nt.includes(k) || (nt.length >= 4 && k.includes(nt));
+      });
+      if (partial) {
+        smartClickElement(partial);
+        return true;
+      }
+    }
+    // Pass 3: If only 1 genuine center option exists in an opened listbox (e.g. Rajshahi / Sylhet), select it!
+    if (allowSingleFallback) {
+      const listboxOpts = leafOpts.filter((o) =>
+        Boolean(
+          o.closest(
+            '[role="listbox"], [role="menu"], [data-radix-popper-content-wrapper], ul, [class*="dropdown" i], [class*="popover" i], [class*="menu" i], [class*="absolute" i]'
+          )
+        )
+      );
+      if (listboxOpts.length === 1) {
+        smartClickElement(listboxOpts[0]);
+        return true;
+      }
+    }
+    return false;
+  }
+
   function trySelectCustomDropdowns(profile) {
     if (!profile || profile.autoSelectMission === false) return 0;
     let changed = 0;
+
+    // 1. Dedicated handler for appointment.ivacbd.com Mission & IVAC Center card dropdowns
+    const cards = findIvacCardDropdownTriggers();
+    if (cards.mission) {
+      const missionKeys = expandIvacLocationKeywords([profile.missionName, profile.missionId]);
+      const curMission = extractCardDropdownValue(cards.mission, /select\\s+a?\\s*mission/i);
+      const missionMatched = !isPlaceholderDropdownVal(curMission) && (missionKeys.length === 0 || missionKeys.some((k) => curMission.includes(k)));
+      const triedAt = Number(cards.mission.getAttribute('data-sm-tried') || 0);
+      if (!missionMatched && missionKeys.length > 0 && Date.now() - triedAt > 2000) {
+        cards.mission.setAttribute('data-sm-tried', String(Date.now()));
+        try {
+          smartClickElement(cards.mission);
+          const attemptMissionPick = (retryLeft) => {
+            if (pickVisibleDropdownOption(cards.mission, missionKeys, false)) {
+              setHudHint(\`Selected Mission: \${profile.missionName || profile.missionId}\`);
+              setTimeout(() => runAutoAssistPass(true).catch(() => {}), 360);
+            } else if (retryLeft > 0) {
+              setTimeout(() => attemptMissionPick(retryLeft - 1), 260);
+            }
+          };
+          setTimeout(() => attemptMissionPick(2), 200);
+          return 1; // Wait for mission selection to populate IVAC center options before clicking center
+        } catch (_e) {}
+      }
+    }
+
+    if (cards.center) {
+      const centerKeys = expandIvacLocationKeywords([
+        profile.centerName,
+        String(profile.centerName || '').replace(/ivac/i, '').trim(),
+        profile.centerId,
+        profile.missionName,
+        profile.missionId,
+      ]);
+      const curCenter = extractCardDropdownValue(cards.center, /select\\s+your\\s+ivac\\s+center/i);
+      const centerNeedsSelect = isPlaceholderDropdownVal(curCenter) || (centerKeys.length > 0 && !centerKeys.some((k) => curCenter.includes(k)));
+      const triedAt = Number(cards.center.getAttribute('data-sm-tried') || 0);
+      if (centerNeedsSelect && Date.now() - triedAt > 2000) {
+        cards.center.setAttribute('data-sm-tried', String(Date.now()));
+        try {
+          smartClickElement(cards.center);
+          const attemptCenterPick = (retryLeft) => {
+            if (pickVisibleDropdownOption(cards.center, centerKeys, true)) {
+              flashHud('CENTER OK');
+              setHudHint(\`Selected IVAC Center: \${profile.centerName || profile.missionName || 'Center'}\`);
+              lastAdvanceAt = 0;
+              setTimeout(() => runAutoAssistPass(true).catch(() => {}), 340);
+              setTimeout(() => runAutoAssistPass(true).catch(() => {}), 780);
+            } else if (retryLeft > 0) {
+              setTimeout(() => attemptCenterPick(retryLeft - 1), 280);
+            }
+          };
+          setTimeout(() => attemptCenterPick(2), 220);
+          return 1;
+        } catch (_e) {}
+      }
+    }
+
+    // 2. Standard ARIA/library custom comboboxes (Radix, AntD, MUI, Vue-Select)
     const combos = Array.from(
       document.querySelectorAll('button[role="combobox"], [aria-haspopup="listbox"], .vs__dropdown-toggle, .ant-select-selector, .MuiSelect-select')
     ).filter((el) => isVisible(el) && !el.closest('#slot-master-pro-hud'));
 
     for (const combo of combos) {
+      if (combo === cards.mission || combo === cards.center) continue;
       const triedAt = Number(combo.getAttribute('data-sm-tried') || 0);
-      if (Date.now() - triedAt < 4000) continue;
+      if (Date.now() - triedAt < 3500) continue;
 
       const curTxt = String(combo.textContent || '').trim().toLowerCase();
       const ctx = \`\${getFieldContext(combo)} \${curTxt}\`;
       let keywords = [];
+      let isCenterCombo = false;
 
       if (ctx.includes('mission') || ctx.includes('high com')) {
-        keywords = [profile.missionName, profile.missionId];
+        keywords = expandIvacLocationKeywords([profile.missionName, profile.missionId]);
       } else if (ctx.includes('ivac') || ctx.includes('center') || ctx.includes('centre')) {
+        isCenterCombo = true;
         const cleanCenter = String(profile.centerName || '').replace(/ivac/i, '').trim();
-        keywords = [profile.centerName, cleanCenter, profile.centerId, profile.missionId];
+        keywords = expandIvacLocationKeywords([profile.centerName, cleanCenter, profile.centerId, profile.missionName, profile.missionId]);
       } else if (ctx.includes('visa') || ctx.includes('category')) {
         keywords = [
           profile.visaCategory,
@@ -6223,11 +7208,13 @@ export function getExtensionContentJs(): string {
             .split(/[/()\\-,]+/)
             .map((s) => s.trim())
             .filter((s) => s.length >= 3),
-        ];
+        ]
+          .filter(Boolean)
+          .map((k) => String(k).toLowerCase().trim())
+          .filter((k) => k.length >= 2);
       }
-      const cleanKeys = keywords.filter(Boolean).map((k) => String(k).toLowerCase().trim()).filter((k) => k.length >= 2);
-      if (cleanKeys.length === 0) continue;
-      if (!curTxt.includes('select') && !curTxt.includes('choose') && cleanKeys.some((k) => curTxt.includes(k))) {
+      if (keywords.length === 0) continue;
+      if (!isPlaceholderDropdownVal(curTxt) && keywords.some((k) => curTxt.includes(k))) {
         continue;
       }
 
@@ -6235,17 +7222,10 @@ export function getExtensionContentJs(): string {
       try {
         combo.click();
         setTimeout(() => {
-          const opts = Array.from(
-            document.querySelectorAll('[role="option"], .vs__dropdown-option, .ant-select-item-option, [data-radix-collection-item]')
-          ).filter(isVisible);
-          for (const opt of opts) {
-            const ot = String(opt.textContent || '').trim().toLowerCase();
-            if (ot && cleanKeys.some((k) => ot.includes(k))) {
-              opt.click();
-              break;
-            }
+          if (pickVisibleDropdownOption(combo, keywords, isCenterCombo)) {
+            setTimeout(() => runAutoAssistPass(true).catch(() => {}), 350);
           }
-        }, 180);
+        }, 220);
         changed++;
       } catch (_e) {}
     }
@@ -6492,9 +7472,15 @@ export function getExtensionContentJs(): string {
     });
   }
 
-  function assignFilesToInput(target, filesArray) {
+  function assignFilesToInput(target, filesArray, alsoTryDrop) {
     const dt = new DataTransfer();
     for (const f of filesArray) dt.items.add(f);
+    // Reset value & React valueTracker first so re-uploading the same PDF after "Appointment not found.. Try again" always fires React onChange
+    try { target.value = ''; } catch (_e) {}
+    try {
+      const tracker = target._valueTracker;
+      if (tracker && typeof tracker.setValue === 'function') tracker.setValue('');
+    } catch (_e) {}
     try {
       const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files');
       if (desc && desc.set) desc.set.call(target, dt.files);
@@ -6504,12 +7490,108 @@ export function getExtensionContentJs(): string {
     }
     target.dispatchEvent(new Event('input', { bubbles: true }));
     target.dispatchEvent(new Event('change', { bubbles: true }));
+    const dropTarget = target.closest('label, [class*="upload" i], [class*="drop" i], [role="button"], form');
+    if (alsoTryDrop && dropTarget) {
+      try {
+        const dropEvt = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt });
+        dropTarget.dispatchEvent(dropEvt);
+      } catch (_e) {}
+    }
     const highlightTarget =
-      isVisible(target) ? target : target.closest('label, [class*="upload" i], [class*="drop" i], form') || target;
+      isVisible(target) ? target : dropTarget || target.closest('form') || target;
     try {
       highlightTarget.style.outline = '2px solid #10b981';
       setTimeout(() => { highlightTarget.style.outline = ''; }, 2800);
     } catch (_e) {}
+  }
+
+  function getDisplayedApplicantCount() {
+    const txt = String(document.body?.innerText || '');
+    const m = txt.match(/total\\s+number\\s+of\\s+applicants\\s*:\\s*(\\d+)/i);
+    if (!m) return null;
+    const n = parseInt(m[1], 10);
+    return Number.isNaN(n) ? null : n;
+  }
+
+  function isWebfileUploadIncomplete() {
+    if (!isIvacSite) return false;
+    const count = getDisplayedApplicantCount();
+    if (count === 0) return true;
+    return false;
+  }
+
+  function handleIvacConfirmContinueModal() {
+    if (!isIvacSite || !isTopFrame || !appEnabled) return false;
+    if (!(autoAdvanceSteps || autoFillOnLoad || currentState === 'running')) return false;
+    if (Date.now() - lastConfirmModalAt < 850) return false;
+
+    const matchModalText = (txt) =>
+      txt.includes('confirm to continue') ||
+      txt.includes('proceed to uploading your web files') ||
+      txt.includes('confirm to proceed');
+
+    let modalContainers = Array.from(
+      document.querySelectorAll(
+        '[role="dialog"], [aria-modal="true"], .modal, [class*="modal" i], [class*="dialog" i], [class*="popup" i], div[class*="fixed"], div[class*="rounded"]'
+      )
+    ).filter((el) => {
+      if (!isVisible(el) || el.closest('#slot-master-pro-hud')) return false;
+      const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      if (!txt || txt.length > 900) return false;
+      return matchModalText(txt);
+    });
+
+    // Fallback: locate the heading text "Confirm to continue" directly and walk up to its card container
+    if (modalContainers.length === 0) {
+      const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, p, div')).filter(
+        (el) => isVisible(el) && !el.closest('#slot-master-pro-hud')
+      );
+      for (const h of headings) {
+        const ht = String(h.innerText || h.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        if (ht.length <= 90 && matchModalText(ht)) {
+          let anc = h.parentElement;
+          for (let d = 0; d < 6 && anc && anc !== document.body; d++) {
+            const btnCheck = anc.querySelector('button, [role="button"], a');
+            if (btnCheck && isVisible(btnCheck)) {
+              modalContainers.push(anc);
+              break;
+            }
+            anc = anc.parentElement;
+          }
+        }
+      }
+    }
+
+    if (modalContainers.length === 0) return false;
+    // Pick innermost modal/card container
+    const modal =
+      modalContainers.find((c) => !modalContainers.some((o) => o !== c && c.contains(o))) ||
+      modalContainers[0];
+    const btns = Array.from(modal.querySelectorAll('button, [role="button"], a')).filter((b) => {
+      if (!isVisible(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+      const t = String(b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      return t === 'confirm' || t.startsWith('confirm') || t === 'continue' || t === 'proceed';
+    });
+
+    if (btns.length === 0) return false;
+    lastConfirmModalAt = Date.now();
+    lastAdvanceAt = Date.now();
+    lastAdvanceSig = '';
+    try {
+      smartClickElement(btns[0]);
+      flashHud('CONFIRMED');
+      setHudHint('Auto-clicked "Confirm" to upload webfiles');
+      reportLiveStep(
+        'confirm_modal',
+        'Auto-clicked "Confirm" on "Confirm to continue" modal.',
+        '"Confirm to continue" পপআপে স্বয়ংক্রিয়ভাবে Confirm ক্লিক করা হয়েছে।',
+        'success'
+      );
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 450);
+      return true;
+    } catch (_e) {
+      return false;
+    }
   }
 
   function findPdfFileInputs() {
@@ -6542,7 +7624,7 @@ export function getExtensionContentJs(): string {
       if (pool.length === 0) return { ok: false, error: 'No PDF file upload input found on this page' };
 
       const target = pool[Number(slotIndex)] || pool[0];
-      assignFilesToInput(target, [file]);
+      assignFilesToInput(target, [file], false);
       lastPdfAttachedAt = Date.now();
       return { ok: true };
     } catch (err) {
@@ -6593,13 +7675,41 @@ export function getExtensionContentJs(): string {
     }
 
     const pageTextLower = String(document.body?.innerText || '').toLowerCase();
+    const applicantCount = getDisplayedApplicantCount();
+    const hasUploadRetryErr =
+      applicantCount === 0 &&
+      (pageTextLower.includes('appointment not found') ||
+        pageTextLower.includes('try again') ||
+        pageTextLower.includes('failed to upload') ||
+        pageTextLower.includes('something went wrong'));
+
     const pid = String(profile.id || 'default');
     const pathKey = String(location.pathname || '/');
+    let isAutoRetry = false;
     if (forceManual) {
+      webfileRetryCount = 0;
       for (const k of Array.from(attachedPdfKeys)) {
         if (k.startsWith(\`\${pathKey}|\`)) attachedPdfKeys.delete(k);
       }
+    } else if (
+      hasUploadRetryErr &&
+      (autoAdvanceSteps || autoFillOnLoad || currentState === 'running') &&
+      webfileRetryCount < 25 &&
+      Date.now() - lastWebfileRetryAt > 2400 &&
+      Date.now() - lastPdfAttachedAt > 1900
+    ) {
+      // IVAC returned "Appointment not found.. Try again" while Total applicants is still 0 — clear cache & auto-retry!
+      webfileRetryCount += 1;
+      lastWebfileRetryAt = Date.now();
+      isAutoRetry = true;
+      for (const k of Array.from(attachedPdfKeys)) {
+        if (k.startsWith(\`\${pathKey}|\`)) attachedPdfKeys.delete(k);
+      }
+    } else if (applicantCount !== null && applicantCount > 0) {
+      webfileRetryCount = 0;
     }
+
+    const forceReassign = Boolean(forceManual || isAutoRetry);
     let attached = 0;
 
     // Case 1: Single multi-file upload input (e.g., React Dropzone with multiple attribute)
@@ -6607,44 +7717,45 @@ export function getExtensionContentJs(): string {
       const target = pool[0];
       const sig = \`\${pathKey}|\${pid}|multi|\${pdfItems.map((p) => p.fileId || p.fileName).join(',')}\`;
       const alreadyOnPage =
-        !forceManual &&
+        !forceReassign &&
+        applicantCount !== 0 &&
         pdfItems.every((p) => {
           const fn = String(p.fileName || '').toLowerCase();
           const bg = String(p.bgdrNo || '').toLowerCase();
           return (fn && fn.length > 5 && pageTextLower.includes(fn)) || (bg && bg.length >= 6 && pageTextLower.includes(bg));
         });
       if (
-        (forceManual || !attachedPdfKeys.has(sig)) &&
-        (forceManual || !target.files || target.files.length === 0) &&
+        (forceReassign || !attachedPdfKeys.has(sig)) &&
+        (forceReassign || !target.files || target.files.length === 0) &&
         !alreadyOnPage
       ) {
         try {
           const files = pdfItems.map((item) => base64ToPdfFile(item.fileName, item.base64));
-          assignFilesToInput(target, files);
+          assignFilesToInput(target, files, true);
           attachedPdfKeys.add(sig);
           attached += files.length;
         } catch (_e) {}
       }
     } else {
-      // Case 2: One or more single-file inputs
+      // Case 2: One or more single-file inputs (Primary Applicant's Webfile + optional additional slots)
       for (let idx = 0; idx < pool.length; idx++) {
         const target = pool[idx];
         const pdfItem = pdfItems.find((p) => Number(p.slotIndex) === idx) || pdfItems[idx];
         if (!pdfItem) continue;
         const sig = \`\${pathKey}|\${pid}|\${idx}|\${pdfItem.fileId || pdfItem.fileName}\`;
-        if (!forceManual && attachedPdfKeys.has(sig)) continue;
-        if (!forceManual && target.files && target.files.length > 0) {
+        if (!forceReassign && attachedPdfKeys.has(sig)) continue;
+        if (!forceReassign && applicantCount !== 0 && target.files && target.files.length > 0) {
           attachedPdfKeys.add(sig);
           continue;
         }
         const fn = String(pdfItem.fileName || '').toLowerCase();
-        if (!forceManual && fn && fn.length > 5 && pageTextLower.includes(fn)) {
+        if (!forceReassign && applicantCount !== 0 && fn && fn.length > 5 && pageTextLower.includes(fn)) {
           attachedPdfKeys.add(sig);
           continue;
         }
         try {
           const file = base64ToPdfFile(pdfItem.fileName, pdfItem.base64);
-          assignFilesToInput(target, [file]);
+          assignFilesToInput(target, [file], true);
           attachedPdfKeys.add(sig);
           attached++;
         } catch (_e) {}
@@ -6653,13 +7764,21 @@ export function getExtensionContentJs(): string {
 
     if (attached > 0) {
       lastPdfAttachedAt = Date.now();
-      flashHud(\`PDF UPLOADED (\${attached})\`);
-      setHudHint(\`Auto-uploaded \${attached} Webfile PDF(s)\`);
+      flashHud(isAutoRetry ? \`RETRY PDF #\${webfileRetryCount}\` : \`PDF UPLOADED (\${attached})\`);
+      setHudHint(
+        isAutoRetry
+          ? \`Retrying Webfile PDF upload (#\${webfileRetryCount}/25)...\`
+          : \`Auto-uploaded \${attached} Webfile PDF(s)\`
+      );
       reportLiveStep(
         'pdf_upload',
-        \`Auto-uploaded \${attached} Webfile PDF(s) on IVAC portal.\`,
-        \`লাইভ IVAC পেজে \${attached}টি Webfile PDF স্বয়ংক্রিয়ভাবে আপলোড করা হয়েছে।\`,
-        'success'
+        isAutoRetry
+          ? \`IVAC returned "Appointment not found" — auto-retrying Webfile PDF upload (#\${webfileRetryCount}/25).\`
+          : \`Auto-uploaded \${attached} Webfile PDF(s) on IVAC portal.\`,
+        isAutoRetry
+          ? \`IVAC "Appointment not found" দেখিয়েছে — Webfile PDF পুনরায় অটো-আপলোড হচ্ছে (চেষ্টা #\${webfileRetryCount}/২৫)।\`
+          : \`লাইভ IVAC পেজে \${attached}টি Webfile PDF স্বয়ংক্রিয়ভাবে আপলোড করা হয়েছে।\`,
+        isAutoRetry ? 'warn' : 'success'
       );
     }
 
@@ -6667,7 +7786,7 @@ export function getExtensionContentJs(): string {
   }
 
   function playUrgentCaptchaBeep() {
-    if (captchaSoundMuted) return;
+    if (captchaSoundMuted || !masterSoundEnabled || masterSoundVolume <= 0.01) return;
     const now = Date.now();
     if (now - lastCaptchaBeepAt < 6000) return;
     lastCaptchaBeepAt = now;
@@ -6675,6 +7794,7 @@ export function getExtensionContentJs(): string {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return;
       const ctx = new AudioCtx();
+      const peakGain = Math.max(0.02, Math.min(0.45, 0.34 * masterSoundVolume));
       const pulses = [
         { t: 0, f: 880, d: 0.14 },
         { t: 0.18, f: 1175, d: 0.16 },
@@ -6685,7 +7805,7 @@ export function getExtensionContentJs(): string {
         const gain = ctx.createGain();
         osc.type = 'triangle';
         osc.frequency.setValueAtTime(p.f, ctx.currentTime + p.t);
-        gain.gain.setValueAtTime(0.28, ctx.currentTime + p.t);
+        gain.gain.setValueAtTime(peakGain, ctx.currentTime + p.t);
         gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + p.t + p.d);
         osc.connect(gain);
         gain.connect(ctx.destination);
@@ -6900,7 +8020,7 @@ export function getExtensionContentJs(): string {
       paymentWalletFilled = true;
       return false;
     }
-    setInputValue(target, wallet11);
+    setNativeValue(target, wallet11);
     target.focus();
     paymentWalletFilled = true;
     reportLiveStep(
@@ -6955,7 +8075,7 @@ export function getExtensionContentJs(): string {
     });
     otpBtn?.addEventListener('click', () => {
       if (latestOtpCodeDisplay) {
-        const ok = fillOtpInDom(latestOtpCodeDisplay, false);
+        const ok = fillOtpInDocument(latestOtpCodeDisplay, false, true);
         if (statusEl) {
           statusEl.textContent = ok
             ? \`Filled OTP \${latestOtpCodeDisplay}\`
@@ -7075,35 +8195,349 @@ export function getExtensionContentJs(): string {
     return null;
   }
 
-  function checkForAvailableSlots(profile) {
-    const preferred = Array.isArray(profile?.preferredDates) ? profile.preferredDates : [];
-    const dateControls = Array.from(
-      document.querySelectorAll(
-        'select[name*="date" i] option, select[id*="date" i] option, button[data-date], td[data-date], button[name="day"]:not([disabled]), .rdp-day:not([disabled]), [role="gridcell"] button:not([disabled]), .flatpickr-day:not(.flatpickr-disabled), .react-datepicker__day:not(.react-datepicker__day--disabled), .datepicker-days td.day:not(.disabled), .ant-picker-cell:not(.ant-picker-cell-disabled), [data-available="true"]'
-      )
+  function parseMonthYearLabel(rawText) {
+    const months = {
+      january: 1, jan: 1,
+      february: 2, feb: 2,
+      march: 3, mar: 3,
+      april: 4, apr: 4,
+      may: 5,
+      june: 6, jun: 6,
+      july: 7, jul: 7,
+      august: 8, aug: 8,
+      september: 9, sep: 9, sept: 9,
+      october: 10, oct: 10,
+      november: 11, nov: 11,
+      december: 12, dec: 12,
+    };
+    const m = String(rawText || '').match(/\\b(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)\\s+(20\\d{2})\\b/i);
+    if (!m) return null;
+    const month = months[m[1].toLowerCase()];
+    const year = parseInt(m[2], 10);
+    if (!month || !year) return null;
+    return { year, month };
+  }
+
+  function normalizePreferredDateIso(raw) {
+    const s = String(raw || '').trim();
+    const iso = s.match(/^(\\d{4})-(\\d{1,2})-(\\d{1,2})$/);
+    if (iso) {
+      return \`\${iso[1]}-\${iso[2].padStart(2, '0')}-\${iso[3].padStart(2, '0')}\`;
+    }
+    const dmy = s.match(/^(\\d{1,2})[/-](\\d{1,2})[/-](\\d{4})$/);
+    if (dmy) {
+      return \`\${dmy[3]}-\${dmy[2].padStart(2, '0')}-\${dmy[1].padStart(2, '0')}\`;
+    }
+    return '';
+  }
+
+  function scanAppointmentCalendarDates() {
+    const result = {
+      hasCalendar: false,
+      displayedSelectedIso: '',
+      monthYear: null,
+      nextMonthBtn: null,
+      items: [],
+    };
+    if (!isIvacSite) return result;
+
+    const bodyText = String(document.body?.innerText || '');
+    const bodyLower = bodyText.toLowerCase();
+    const isDatePage =
+      /time-slot|appointment.*date|select.*date|slot/i.test(location.pathname) ||
+      bodyLower.includes('select an appointment date') ||
+      bodyLower.includes('appointment time will be provided');
+
+    // Read any already-displayed selected date near "Select an Appointment Date" (e.g., "28-12-2026" or "2026-12-28")
+    const selMatchDmy = bodyText.match(/select\\s+an?\\s+appointment\\s+date[\\s\\S]{0,60}?(\\d{1,2}[-/]\\d{1,2}[-/]20\\d{2})/i);
+    const selMatchIso = bodyText.match(/select\\s+an?\\s+appointment\\s+date[\\s\\S]{0,60}?(20\\d{2}[-/]\\d{1,2}[-/]\\d{1,2})/i);
+    if (selMatchDmy) {
+      result.displayedSelectedIso = normalizePreferredDateIso(selMatchDmy[1]);
+    } else if (selMatchIso) {
+      result.displayedSelectedIso = normalizePreferredDateIso(selMatchIso[1].replace(/\\//g, '-'));
+    }
+
+    // Detect Month + Year header (e.g., "December 2026")
+    let calendarRoot = null;
+    const headerNodes = Array.from(document.querySelectorAll('h1, h2, h3, h4, p, span, div, button')).filter(
+      (el) => isVisible(el) && !el.closest('#slot-master-pro-hud') && (!el.children || el.children.length <= 2)
     );
-    for (const el of dateControls) {
-      if (el.disabled || el.classList.contains('disabled') || el.classList.contains('flatpickr-disabled')) continue;
-      if (el.closest && el.closest('#slot-master-pro-hud')) continue;
-      const text = (el.getAttribute('data-date') || el.getAttribute('aria-label') || el.value || el.textContent || '').trim();
-      if (!text || text.toLowerCase().includes('select') || text.toLowerCase().includes('no date')) continue;
-      const dayTokens = preferred.map((d) => String(d).slice(-2).replace(/^0/, ''));
-      const matched =
-        preferred.length === 0 ||
-        preferred.some((d) => text.includes(d)) ||
-        (text.length <= 2 && dayTokens.includes(text));
-      if (matched) {
-        if (el.tagName === 'OPTION' && el.parentElement && el.parentElement.tagName === 'SELECT') {
-          setNativeValue(el.parentElement, el.value);
-        } else {
-          el.style.outline = '3px solid #10b981';
-          try { el.click(); } catch (_e) {}
+    for (const node of headerNodes) {
+      const txt = String(node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (txt.length < 7 || txt.length > 26) continue;
+      const parsed = parseMonthYearLabel(txt);
+      if (parsed) {
+        result.monthYear = parsed;
+        result.hasCalendar = true;
+        // Walk up to the calendar card containing this Month Year header and day cells
+        let anc = node.parentElement;
+        for (let depth = 0; depth < 6 && anc && anc !== document.body; depth++) {
+          const t = String(anc.innerText || '');
+          if (t.includes('28') && (t.includes('1') || t.includes('15'))) {
+            calendarRoot = anc;
+            break;
+          }
+          anc = anc.parentElement;
         }
-        const timeChosen = selectAvailableTimeSlot();
-        return timeChosen ? \`\${text} (\${timeChosen})\` : text;
+        // Look for Next Month (>) button near the Month Year header
+        const headerBar = node.parentElement;
+        if (headerBar) {
+          const navBtns = Array.from(headerBar.querySelectorAll('button, [role="button"]')).filter(
+            (b) => isVisible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
+          );
+          if (navBtns.length >= 2) {
+            result.nextMonthBtn = navBtns[navBtns.length - 1];
+          } else {
+            const explicitNext = navBtns.find((b) => {
+              const l = String(b.getAttribute('aria-label') || b.innerText || '').toLowerCase();
+              return l.includes('next') || l === '>' || l === '›' || l === '→';
+            });
+            if (explicitNext) result.nextMonthBtn = explicitNext;
+          }
+        }
+        break;
       }
     }
+
+    const addedEls = new Set();
+    const pushDayItem = (el, isoDate, labelText, isSelected) => {
+      if (!el || addedEls.has(el)) return;
+      addedEls.add(el);
+      result.items.push({ el, isoDate, labelText, isSelected: Boolean(isSelected) });
+    };
+
+    // 1. Custom React/Tailwind Calendar on appointment.ivacbd.com/appointment/time-slot
+    if (calendarRoot && result.monthYear) {
+      const rawCells = Array.from(
+        calendarRoot.querySelectorAll('button, [role="button"], [role="gridcell"], td, div, span')
+      ).filter((el) => {
+        if (!el || !isVisible(el) || el.closest('#slot-master-pro-hud')) return false;
+        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+        if (el.children && el.children.length > 2) return false;
+        const txt = String(el.innerText || el.textContent || '').trim();
+        if (!/^(?:[1-9]|[12]\\d|3[01])$/.test(txt)) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 18 || rect.width > 76 || rect.height < 18 || rect.height > 76) return false;
+        const st = window.getComputedStyle(el);
+        if (st.pointerEvents === 'none' || st.cursor === 'not-allowed') return false;
+        if (parseFloat(st.opacity || '1') < 0.55) return false;
+        const cls = String(el.className || '').toLowerCase();
+        if (cls.includes('disabled') || cls.includes('muted') || cls.includes('outside')) return false;
+        return true;
+      });
+
+      // Keep innermost day element (prefer button over inner span)
+      const dayEls = rawCells.filter((el) => {
+        if (el.tagName !== 'BUTTON' && el.parentElement && rawCells.includes(el.parentElement) && el.parentElement.tagName === 'BUTTON') {
+          return false;
+        }
+        return true;
+      });
+
+      // Inspect visual availability cues: on IVAC's calendar, available days are either enabled <button>s
+      // OR have a circular border / solid orange background / cursor:pointer, whereas unavailable days are plain gray text.
+      const styledDays = dayEls.map((el) => {
+        const st = window.getComputedStyle(el);
+        const bg = String(st.backgroundColor || '');
+        const hasColoredBg =
+          Boolean(bg) &&
+          bg !== 'transparent' &&
+          bg !== 'rgba(0, 0, 0, 0)' &&
+          bg !== 'rgb(255, 255, 255)' &&
+          bg !== 'rgba(255, 255, 255, 1)';
+        const bw = parseFloat(st.borderTopWidth || '0') || parseFloat(st.borderWidth || '0') || 0;
+        const bc = String(st.borderTopColor || st.borderColor || '');
+        const hasVisibleBorder = bw >= 0.8 && bc !== 'transparent' && bc !== 'rgba(0, 0, 0, 0)';
+        const isButton = el.tagName === 'BUTTON' || el.getAttribute('role') === 'button';
+        const isPointer = st.cursor === 'pointer';
+        const isSelected =
+          hasColoredBg ||
+          el.getAttribute('aria-selected') === 'true' ||
+          el.getAttribute('aria-pressed') === 'true' ||
+          String(el.className || '').toLowerCase().includes('selected') ||
+          String(el.className || '').toLowerCase().includes('active');
+        return { el, hasColoredBg, hasVisibleBorder, isButton, isPointer, isSelected };
+      });
+
+      const anyHighlightedOrBordered = styledDays.some((d) => d.hasColoredBg || d.hasVisibleBorder);
+      const allAreButtons = styledDays.length > 0 && styledDays.every((d) => d.isButton);
+
+      for (const d of styledDays) {
+        // If calendar distinguishes available days with circles/colors (like Screenshot 1: 28 orange, 29/30/31 circled),
+        // filter out plain unbordered gray text cells that aren't disabled buttons.
+        if (anyHighlightedOrBordered && !(d.hasColoredBg || d.hasVisibleBorder)) {
+          if (!allAreButtons) continue;
+          // Even if buttons, if >15 days are enabled simultaneously without border while a few have circular borders, skip unbordered ones
+          if (styledDays.length > 10) continue;
+        }
+        if (!d.isButton && !d.isPointer && !d.hasColoredBg && !d.hasVisibleBorder) continue;
+
+        const dayNum = parseInt(String(d.el.innerText || d.el.textContent || '').trim(), 10);
+        if (!dayNum || dayNum < 1 || dayNum > 31) continue;
+        const isoDate = \`\${result.monthYear.year}-\${String(result.monthYear.month).padStart(2, '0')}-\${String(dayNum).padStart(2, '0')}\`;
+        const selected = d.isSelected || (result.displayedSelectedIso && result.displayedSelectedIso === isoDate);
+        pushDayItem(d.el, isoDate, isoDate, selected);
+      }
+    }
+
+    // 2. Traditional <select> / library datepickers fallback
+    if (result.items.length === 0 && (isDatePage || document.querySelector('select[name*="date" i], select[id*="date" i], [data-date], .rdp-day, .flatpickr-day, .react-datepicker__day'))) {
+      const legacyControls = Array.from(
+        document.querySelectorAll(
+          'select[name*="date" i] option, select[id*="date" i] option, button[data-date], td[data-date], button[name="day"]:not([disabled]), .rdp-day:not([disabled]), [role="gridcell"] button:not([disabled]), .flatpickr-day:not(.flatpickr-disabled), .react-datepicker__day:not(.react-datepicker__day--disabled), .datepicker-days td.day:not(.disabled), .ant-picker-cell:not(.ant-picker-cell-disabled), [data-available="true"]'
+        )
+      );
+      for (const el of legacyControls) {
+        if (el.disabled || el.classList.contains('disabled') || el.classList.contains('flatpickr-disabled')) continue;
+        if (el.closest && el.closest('#slot-master-pro-hud')) continue;
+        const text = (el.getAttribute('data-date') || el.getAttribute('aria-label') || el.value || el.textContent || '').trim();
+        if (!text || text.toLowerCase().includes('select') || text.toLowerCase().includes('no date')) continue;
+        const isoGuess = normalizePreferredDateIso(text) || text;
+        const isSel =
+          (el.tagName === 'OPTION' && Boolean(el.selected)) ||
+          el.getAttribute('aria-selected') === 'true' ||
+          el.classList.contains('selected') ||
+          el.classList.contains('active');
+        pushDayItem(el, isoGuess, text, isSel);
+      }
+    }
+
+    return result;
+  }
+
+  function checkForAvailableSlots(profile) {
+    const preferredRaw = Array.isArray(profile?.preferredDates) ? profile.preferredDates : [];
+    const preferredIso = preferredRaw.map((d) => normalizePreferredDateIso(d)).filter(Boolean);
+    const cal = scanAppointmentCalendarDates();
+
+    if (cal.items.length > 0) {
+      let chosen = null;
+      if (preferredIso.length > 0) {
+        for (const pref of preferredIso) {
+          const exact = cal.items.find(
+            (it) => it.isoDate === pref || it.labelText.includes(pref)
+          );
+          if (exact) {
+            chosen = exact;
+            break;
+          }
+        }
+        // Fallback: day-number match only if calendar monthYear isn't known
+        if (!chosen && !cal.monthYear) {
+          const dayTokens = preferredIso.map((d) => d.slice(-2).replace(/^0/, ''));
+          chosen = cal.items.find((it) => it.labelText.length <= 2 && dayTokens.includes(it.labelText)) || null;
+        }
+      }
+
+      // If preferred dates are in a FUTURE month and the calendar has an enabled ">" Next Month button, check that first!
+      const curYm = cal.monthYear ? cal.monthYear.year * 100 + cal.monthYear.month : 0;
+      const hasFuturePref =
+        !chosen &&
+        preferredIso.length > 0 &&
+        curYm > 0 &&
+        Boolean(cal.nextMonthBtn) &&
+        preferredIso.some((iso) => {
+          const y = parseInt(iso.slice(0, 4), 10);
+          const m = parseInt(iso.slice(5, 7), 10);
+          return y * 100 + m > curYm;
+        });
+
+      if (hasFuturePref && Date.now() - lastCalendarNavAt > 2600) {
+        lastCalendarNavAt = Date.now();
+        try {
+          smartClickElement(cal.nextMonthBtn);
+          setHudHint('Checking next month for preferred date...');
+        } catch (_e) {}
+        return null;
+      }
+
+      // Smart fallback: if no preferred date matches open dates in this month, pick already-selected or earliest open date so booking proceeds!
+      if (!chosen) {
+        chosen = cal.items.find((it) => it.isSelected) || cal.items[0];
+      }
+
+      if (chosen) {
+        const slotSig = \`\${location.pathname}|\${chosen.isoDate}\`;
+        const alreadySelected = Boolean(chosen.isSelected || (cal.displayedSelectedIso && cal.displayedSelectedIso === chosen.isoDate));
+        if (!alreadySelected) {
+          if (chosen.el.tagName === 'OPTION' && chosen.el.parentElement && chosen.el.parentElement.tagName === 'SELECT') {
+            setNativeValue(chosen.el.parentElement, chosen.el.value);
+          } else {
+            chosen.el.style.outline = '3px solid #10b981';
+            smartClickElement(chosen.el);
+          }
+        }
+        const timeChosen = selectAvailableTimeSlot();
+        const label = timeChosen ? \`\${chosen.isoDate} (\${timeChosen})\` : chosen.isoDate;
+        const newlySelected = slotSig !== lastSelectedSlotSig;
+        lastSelectedSlotSig = slotSig;
+        return { date: label, alreadySelected, newlySelected };
+      }
+    } else if (cal.displayedSelectedIso && cal.hasCalendar) {
+      // Calendar already shows a selected date header (e.g. "28-12-2026") — still trigger Continue Booking!
+      return { date: cal.displayedSelectedIso, alreadySelected: true, newlySelected: false };
+    }
     return null;
+  }
+
+  function clickContinueBookingButton(profile) {
+    if (!appEnabled || !isTopFrame) return false;
+    if (hasUnsolvedCaptcha()) return false;
+    const bookingBtn = findActionButton([
+      'continue booking',
+      'proceed to booking',
+      'confirm booking',
+      'confirm & book',
+      'confirm and book',
+      'book appointment',
+      'book now',
+      'confirm appointment',
+      'confirm date',
+      'confirm slot',
+      'proceed to payment',
+      'make payment',
+      'go to payment',
+      'confirm & proceed',
+      'confirm and proceed',
+      'confirm & continue',
+      'confirm and continue',
+      'continue',
+      'confirm',
+      'proceed',
+    ]);
+    if (!bookingBtn) return false;
+    if ((bookingBtn.label.includes('pay') || bookingBtn.label.includes('payment')) && profile && profile.autoJumpToPayment === false) {
+      return false;
+    }
+    lastAdvanceAt = Date.now();
+    smartClickElement(bookingBtn.btn);
+    flashHud('BOOKING!');
+    setHudHint(\`Auto-clicked "\${bookingBtn.label}"\`);
+    reportLiveStep(
+      'continue_booking',
+      \`Auto-clicked "\${bookingBtn.label}" right after appointment date selection.\`,
+      \`তারিখ সিলেক্ট হওয়ার সাথে সাথেই স্বয়ংক্রিয়ভাবে "\${bookingBtn.label}" ক্লিক করা হয়েছে।\`,
+      'slot'
+    );
+    return true;
+  }
+
+  function scheduleContinueBookingRetries(profile) {
+    for (const tid of continueBookingRetryTimers) clearTimeout(tid);
+    continueBookingRetryTimers = [];
+    const startPath = location.pathname;
+    const delays = [240, 720, 1400, 2200];
+    for (const ms of delays) {
+      const tid = setTimeout(() => {
+        if (!contextAlive || !appEnabled) return;
+        if (location.pathname !== startPath) return;
+        if (clickContinueBookingButton(profile)) {
+          for (const rem of continueBookingRetryTimers) clearTimeout(rem);
+          continueBookingRetryTimers = [];
+        }
+      }, ms);
+      continueBookingRetryTimers.push(tid);
+    }
   }
 
   function hasUnfilledRequiredFields() {
@@ -7127,7 +8561,6 @@ export function getExtensionContentJs(): string {
 
   async function tryConsumeStoredOtp() {
     if (!hasEmptyOtpField()) return false;
-    if (otpBarDismissed || Date.now() < otpBarSuppressedUntil) return false;
     const store = await safeStorageGet(['lastReceivedOtp']);
     if (!store || !store.lastReceivedOtp || !store.lastReceivedOtp.otpCode) return false;
     const rec = store.lastReceivedOtp;
@@ -7135,7 +8568,7 @@ export function getExtensionContentJs(): string {
     const forceManual = Boolean(rec.forceManual);
     if (!forceManual && activeProfile && activeProfile.autoFillOtp === false) return false;
     const ageMs = Date.now() - Number(rec.receivedAt || 0);
-    if (ageMs > 2 * 60 * 1000) return false;
+    if (ageMs > 2.5 * 60 * 1000) return false;
     const recId = rec.id || \`\${rec.otpCode}-\${rec.receivedAt || 0}\`;
     if (recId === lastUsedOtpId) return false;
 
@@ -7245,6 +8678,16 @@ export function getExtensionContentJs(): string {
     ]);
 
     if (signInBtn) {
+      // Strictly verify the entered mobile number matches the active profile's primary phone before sending OTP!
+      const phoneCheck = verifyPagePhoneMatchesActiveProfile(profile, true);
+      if (!phoneCheck.ok) {
+        return {
+          ok: false,
+          filled,
+          clicked: false,
+          reason: \`Phone mismatch: expected \${phoneCheck.expected11}\`,
+        };
+      }
       try {
         lastSubmittedOtp = '';
         lastOtpSubmittedAt = 0;
@@ -7252,7 +8695,7 @@ export function getExtensionContentJs(): string {
         otpBarDismissed = false;
         otpBarSuppressedUntil = 0;
         smsSentNoticeAt = Date.now();
-        signInBtn.btn.click();
+        smartClickElement(signInBtn.btn);
         flashHud('SIGN-IN HIT');
         setHudHint(\`Hit "\${signInBtn.label}" · waiting SMS OTP...\`);
         reportLiveStep(
@@ -7274,7 +8717,7 @@ export function getExtensionContentJs(): string {
 
   function tryAutoAdvanceStep(profile) {
     if (!appEnabled || !autoAdvanceSteps || !isTopFrame) return false;
-    if (Date.now() - lastAdvanceAt < 2200) return false;
+    if (Date.now() - lastAdvanceAt < 1800) return false;
     // Wait briefly right after attaching a PDF so IVAC finishes parsing/uploading before Next is clicked
     if (Date.now() - lastPdfAttachedAt < 1100) return false;
 
@@ -7287,6 +8730,17 @@ export function getExtensionContentJs(): string {
 
     // Do not click background buttons while an Important Notice / Advisory popup is still visible
     if (findVisibleIvacNoticeModals().length > 0) {
+      return false;
+    }
+
+    // Wait until Mission AND IVAC Center are both selected before clicking "Confirm Mission & IVAC Center"
+    if (isMissionCenterSelectionIncomplete()) {
+      setHudHint('Selecting Mission & IVAC Center...');
+      return false;
+    }
+
+    // Wait until at least 1 applicant Webfile is accepted before clicking "Confirm All Information is Correct"
+    if (isWebfileUploadIncomplete()) {
       return false;
     }
 
@@ -7314,12 +8768,17 @@ export function getExtensionContentJs(): string {
       return false;
     }
 
-    const sig = \`\${location.pathname}|\${location.search}|\${document.querySelectorAll('input,select').length}\`;
-    if (sig === lastAdvanceSig && Date.now() - lastAdvanceAt < 5000) {
+    const sig = \`\${location.pathname}|\${location.search}|\${document.querySelectorAll('input,select').length}|\${getDisplayedApplicantCount() ?? ''}\`;
+    if (sig === lastAdvanceSig && Date.now() - lastAdvanceAt < 4500) {
       return false;
     }
 
+    const extraServerLabels = Array.isArray(liveAutomationRules?.extraAdvanceLabels)
+      ? liveAutomationRules.extraAdvanceLabels.map((s) => String(s || '').toLowerCase()).filter(Boolean)
+      : [];
+
     const target = findActionButton([
+      ...extraServerLabels,
       'take your appointment',
       'take appointment',
       'book your appointment',
@@ -7329,6 +8788,19 @@ export function getExtensionContentJs(): string {
       'apply for appointment',
       'continue booking',
       'start booking',
+      'confirm mission & ivac center',
+      'confirm mission',
+      'confirm all information is correct',
+      'confirm all information',
+      'confirm appointment',
+      'confirm date',
+      'confirm slot',
+      'confirm & proceed',
+      'confirm and proceed',
+      'confirm & pay',
+      'confirm and pay',
+      'confirm & continue',
+      'confirm and continue',
       'verify webfile',
       'upload & continue',
       'upload and continue',
@@ -7348,17 +8820,23 @@ export function getExtensionContentJs(): string {
       'book slot',
       'confirm booking',
       'proceed to payment',
+      'make payment',
+      'go to payment',
       'pay now',
       'get time',
       'check slot',
       'check availability',
+      'confirm',
       'next',
       'continue',
       'proceed',
       'submit',
     ]);
 
-    if (!target) return false;
+    if (!target) {
+      // Adaptive server-update fallback: if IVAC updated button wording or added a new consent step, safely detect & advance
+      return tryAdaptiveNextPageFallback(profile, sig);
+    }
 
     if ((target.label.includes('pay') || target.label.includes('payment')) && profile && profile.autoJumpToPayment === false) {
       return false;
@@ -7367,7 +8845,7 @@ export function getExtensionContentJs(): string {
     lastAdvanceAt = Date.now();
     lastAdvanceSig = sig;
     try {
-      target.btn.click();
+      smartClickElement(target.btn);
       flashHud('AUTO NEXT');
       setHudHint(\`Auto clicked "\${target.label}"\`);
       reportLiveStep(
@@ -7380,6 +8858,433 @@ export function getExtensionContentJs(): string {
     } catch (_e) {
       return false;
     }
+  }
+
+  function isSafeHttpsUrlClient(raw) {
+    try {
+      const u = new URL(String(raw || ''), location.href);
+      return u.protocol === 'https:' ? u.toString() : '';
+    } catch (_e) {
+      return '';
+    }
+  }
+
+  function playUrgentPaymentChime() {
+    if (!masterSoundEnabled || masterSoundVolume <= 0.01) return;
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const peakGain = Math.max(0.02, Math.min(0.4, 0.3 * masterSoundVolume));
+      const freqs = [660, 880, 1175, 1320];
+      freqs.forEach((f, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.value = f;
+        gain.gain.setValueAtTime(0.001, ctx.currentTime + idx * 0.11);
+        gain.gain.exponentialRampToValueAtTime(peakGain, ctx.currentTime + idx * 0.11 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + idx * 0.11 + 0.16);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(ctx.currentTime + idx * 0.11);
+        osc.stop(ctx.currentTime + idx * 0.11 + 0.17);
+      });
+    } catch (_e) {}
+  }
+
+  function detectAndResolveServerUpdate() {
+    if (!isTopFrame) return false;
+    if (Date.now() - lastServerUpdateHealAt < 12000) return false;
+    const rawText = String(document.body?.innerText || '').slice(0, 3500).toLowerCase();
+    if (!rawText) return false;
+
+    const phrases = [
+      'new version available',
+      'update available',
+      'app updated',
+      'version updated',
+      'please refresh',
+      'please reload',
+      'reload the page',
+      'refresh the page',
+      'loading chunk',
+      'failed to fetch dynamically imported module',
+      'chunkloaderror',
+      'application error: a client-side exception',
+      'unexpected application error',
+      'session updated',
+      'server updated',
+      ...(Array.isArray(liveAutomationRules?.serverUpdatePhrases) ? liveAutomationRules.serverUpdatePhrases : []),
+    ];
+
+    const matchedPhrase = phrases.find((p) => p && rawText.includes(String(p).toLowerCase()));
+    if (!matchedPhrase) return false;
+
+    lastServerUpdateHealAt = Date.now();
+    flashHud('AUTO HEAL');
+    setHudHint('Server update detected — resolving...');
+    reportLiveStep(
+      'server_update_heal',
+      \`Detected server/app update ("\${matchedPhrase}") — auto-resolving and continuing.\`,
+      \`সার্ভারে নতুন আপডেট ডিটেক্ট হয়েছে ("\${matchedPhrase}") — স্বয়ংক্রিয়ভাবে সমাধান করা হচ্ছে।\`,
+      'warn'
+    );
+
+    const refreshBtn = findActionButton([
+      'update now',
+      'reload page',
+      'refresh page',
+      'reload',
+      'refresh',
+      'try again',
+      'continue',
+    ]);
+    if (refreshBtn && refreshBtn.btn) {
+      try {
+        refreshBtn.btn.click();
+        return true;
+      } catch (_e) {}
+    }
+
+    try {
+      if ('caches' in window && window.caches?.keys) {
+        window.caches.keys().then((ks) => Promise.all(ks.map((k) => window.caches.delete(k)))).catch(() => {});
+      }
+    } catch (_e) {}
+
+    setTimeout(() => {
+      try {
+        location.reload();
+      } catch (_e) {}
+    }, 900);
+    return true;
+  }
+
+  function tryAdaptiveNextPageFallback(profile, sig) {
+    if (!isIvacSite || !isTopFrame) return false;
+    if (Date.now() - lastAdaptiveFallbackAt < 5000) return false;
+    if (sig === lastAdaptiveFallbackSig && Date.now() - lastAdaptiveFallbackAt < 12000) return false;
+
+    // 1. Auto-check any visible unchecked consent / declaration checkbox on updated IVAC pages
+    const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]')).filter((cb) => {
+      if (cb.checked || cb.disabled) return false;
+      const r = cb.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    for (const cb of checkboxes) {
+      const ctx = String(cb.closest('label,div,p,form')?.innerText || '').toLowerCase();
+      if (/agree|confirm|terms|condition|declaration|accept|understand|correct|verify/.test(ctx)) {
+        try {
+          cb.click();
+          cb.dispatchEvent(new Event('change', { bubbles: true }));
+          lastAdaptiveFallbackAt = Date.now();
+          setHudHint('Checked updated consent box...');
+          return true;
+        } catch (_e) {}
+      }
+    }
+
+    // 2. Score visible enabled primary forward CTA buttons (handles renamed buttons after IVAC updates)
+    const forbidden = /back|previous|cancel|logout|log out|sign out|delete|remove|reset|clear|edit|close|resend|download|print|privacy|policy|help|faq|language|home|sign in|login|register/;
+    const forwardWords = /confirm|continue|next|proceed|submit|verify|save|book|appointment|apply|start|pay|checkout|ok|yes|accept|agree|go|move|done|complete/;
+    const candidates = Array.from(document.querySelectorAll('button, input[type="submit"], a[role="button"]'));
+    let best = null;
+    let bestScore = 0;
+
+    for (const el of candidates) {
+      if (hudHost && hudHost.contains(el)) continue;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 70 || r.height < 28 || r.bottom < 0 || r.top > window.innerHeight + 250) continue;
+      const cs = window.getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none' || cs.cursor === 'not-allowed') continue;
+      if (parseFloat(cs.opacity || '1') < 0.62) continue;
+
+      const label = String(el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+      const lower = label.toLowerCase();
+      if (!lower || lower.length > 65 || forbidden.test(lower)) continue;
+
+      let score = 0;
+      if (forwardWords.test(lower)) score += 5;
+      if (el.getAttribute('type') === 'submit') score += 3;
+      const bg = String(cs.backgroundColor || '').toLowerCase();
+      // IVAC primary buttons use vivid orange/emerald/green/blue fills
+      if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent' && bg !== 'rgb(255, 255, 255)') {
+        score += 3;
+      }
+      if (el.querySelector('svg') || label.includes('→') || label.includes('->')) score += 2;
+      if (r.width >= 150) score += 2;
+      if ((lower.includes('pay') || lower.includes('payment')) && profile && profile.autoJumpToPayment === false) {
+        continue;
+      }
+
+      if (score >= 9 && score > bestScore) {
+        bestScore = score;
+        best = { btn: el, label };
+      }
+    }
+
+    if (!best) return false;
+    lastAdaptiveFallbackAt = Date.now();
+    lastAdaptiveFallbackSig = sig;
+    lastAdvanceAt = Date.now();
+    lastAdvanceSig = sig;
+    try {
+      best.btn.click();
+      flashHud('ADAPTED NEXT');
+      setHudHint(\`Auto-adapted → "\${best.label}"\`);
+      reportLiveStep(
+        'server_update_adapted',
+        \`Server update detected — auto-adapted and clicked "\${best.label}" to advance.\`,
+        \`সার্ভারে নতুন পেজ আপডেট ডিটেক্ট করে স্বয়ংক্রিয়ভাবে "\${best.label}" ক্লিক করে পরবর্তী পেজে যাওয়া হয়েছে।\`,
+        'success'
+      );
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function detectGatewayNameFromUrl(urlStr) {
+    const u = String(urlStr || '').toLowerCase();
+    if (u.includes('bkash') || u.includes('bka.sh')) return 'bKash';
+    if (u.includes('nagad')) return 'Nagad';
+    if (u.includes('sslcommerz')) return 'SSLCommerz';
+    if (u.includes('upay')) return 'Upay';
+    if (u.includes('dutchbangla') || u.includes('rocket')) return 'Rocket / DBBL';
+    if (u.includes('aamarpay')) return 'aamarPay';
+    if (u.includes('shurjopay')) return 'shurjoPay';
+    if (u.includes('portwallet')) return 'PortWallet';
+    return 'IVAC Payment';
+  }
+
+  function scanAndNotifyPaymentLink(profile) {
+    if (!isTopFrame) return false;
+    const hostPatterns = [
+      'sslcommerz.com',
+      'bka.sh',
+      'bkash.com',
+      'mynagad.com',
+      'nagad.com.bd',
+      'upaybd.com',
+      'dutchbanglabank.com',
+      'aamarpay.com',
+      'shurjopay.com',
+      'portwallet.com',
+      ...(Array.isArray(liveAutomationRules?.paymentHostPatterns) ? liveAutomationRules.paymentHostPatterns : []),
+    ];
+
+    const isPayUrl = (raw) => {
+      const safe = isSafeHttpsUrlClient(raw);
+      if (!safe) return '';
+      const lower = safe.toLowerCase();
+      if (lower.includes('/signin') || lower.includes('/login')) return '';
+      if (hostPatterns.some((h) => h && lower.includes(String(h).toLowerCase()))) return safe;
+      if (
+        lower.includes('payment.ivacbd.com') ||
+        (lower.includes('ivacbd.com') && /\\/(payment|checkout|gateway|pay-now|make-payment|ssl|bkash|nagad)/i.test(lower))
+      ) {
+        return safe;
+      }
+      return '';
+    };
+
+    let foundUrl = isPayUrl(location.href);
+
+    if (!foundUrl) {
+      const linkNodes = document.querySelectorAll('a[href], iframe[src], form[action], [data-payment-url], [data-url]');
+      for (const el of linkNodes) {
+        if (hudHost && hudHost.contains(el)) continue;
+        const candidate =
+          el.getAttribute('href') ||
+          el.getAttribute('src') ||
+          el.getAttribute('action') ||
+          el.getAttribute('data-payment-url') ||
+          el.getAttribute('data-url') ||
+          '';
+        const matched = isPayUrl(candidate);
+        if (matched) {
+          foundUrl = matched;
+          break;
+        }
+      }
+    }
+
+    if (!foundUrl) return false;
+    const dedupKey = foundUrl.slice(0, 180);
+    if (notifiedPayLinks.has(dedupKey)) return false;
+    notifiedPayLinks.add(dedupKey);
+
+    const provider = detectGatewayNameFromUrl(foundUrl);
+    playUrgentPaymentChime();
+    flashHud(\`PAY LINK (\${provider})\`);
+    setHudHint(\`Payment Link Found: \${provider}!\`);
+    safeSendMessage({
+      type: 'PAYMENT_LINK_FOUND',
+      url: foundUrl,
+      provider,
+      profileId: profile?.id || '',
+      profileLabel: profile?.label || '',
+      applicantName: profile?.applicantName || profile?.label || '',
+      bgdrNo: profile?.bgdrNo || '',
+    });
+    return true;
+  }
+
+  async function detectPaymentCompletedAndCaptureSlip(profile) {
+    if (!isTopFrame) return false;
+    const hrefLower = String(location.href || '').toLowerCase();
+    const bodyText = String(document.body?.innerText || '').slice(0, 6000);
+    const bodyLower = bodyText.toLowerCase();
+
+    const successPhrases = [
+      'payment successful',
+      'payment completed',
+      'payment confirmed',
+      'transaction successful',
+      'appointment confirmed',
+      'payment invoice',
+      'download invoice',
+      'download receipt',
+      'download slip',
+      'download appointment slip',
+      'print invoice',
+      'print receipt',
+      'payment status: paid',
+      'successfully paid',
+      ...(Array.isArray(liveAutomationRules?.paymentSuccessPhrases) ? liveAutomationRules.paymentSuccessPhrases : []),
+    ];
+
+    const urlLooksSuccess = /\\/(success|payment-success|invoice|receipt|confirmation|appointment-slip|payment-complete)/i.test(hrefLower);
+    const textLooksSuccess = successPhrases.some((p) => p && bodyLower.includes(String(p).toLowerCase()));
+    if (!urlLooksSuccess && !textLooksSuccess) return false;
+
+    // Extract Transaction / Reference ID from page text or URL
+    const trxMatch =
+      bodyText.match(/(?:transaction\\s*id|trx\\s*id|trxid|tran[_\\s-]*id|invoice\\s*(?:no|id|#)|receipt\\s*(?:no|id|#)|ref(?:erence)?\\s*(?:no|id))[:\\s#]*([A-Z0-9_-]{5,32})/i) ||
+      location.search.match(/(?:tran_id|trxid|val_id|invoice|ref|receipt)=([A-Za-z0-9_-]{4,36})/i);
+    const refId = (trxMatch && trxMatch[1]) || \`IVAC-\${Date.now().toString(36).toUpperCase()}\`;
+
+    const slipKey = \`\${location.pathname}|\${refId}\`;
+    if (capturedPaymentSlipKeys.has(slipKey)) return false;
+
+    // Find direct server slip/invoice PDF or image URL
+    const slipPatterns = [
+      'invoice',
+      'receipt',
+      'slip',
+      'voucher',
+      'appointment-slip',
+      'payment-slip',
+      'download-pdf',
+      '.pdf',
+      ...(Array.isArray(liveAutomationRules?.slipLinkPatterns) ? liveAutomationRules.slipLinkPatterns : []),
+    ];
+    let slipUrl = '';
+    const anchors = Array.from(document.querySelectorAll('a[href], iframe[src], embed[src], object[data]'));
+    for (const el of anchors) {
+      if (hudHost && hudHost.contains(el)) continue;
+      const raw = el.getAttribute('href') || el.getAttribute('src') || el.getAttribute('data') || '';
+      const safe = isSafeHttpsUrlClient(raw);
+      if (!safe) continue;
+      const lUrl = safe.toLowerCase();
+      const lTxt = String(el.innerText || el.getAttribute('download') || '').toLowerCase();
+      if (
+        slipPatterns.some((pat) => lUrl.includes(String(pat).toLowerCase())) ||
+        /download.*(slip|invoice|receipt)|print.*(slip|invoice|receipt)/i.test(lTxt)
+      ) {
+        slipUrl = safe;
+        break;
+      }
+    }
+
+    // Fetch actual PDF/image from IVAC server using active session cookies (max 3.5 MB)
+    let slipDataUrl = '';
+    let slipMime = '';
+    let slipFileName = '';
+    if (slipUrl) {
+      try {
+        const resp = await fetch(slipUrl, { credentials: 'include', cache: 'no-store' });
+        if (resp.ok) {
+          const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+          if (ct.includes('application/pdf') || ct.includes('image/png') || ct.includes('image/jpeg') || ct.includes('image/webp')) {
+            const blob = await resp.blob();
+            if (blob.size > 200 && blob.size <= 3_500_000) {
+              slipMime = ct.split(';')[0].trim();
+              slipDataUrl = await new Promise((resolve) => {
+                const reader = new FileReader();
+                reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+                reader.onerror = () => resolve('');
+                reader.readAsDataURL(blob);
+              });
+              const cd = String(resp.headers.get('content-disposition') || '');
+              const fnMatch = cd.match(/filename\\*?=(?:UTF-8'')?"?([^";\\r\\n]+)"?/i);
+              if (fnMatch && fnMatch[1]) {
+                slipFileName = decodeURIComponent(fnMatch[1]).replace(/[^A-Za-z0-9._-]/g, '_');
+              }
+            }
+          }
+        }
+      } catch (_e) {}
+    } else if (Date.now() - slipButtonClickedAt > 15000) {
+      // If there's a JS-driven Download Slip/Invoice button with no direct href, trigger it once so browser downloads it
+      const dlBtn = findActionButton([
+        'download appointment slip',
+        'download payment slip',
+        'download invoice',
+        'download receipt',
+        'download slip',
+      ]);
+      if (dlBtn && dlBtn.btn) {
+        slipButtonClickedAt = Date.now();
+        try {
+          dlBtn.btn.click();
+        } catch (_e) {}
+      }
+    }
+
+    capturedPaymentSlipKeys.add(slipKey);
+
+    const dateMatch = bodyText.match(/\\b(\\d{4}-\\d{2}-\\d{2}|\\d{2}[-/]\\d{2}[-/]\\d{4})\\b/);
+    const timeMatch = bodyText.match(/\\b(\\d{1,2}:\\d{2}\\s*(?:AM|PM)?\\s*(?:-|to)\\s*\\d{1,2}:\\d{2}\\s*(?:AM|PM)?)\\b/i);
+    const bgdrMatch = bodyText.match(/\\b(BGD[A-Z0-9]{6,16})\\b/i);
+    const providerGuess = /nagad/i.test(bodyText + location.href)
+      ? 'nagad'
+      : /rocket|dbbl/i.test(bodyText + location.href)
+      ? 'rocket'
+      : /upay/i.test(bodyText + location.href)
+      ? 'upay'
+      : /visa|mastercard|card/i.test(bodyText)
+      ? 'card'
+      : profile?.paymentProvider || 'bkash';
+
+    playUrgentPaymentChime();
+    flashHud('SLIP SAVED!');
+    setHudHint(\`Payment Completed (\${refId}) — Slip downloaded!\`);
+
+    safeSendMessage({
+      type: 'PAYMENT_SLIP_CAPTURED',
+      profileId: profile?.id || '',
+      profileLabel: profile?.label || '',
+      applicantName: profile?.applicantName || profile?.label || '',
+      bgdrNo: (bgdrMatch && bgdrMatch[1]) || profile?.bgdrNo || '',
+      passportNo: profile?.passportNo || '',
+      mobileNo: profile?.phone || '',
+      email: profile?.email || '',
+      refId,
+      date: (dateMatch && dateMatch[1]) || new Date().toISOString().slice(0, 10),
+      timeSlot: (timeMatch && timeMatch[1]) || 'Confirmed (See Invoice)',
+      paymentProvider: providerGuess,
+      missionName: profile?.missionName || profile?.missionId || '',
+      centerName: profile?.centerName || profile?.centerId || '',
+      visaCategory: profile?.visaCategory || '',
+      slipUrl,
+      slipDataUrl,
+      slipMime,
+      slipFileName,
+    });
+    return true;
   }
 
   async function ensureActiveProfileLoaded() {
@@ -7429,6 +9334,9 @@ export function getExtensionContentJs(): string {
       if (curPath !== lastKnownPathname) {
         lastKnownPathname = curPath;
         attachedPdfKeys.clear();
+        webfileRetryCount = 0;
+        lastSelectedSlotSig = '';
+        lastAdvanceSig = '';
         if (!findOtpInputs()) {
           clearOtpUiAfterSubmit('route_changed');
         }
@@ -7446,10 +9354,29 @@ export function getExtensionContentJs(): string {
         return;
       }
 
+      // Keep MV3 service worker wide awake & polling whenever an empty OTP field is waiting on this page
+      if (hasEmptyOtpField() && Date.now() - lastOtpWakePingAt > 2200) {
+        lastOtpWakePingAt = Date.now();
+        safeSendMessage({ type: 'POLL_OTP_NOW' });
+      }
+
+      // Notify immediately whenever a Payment Gateway Link is found on IVAC or payment redirect pages
+      scanAndNotifyPaymentLink(prof);
+
+      // Automatically detect Payment Completed / Invoice screen and download slip from server
+      if (await detectPaymentCompletedAndCaptureSlip(prof)) {
+        return;
+      }
+
       if (!isIvacSite) return;
 
       // 0. Auto-recover from 502 / 503 / 504 / Cloudflare gateway stalls
       if (checkAndRecoverServerError()) {
+        return;
+      }
+
+      // 0.25 Auto-detect & resolve IVAC server/SPA updates ("New version available", chunk errors, refresh prompts)
+      if (detectAndResolveServerUpdate()) {
         return;
       }
 
@@ -7484,6 +9411,11 @@ export function getExtensionContentJs(): string {
         return;
       }
 
+      // 1.6 Auto-click "Confirm" on "Confirm to continue" modal (proceed to uploading web files)
+      if (handleIvacConfirmContinueModal()) {
+        return;
+      }
+
       // 2. Auto-fill visible post-login form/cascading dropdowns & checkboxes
       if (autoFillOnLoad || currentState === 'running') {
         const res = fillProfileFields(prof);
@@ -7496,6 +9428,10 @@ export function getExtensionContentJs(): string {
             \`\${location.hostname} পেজে \${res.filled}টি তথ্য অটো-ফিলাপ হয়েছে।\`,
             'info'
           );
+          // Give custom Mission/Center dropdowns a brief tick to finish clicking their option before advancing
+          if (isMissionCenterSelectionIncomplete()) {
+            return;
+          }
         }
       }
 
@@ -7505,28 +9441,39 @@ export function getExtensionContentJs(): string {
         reportLiveTabStage('pdf_upload');
         setTimeout(() => {
           runAutoAssistPass(true).catch(() => {});
-        }, 1150);
+        }, 1250);
         return;
       }
 
-      // 3. Check for open appointment dates & time slots
+      // 3. Check for open appointment dates & time slots (including /appointment/time-slot calendar)
       const foundSlot = checkForAvailableSlots(prof);
-      if (foundSlot) {
-        if (currentState === 'running') {
-          currentState = 'paused';
-          stopLoop();
+      if (foundSlot && foundSlot.date) {
+        if (foundSlot.newlySelected) {
+          safeSendMessage({ type: 'SLOT_FOUND', date: foundSlot.date });
+          flashHud('SLOT HIT!');
+          setHudHint(\`Date selected: \${foundSlot.date} — clicking Continue Booking...\`);
+          reportLiveTabStage('slot_check');
+          reportLiveStep(
+            'slot_selected',
+            \`Appointment date \${foundSlot.date} selected on IVAC portal.\`,
+            \`IVAC পোর্টালে অ্যাপয়েন্টমেন্ট তারিখ \${foundSlot.date} সিলেক্ট হয়েছে।\`,
+            'slot'
+          );
+          if (prof.autoJumpToPayment !== false && autoAdvanceSteps) {
+            scheduleContinueBookingRetries(prof);
+          }
+          return;
         }
-        safeSendMessage({ type: 'SLOT_FOUND', date: foundSlot });
-        flashHud('SLOT HIT!');
-        setHudHint(\`Slot hit: \${foundSlot}\`);
-        reportLiveTabStage('slot_check');
-        if (prof.autoJumpToPayment !== false) {
-          setTimeout(() => tryAutoAdvanceStep(prof), 300);
+        // Date is already selected on this screen: click Continue Booking / Confirm immediately with retries!
+        if (prof.autoJumpToPayment !== false && autoAdvanceSteps) {
+          if (!clickContinueBookingButton(prof)) {
+            scheduleContinueBookingRetries(prof);
+          }
         }
         return;
       }
 
-      // 4. Auto-progress to next step after Sign-In when enabled (including "Take Your Appointment")
+      // 4. Auto-progress to next step after Sign-In when enabled (including "Take Your Appointment", "Confirm Mission & IVAC Center", "Confirm All Information is Correct")
       if (autoAdvanceSteps && (currentState === 'running' || autoFillOnLoad)) {
         tryAutoAdvanceStep(prof);
       }
@@ -7653,6 +9600,12 @@ export function getExtensionContentJs(): string {
         foundDates.push(labelVal);
       }
     };
+
+    // Include dates from IVAC's modern /appointment/time-slot custom calendar
+    const calSnap = scanAppointmentCalendarDates();
+    for (const item of calSnap.items) {
+      addDateToken(item.isoDate || item.labelText);
+    }
 
     const dateSelects = Array.from(document.querySelectorAll('select')).filter((sel) => {
       if (!isVisible(sel) || sel.closest('#slot-master-pro-hud')) return false;
@@ -8225,6 +10178,14 @@ export function getExtensionContentJs(): string {
         if (changes.pairingCode?.newValue) {
           activePairingCode = String(changes.pairingCode.newValue);
         }
+        if (changes.soundEnabled) {
+          masterSoundEnabled = changes.soundEnabled.newValue !== false;
+          captchaSoundMuted = !masterSoundEnabled;
+          updateHud();
+        }
+        if (typeof changes.soundVolume?.newValue === 'number') {
+          masterSoundVolume = Math.max(0, Math.min(1, Number(changes.soundVolume.newValue)));
+        }
         if (changes.lastReceivedOtp?.newValue?.otpCode) {
           const rec = changes.lastReceivedOtp.newValue;
           if (rec.consumed) {
@@ -8234,6 +10195,13 @@ export function getExtensionContentJs(): string {
           }
           const ageMs = Date.now() - Number(rec.receivedAt || 0);
           if (ageMs > 2 * 60 * 1000) return;
+
+          // Strict profile primary phone check on received OTP
+          const activePhone11 = getProfilePrimaryPhone11(activeProfile);
+          const recSim11 = normalizeBdPhone11(rec.simPhone || rec.targetPhone || '');
+          if (activePhone11.length >= 10 && recSim11.length >= 10 && activePhone11.slice(-10) !== recSim11.slice(-10)) {
+            return;
+          }
 
           // Fresh incoming OTP clears previous dismissal if an OTP box is visible
           if (findOtpInputs()) {
@@ -8265,17 +10233,35 @@ export function getExtensionContentJs(): string {
       });
     } catch (_e) {}
 
-    // Detect when user manually submits OTP on the IVAC page (click Verify/Submit or press Enter inside OTP box)
+    // Strict Profile Phone Guard + Manual OTP Submit Detection on IVAC Pages
     if (isIvacSite) {
       document.addEventListener(
         'click',
         (ev) => {
-          if (!contextAlive || !findOtpInputs()) return;
+          if (!contextAlive) return;
           const btn = ev.target && ev.target.closest
             ? ev.target.closest('button, input[type="submit"], [role="button"]')
             : null;
-          if (!btn || btn.closest('#slot-master-pro-hud')) return;
+          if (!btn || btn.closest('#slot-master-pro-hud') || btn.closest('#smp-phone-guard-toast')) return;
           const label = String(btn.innerText || btn.textContent || btn.value || '').toLowerCase();
+
+          // Block sending OTP if user typed a different mobile number than the active profile's primary mobile number!
+          if (
+            appEnabled &&
+            activeProfile &&
+            (isSignInScreen() || /send\\s*otp|get\\s*otp|request\\s*otp|resend\\s*otp|sign\\s*in|log\\s*in/.test(label)) &&
+            /send\\s*otp|get\\s*otp|request\\s*otp|resend\\s*otp|sign\\s*in|log\\s*in|continue|submit/.test(label)
+          ) {
+            const phoneCheck = verifyPagePhoneMatchesActiveProfile(activeProfile, true);
+            if (!phoneCheck.ok) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              ev.stopImmediatePropagation();
+              return;
+            }
+          }
+
+          if (!findOtpInputs()) return;
           if (label.includes('resend') || label.includes('রিসেন্ড')) {
             otpBarDismissed = false;
             otpBarSuppressedUntil = 0;
@@ -8287,6 +10273,21 @@ export function getExtensionContentJs(): string {
             /verify|submit|confirm|sign\\s*in|log\\s*in|continue|proceed/.test(label)
           ) {
             setTimeout(() => clearOtpUiAfterSubmit('manual_page_submit'), 250);
+          }
+        },
+        true
+      );
+      document.addEventListener(
+        'submit',
+        (ev) => {
+          if (!contextAlive || !appEnabled || !activeProfile) return;
+          if (isSignInScreen()) {
+            const phoneCheck = verifyPagePhoneMatchesActiveProfile(activeProfile, true);
+            if (!phoneCheck.ok) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              ev.stopImmediatePropagation();
+            }
           }
         },
         true
@@ -8317,6 +10318,10 @@ export function getExtensionContentJs(): string {
           pendingOtp = String(msg.otp).trim();
           pendingOtpExpiresAt = Date.now() + 120000;
           pendingOtpForceManual = forceManual;
+          latestOtpCodeDisplay = pendingOtp;
+          otpBarDismissed = false;
+          otpBarSuppressedUntil = 0;
+          updateHud();
           const filled = fillOtpInDocument(pendingOtp, msg.autoSubmit !== false, forceManual);
           if (filled) {
             pendingOtp = null;
@@ -8367,6 +10372,13 @@ export function getExtensionContentJs(): string {
           if (typeof msg.autoAdvanceSteps === 'boolean') autoAdvanceSteps = msg.autoAdvanceSteps;
           showFloatingHud = msg.showFloatingHud !== false;
           updateHud();
+          reply({ ok: true });
+          return false;
+        }
+
+        if (msg.type === 'EXT_LIVE_RULES_UPDATED' && msg.rules) {
+          liveAutomationRules = msg.rules;
+          scheduleAutoPass();
           reply({ ok: true });
           return false;
         }
@@ -8428,6 +10440,9 @@ export function getExtensionContentJs(): string {
       'autoAdvanceSteps',
       'turboMode',
       'lastReceivedOtp',
+      'liveAutomationRules',
+      'soundEnabled',
+      'soundVolume',
     ]);
     if (!store) return;
     appEnabled = store.appEnabled !== false;
@@ -8441,6 +10456,15 @@ export function getExtensionContentJs(): string {
     autoFillOnLoad = store.autoFillOnLoad !== false;
     autoAdvanceSteps = store.autoAdvanceSteps !== false;
     turboMode = Boolean(store.turboMode);
+    masterSoundEnabled = store.soundEnabled !== false;
+    captchaSoundMuted = !masterSoundEnabled;
+    masterSoundVolume =
+      typeof store.soundVolume === 'number'
+        ? Math.max(0, Math.min(1, Number(store.soundVolume)))
+        : 0.8;
+    if (store.liveAutomationRules && typeof store.liveAutomationRules === 'object') {
+      liveAutomationRules = store.liveAutomationRules;
+    }
     if (
       store.lastReceivedOtp?.otpCode &&
       !store.lastReceivedOtp.consumed &&

@@ -653,24 +653,147 @@ export async function renderPaymentSlipBlob(
   });
 }
 
+function dataUrlToBlob(dataUrl: string): Blob | null {
+  try {
+    const match = dataUrl.match(/^data:(application\/pdf|image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (!match) return null;
+    const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    const bin = atob(match[2].replace(/\s+/g, ''));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new Blob([bytes], {type: mime});
+  } catch {
+    return null;
+  }
+}
+
+function getSafeWebfileSlug(profile: ProfileSettings, slip: PaymentSlipRecord): string {
+  return (
+    slip.bgdrNo ||
+    profile.extractedApplicant?.bgdrNo ||
+    slip.refId ||
+    profile.id
+  ).replace(/[^A-Za-z0-9_-]/g, '');
+}
+
 export async function downloadPaymentSlipPng(
   profile: ProfileSettings,
   slip: PaymentSlipRecord
 ): Promise<void> {
-  const blob = await renderPaymentSlipBlob(profile, slip);
+  const safeWebfile = getSafeWebfileSlug(profile, slip);
+  const capturedBlob = slip.downloadedSlipDataUrl
+    ? dataUrlToBlob(slip.downloadedSlipDataUrl)
+    : null;
+
+  const blob = capturedBlob || (await renderPaymentSlipBlob(profile, slip));
+  const ext =
+    capturedBlob?.type === 'application/pdf'
+      ? 'pdf'
+      : capturedBlob?.type === 'image/jpeg'
+      ? 'jpg'
+      : capturedBlob?.type === 'image/webp'
+      ? 'webp'
+      : 'png';
+  const fileName =
+    (capturedBlob && slip.downloadedSlipFileName?.replace(/[^A-Za-z0-9._-]/g, '_')) ||
+    `IVAC-Payment-Slip-${safeWebfile || 'booking'}.${ext}`;
+
   const url = URL.createObjectURL(blob);
-  const safeWebfile = (
-    slip.bgdrNo ||
-    profile.extractedApplicant?.bgdrNo ||
-    slip.refId
-  ).replace(/[^A-Za-z0-9_-]/g, '');
   const link = document.createElement('a');
   link.href = url;
-  link.download = `IVAC-Payment-Slip-${safeWebfile || profile.id}.png`;
+  link.download = fileName;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  window.setTimeout(() => URL.revokeObjectURL(url), 2500);
+}
+
+export async function printPaymentSlip(
+  profile: ProfileSettings,
+  slip: PaymentSlipRecord
+): Promise<boolean> {
+  try {
+    const capturedBlob = slip.downloadedSlipDataUrl
+      ? dataUrlToBlob(slip.downloadedSlipDataUrl)
+      : null;
+
+    // If authentic server slip is a PDF, load PDF directly in hidden iframe and print
+    if (capturedBlob && capturedBlob.type === 'application/pdf') {
+      const pdfUrl = URL.createObjectURL(capturedBlob);
+      const iframe = document.createElement('iframe');
+      iframe.style.position = 'fixed';
+      iframe.style.right = '0';
+      iframe.style.bottom = '0';
+      iframe.style.width = '1px';
+      iframe.style.height = '1px';
+      iframe.style.opacity = '0';
+      iframe.style.border = '0';
+      iframe.src = pdfUrl;
+      document.body.appendChild(iframe);
+      iframe.onload = () => {
+        try {
+          iframe.contentWindow?.focus();
+          iframe.contentWindow?.print();
+        } catch {
+          // Ignore print errors
+        }
+        window.setTimeout(() => {
+          iframe.remove();
+          URL.revokeObjectURL(pdfUrl);
+        }, 60_000);
+      };
+      return true;
+    }
+
+    // Otherwise render high-res slip image (server-captured image or crisp official PNG slip) into a safe DOM iframe and print
+    const imgBlob = capturedBlob || (await renderPaymentSlipBlob(profile, slip));
+    const imgUrl = URL.createObjectURL(imgBlob);
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    document.body.appendChild(iframe);
+
+    const doc = iframe.contentDocument || iframe.contentWindow?.document;
+    if (!doc) {
+      iframe.remove();
+      URL.revokeObjectURL(imgUrl);
+      return false;
+    }
+
+    doc.open();
+    doc.write('<!doctype html><html><head><title>IVAC Payment Slip</title><style>@page{margin:8mm;size:auto;}body{margin:0;padding:0;display:flex;justify-content:center;background:#fff;}img{max-width:100%;height:auto;display:block;}</style></head><body></body></html>');
+    doc.close();
+
+    const imgEl = doc.createElement('img');
+    imgEl.alt = 'IVAC Payment Slip';
+    imgEl.src = imgUrl;
+    imgEl.onload = () => {
+      try {
+        iframe.contentWindow?.focus();
+        iframe.contentWindow?.print();
+      } catch {
+        // Ignore print errors
+      }
+      window.setTimeout(() => {
+        iframe.remove();
+        URL.revokeObjectURL(imgUrl);
+      }, 60_000);
+    };
+    imgEl.onerror = () => {
+      iframe.remove();
+      URL.revokeObjectURL(imgUrl);
+    };
+    doc.body.appendChild(imgEl);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function sharePaymentSlip(
@@ -680,18 +803,26 @@ export async function sharePaymentSlip(
 ): Promise<'shared' | 'copied' | 'failed'> {
   const text = buildPaymentSlipText(profile, slip, lang);
   const title = `IVAC Payment Slip — ${slip.applicantName || profile.label} (${slip.refId})`;
-  const safeWebfile = (
-    slip.bgdrNo ||
-    profile.extractedApplicant?.bgdrNo ||
-    slip.refId
-  ).replace(/[^A-Za-z0-9_-]/g, '');
+  const safeWebfile = getSafeWebfileSlug(profile, slip);
 
   if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
     try {
-      const blob = await renderPaymentSlipBlob(profile, slip);
-      const file = new File([blob], `IVAC-Payment-Slip-${safeWebfile || 'booking'}.png`, {
-        type: 'image/png',
-      });
+      const capturedBlob = slip.downloadedSlipDataUrl
+        ? dataUrlToBlob(slip.downloadedSlipDataUrl)
+        : null;
+      const blob = capturedBlob || (await renderPaymentSlipBlob(profile, slip));
+      const ext =
+        capturedBlob?.type === 'application/pdf'
+          ? 'pdf'
+          : capturedBlob?.type === 'image/jpeg'
+          ? 'jpg'
+          : 'png';
+      const file = new File(
+        [blob],
+        (capturedBlob && slip.downloadedSlipFileName?.replace(/[^A-Za-z0-9._-]/g, '_')) ||
+          `IVAC-Payment-Slip-${safeWebfile || 'booking'}.${ext}`,
+        {type: blob.type || 'image/png'}
+      );
       if (navigator.canShare && navigator.canShare({files: [file]})) {
         await navigator.share({title, text, files: [file]});
         return 'shared';

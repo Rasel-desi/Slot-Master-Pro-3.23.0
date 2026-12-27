@@ -91,6 +91,7 @@ interface ProfilesManagerProps {
   }) => void;
   onRunPdfUploadQueue: (profileId: string, onlyFailed?: boolean) => void;
   onDownloadSlip: (profile: ProfileSettings) => void;
+  onPrintSlip?: (profile: ProfileSettings) => void;
   onShareSlip: (profile: ProfileSettings) => void;
   cloudSync?: CloudProfileSyncStatus;
   onLog: (level: 'info' | 'success' | 'warn' | 'error' | 'upload', en: string, bn: string) => void;
@@ -116,6 +117,7 @@ export function ProfilesManager({
   onBulkCreateOrMergeProfiles,
   onRunPdfUploadQueue,
   onDownloadSlip,
+  onPrintSlip,
   onShareSlip,
   cloudSync,
   onLog,
@@ -1572,36 +1574,55 @@ export function ProfilesManager({
                     )}
                 {p.lastConfirmed && (
                   <div
-                    className="mt-2.5 pt-2.5 border border-emerald-500/30 rounded-lg bg-emerald-50/65 dark:bg-emerald-950/30 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2"
+                    className="mt-2.5 pt-2.5 border border-emerald-500/35 rounded-lg bg-emerald-50/75 dark:bg-emerald-950/35 px-2.5 py-2 space-y-2"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <div className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-800 dark:text-emerald-300 min-w-0">
-                      <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden="true">
-                        <span className="stage-dot-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
-                        <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-green-500 status-led-glow-green" />
-                      </span>
-                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate font-mono">
-                        {p.lastConfirmed.date} · {p.lastConfirmed.paymentProvider.toUpperCase()} ·{' '}
-                        {p.lastConfirmed.refId}
-                      </span>
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-800 dark:text-emerald-300 min-w-0">
+                        <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden="true">
+                          <span className="stage-dot-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+                          <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-green-500 status-led-glow-green" />
+                        </span>
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate font-mono">
+                          {p.lastConfirmed.date} · {p.lastConfirmed.paymentProvider.toUpperCase()} ·{' '}
+                          {p.lastConfirmed.refId}
+                        </span>
+                      </div>
+                      {p.lastConfirmed.autoDownloadedAt && (
+                        <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-800 dark:text-emerald-200 shrink-0">
+                          {lang === 'en' ? 'Auto-Saved' : 'অটো সেভ'}
+                        </span>
+                      )}
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => onDownloadSlip(p)}
-                        className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-2.5 py-1 text-[10px] font-bold text-white dark:text-slate-950 shadow-xs cursor-pointer transition-colors"
+                        className="flex-1 inline-flex items-center justify-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-2.5 py-1 text-[10px] font-bold text-white dark:text-slate-950 shadow-xs cursor-pointer transition-colors"
                       >
                         <Download className="h-3 w-3" />
-                        <span>{lang === 'en' ? 'Payment Slip' : 'পেমেন্ট স্লিপ'}</span>
+                        <span>{lang === 'en' ? 'Download' : 'ডাউনলোড'}</span>
                       </button>
+                      {onPrintSlip && (
+                        <button
+                          type="button"
+                          onClick={() => onPrintSlip(p)}
+                          className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-white/90 dark:bg-[#0D1624] hover:bg-emerald-100 dark:hover:bg-emerald-900/40 px-2.5 py-1 text-[10px] font-bold text-emerald-800 dark:text-emerald-300 cursor-pointer transition-colors"
+                          title={lang === 'en' ? 'Print Payment Slip' : 'পেমেন্ট স্লিপ প্রিন্ট'}
+                        >
+                          <Printer className="h-3 w-3" />
+                          <span>{lang === 'en' ? 'Print' : 'প্রিন্ট'}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onShareSlip(p)}
-                        className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-white/85 dark:bg-[#0D1624] hover:bg-emerald-100 dark:hover:bg-emerald-900/40 px-2 py-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer transition-colors"
-                        title={lang === 'en' ? 'Share Slip' : 'স্লিপ শেয়ার'}
+                        className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-white/90 dark:bg-[#0D1624] hover:bg-emerald-100 dark:hover:bg-emerald-900/40 px-2.5 py-1 text-[10px] font-bold text-emerald-800 dark:text-emerald-300 cursor-pointer transition-colors"
+                        title={lang === 'en' ? 'Share Payment Slip' : 'পেমেন্ট স্লিপ শেয়ার'}
                       >
                         <Share2 className="h-3 w-3" />
+                        <span>{lang === 'en' ? 'Share' : 'শেয়ার'}</span>
                       </button>
                     </div>
                   </div>
@@ -1649,6 +1670,62 @@ export function ProfilesManager({
                   <span>{lang === 'en' ? 'Switch to Real Profile' : 'আসল প্রোফাইলে যান'}</span>
                 </button>
               )}
+            </div>
+          )}
+
+          {/* Prominent Downloaded Payment Slip Bar on Active Profile */}
+          {activeProfile.lastConfirmed && (
+            <div className="rounded-xl border-2 border-emerald-500/50 bg-emerald-50/85 dark:bg-emerald-950/35 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-extrabold text-emerald-900 dark:text-emerald-200">
+                    <span>
+                      {lang === 'en'
+                        ? 'Payment Slip Downloaded & Ready'
+                        : 'পেমেন্ট স্লিপ ডাউনলোড সম্পন্ন ও প্রস্তুত'}
+                    </span>
+                    <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[11px]">
+                      {activeProfile.lastConfirmed.refId}
+                    </span>
+                  </div>
+                  <div className="text-[11px] font-mono text-emerald-800/85 dark:text-emerald-300/85 truncate">
+                    {activeProfile.lastConfirmed.date} · {activeProfile.lastConfirmed.timeSlot} ·{' '}
+                    {activeProfile.lastConfirmed.paymentProvider.toUpperCase()}
+                    {activeProfile.lastConfirmed.downloadedSlipFileName
+                      ? ` · ${activeProfile.lastConfirmed.downloadedSlipFileName}`
+                      : ''}
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onDownloadSlip(activeProfile)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-3 py-1.5 text-xs font-bold text-white dark:text-slate-950 shadow-xs cursor-pointer transition-colors"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>{lang === 'en' ? 'Download Slip' : 'ডাউনলোড'}</span>
+                </button>
+                {onPrintSlip && (
+                  <button
+                    type="button"
+                    onClick={() => onPrintSlip(activeProfile)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-white dark:bg-[#0D1624] hover:bg-emerald-100 dark:hover:bg-emerald-900/40 px-3 py-1.5 text-xs font-bold text-emerald-800 dark:text-emerald-300 cursor-pointer transition-colors"
+                  >
+                    <Printer className="h-3.5 w-3.5" />
+                    <span>{lang === 'en' ? 'Print' : 'প্রিন্ট'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onShareSlip(activeProfile)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-white dark:bg-[#0D1624] hover:bg-emerald-100 dark:hover:bg-emerald-900/40 px-3 py-1.5 text-xs font-bold text-emerald-800 dark:text-emerald-300 cursor-pointer transition-colors"
+                >
+                  <Share2 className="h-3.5 w-3.5" />
+                  <span>{lang === 'en' ? 'Share' : 'শেয়ার'}</span>
+                </button>
+              </div>
             </div>
           )}
 
@@ -2093,8 +2170,11 @@ export function ProfilesManager({
                 </span>
                 <input
                   type="email"
+                  name="email"
+                  autoComplete="email"
                   value={activeProfile.email}
                   onChange={(e) => handleField('email', e.target.value)}
+                  onInput={(e) => handleField('email', (e.currentTarget as HTMLInputElement).value)}
                   placeholder="applicant@example.com"
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:border-emerald-500 focus:outline-none"
                 />

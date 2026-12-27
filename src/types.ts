@@ -115,6 +115,44 @@ export interface LiveSessionLogoutAlert {
   ts: number;
 }
 
+export interface LivePaymentLinkAlert {
+  id: string;
+  active: boolean;
+  tabId: number;
+  profileId: string;
+  profileLabel: string;
+  applicantName?: string;
+  bgdrNo?: string;
+  provider: string;
+  url: string;
+  ts: number;
+}
+
+export interface LivePaymentSlipCapturedEvent {
+  id: string;
+  tabId: number;
+  profileId: string;
+  profileLabel: string;
+  applicantName?: string;
+  bgdrNo?: string;
+  passportNo?: string;
+  mobileNo?: string;
+  email?: string;
+  refId: string;
+  date?: string;
+  timeSlot?: string;
+  paymentProvider?: PaymentProvider;
+  missionName?: string;
+  centerName?: string;
+  visaCategory?: string;
+  slipUrl?: string;
+  slipDataUrl?: string;
+  slipMime?: string;
+  slipFileName?: string;
+  autoDownloaded?: boolean;
+  ts: number;
+}
+
 export interface PaymentSlipRecord {
   refId: string;
   date: string;
@@ -132,6 +170,11 @@ export interface PaymentSlipRecord {
   paidAmountBdt?: number;
   billingNote?: string;
   operatorName?: string;
+  downloadedSlipDataUrl?: string;
+  downloadedSlipMime?: string;
+  downloadedSlipFileName?: string;
+  downloadedSlipSourceUrl?: string;
+  autoDownloadedAt?: string;
   confirmedAt: string; // ISO string
 }
 

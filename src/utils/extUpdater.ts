@@ -115,7 +115,8 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
   const checkedAt = new Date().toISOString();
 
   try {
-    const res = await fetch(`/api/extension/version?t=${Date.now()}`, {
+    const apiBase = isChromeExtension() ? getPublicOrigin() : '';
+    const res = await fetch(`${apiBase}/api/extension/version?t=${Date.now()}`, {
       method: 'GET',
       cache: 'no-store',
     });
@@ -188,7 +189,8 @@ export async function fetchLatestExtensionZipBlob(
       ? window.location.origin.replace(/\/+$/, '')
       : relayOrigin;
 
-  const response = await fetch(`/api/extension/build-zip?t=${Date.now()}`, {
+  const apiBase = isChromeExtension() ? getPublicOrigin() : '';
+  const response = await fetch(`${apiBase}/api/extension/build-zip?t=${Date.now()}`, {
     method: 'POST',
     cache: 'no-store',
     headers: {'Content-Type': 'application/json'},
@@ -210,7 +212,7 @@ export async function fetchLatestExtensionZipBlob(
   return {
     blob,
     buildId,
-    fileName: `Slot-Master-Pro-${buildId}-Extension.zip`,
+    fileName: 'Slot-Master-Pro-Extension.zip',
   };
 }
 
@@ -381,7 +383,14 @@ export async function performDirectFolderUpdate(options: {
 
   let written = 0;
   for (const entry of fileEntries) {
-    const parts = entry.name.split('/').filter(Boolean);
+    const rawParts = entry.name.split('/').filter(Boolean);
+    if (
+      rawParts.length === 0 ||
+      rawParts.some((seg) => seg === '.' || seg === '..' || seg.includes('\\') || seg.includes('\0'))
+    ) {
+      continue;
+    }
+    const parts = [...rawParts];
     const fileName = parts.pop();
     if (!fileName) continue;
     const parentDir = parts.length > 0 ? await ensureSubDir(dirHandle, parts) : dirHandle;

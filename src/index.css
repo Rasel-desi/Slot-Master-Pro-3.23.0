@@ -12,14 +12,55 @@
     scroll-behavior: smooth;
   }
 
-  html.ext-popup-mode,
+  /* Keep extension completely fixed and rock-solid while typing, with single clean vertical scroll */
+  html.ext-mode {
+    scroll-behavior: auto !important;
+  }
+
+  html.ext-mode:not(.ext-popup-mode) {
+    height: 100%;
+    overflow-y: auto;
+    overflow-x: clip;
+    overscroll-behavior-y: contain;
+  }
+
+  html.ext-mode:not(.ext-popup-mode) body,
+  html.ext-mode:not(.ext-popup-mode) #root {
+    min-height: 100%;
+    height: auto;
+    overflow: visible;
+  }
+
+  html.ext-popup-mode {
+    width: 460px;
+    min-width: 460px;
+    max-width: 460px;
+    height: 600px;
+    min-height: 600px;
+    max-height: 600px;
+    overflow: hidden;
+    scroll-behavior: auto !important;
+  }
+
   html.ext-popup-mode body {
     width: 460px;
     min-width: 460px;
     max-width: 460px;
-    min-height: 580px;
+    height: 600px;
+    min-height: 600px;
     max-height: 600px;
-    overflow-x: hidden;
+    overflow-x: clip;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    overscroll-behavior-y: contain;
+    scroll-behavior: auto !important;
+  }
+
+  html.ext-popup-mode #root {
+    width: 100%;
+    min-height: 100%;
+    height: auto;
+    overflow: visible;
   }
 
   html.ext-popup-mode header > div:first-child {
@@ -32,6 +73,42 @@
     padding-left: 0.75rem;
     padding-right: 0.75rem;
     padding-top: 0.75rem;
+  }
+
+  /* Zero movement on hover/focus inside Chrome Extension so typing never jiggles */
+  html.ext-mode .profile-card-elevate,
+  html.ext-mode .profile-card-elevate:hover,
+  html.ext-mode .nav-item-animated:hover,
+  html.ext-mode .nav-item-active,
+  html.ext-mode .ctrl-btn-spin:not(:disabled):hover {
+    transform: none !important;
+  }
+
+  /* Ensure browser saved-email/password autofill text is always clearly visible in light & dark mode */
+  @keyframes smpAutofillStart {
+    from {
+      opacity: 0.999;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus {
+    animation-name: smpAutofillStart;
+    animation-duration: 0.001s;
+    -webkit-text-fill-color: #0f172a !important;
+    box-shadow: 0 0 0 1000px #ffffff inset !important;
+    transition: background-color 9999s ease-in-out 0s;
+  }
+
+  .dark input:-webkit-autofill,
+  .dark input:-webkit-autofill:hover,
+  .dark input:-webkit-autofill:focus {
+    -webkit-text-fill-color: #f1f5f9 !important;
+    box-shadow: 0 0 0 1000px #0d1624 inset !important;
   }
 
   .font-mono {
@@ -451,7 +528,6 @@
 }
 
 .profile-card-elevate:hover {
-  transform: translateY(-4px);
   box-shadow:
     0 14px 28px -10px rgba(15, 23, 42, 0.14),
     0 4px 12px -4px rgba(16, 185, 129, 0.12);

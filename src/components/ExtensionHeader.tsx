@@ -2,23 +2,30 @@ import {
   ArrowUpCircle,
   Crown,
   LogOut,
+  Minus,
   Moon,
+  Plus,
   Power,
+  SlidersHorizontal,
   Sun,
   Smartphone,
   PlayCircle,
   Users,
   ShieldCheck,
   Settings,
+  Volume1,
+  Volume2,
+  VolumeX,
   type LucideIcon,
 } from 'lucide-react';
 import {motion, useReducedMotion} from 'motion/react';
 import {COPY} from '../data/i18n';
-import type {ActiveTab, Language, ProfileSettings, ThemeMode} from '../types';
+import type {ActiveTab, AudioConfig, Language, ProfileSettings, ThemeMode} from '../types';
 import {usePWAInstall} from '../hooks/usePWAInstall';
-import {useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import extensionIconUrl from '../assets/images/ivac_extension_icon_1797159605518.jpg';
 import {APP_BASE_NAME, BUILD_APP_VERSION, formatBrandTitle, sanitizeSemver} from '../utils/appVersion';
+import {playOtpSound, unlockAudioContext} from '../utils/audio';
 
 interface ExtensionHeaderProps {
   activeTab: ActiveTab;
@@ -40,6 +47,9 @@ interface ExtensionHeaderProps {
   pendingRequestCount?: number;
   userEmail?: string;
   onSignOut?: () => void;
+  audio?: AudioConfig;
+  onAudioChange?: (next: AudioConfig) => void;
+  onOpenAudioSettings?: () => void;
 }
 
 interface NavItemSpec {
@@ -72,6 +82,9 @@ export function ExtensionHeader({
   pendingRequestCount = 0,
   userEmail = '',
   onSignOut,
+  audio,
+  onAudioChange,
+  onOpenAudioSettings,
 }: ExtensionHeaderProps) {
   const t = COPY[lang];
   const cleanVersion = sanitizeSemver(appVersion, BUILD_APP_VERSION);
@@ -79,8 +92,54 @@ export function ExtensionHeader({
   const prefersReducedMotion = useReducedMotion();
   const {isInstallable, isInstalled, isIOS, install} = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [soundMenuOpen, setSoundMenuOpen] = useState(false);
+  const soundMenuRef = useRef<HTMLDivElement | null>(null);
   const showInstallBtn = !isInstalled && (isInstallable || isIOS);
   const showUtilityBar = activeTab === 'run' || showInstallBtn;
+
+  useEffect(() => {
+    if (!soundMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (soundMenuRef.current && !soundMenuRef.current.contains(e.target as Node)) {
+        setSoundMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSoundMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [soundMenuOpen]);
+
+  const soundPct = audio ? Math.round(Math.max(0, Math.min(1, audio.volume)) * 100) : 80;
+  const soundActive = Boolean(audio?.enabled && soundPct > 0);
+  const SoundIcon = !soundActive ? VolumeX : soundPct < 50 ? Volume1 : Volume2;
+
+  const setVolumePct = (pct: number) => {
+    if (!audio || !onAudioChange) return;
+    const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+    unlockAudioContext();
+    onAudioChange({
+      ...audio,
+      enabled: clamped > 0,
+      volume: clamped / 100,
+    });
+  };
+
+  const toggleMasterSound = () => {
+    if (!audio || !onAudioChange) return;
+    unlockAudioContext();
+    const nextEnabled = !soundActive;
+    onAudioChange({
+      ...audio,
+      enabled: nextEnabled,
+      volume: nextEnabled && audio.volume <= 0 ? 0.75 : audio.volume,
+    });
+  };
 
   const navIndicatorTransition = prefersReducedMotion
     ? {duration: 0.12}
@@ -240,24 +299,211 @@ export function ExtensionHeader({
             })}
           </nav>
 
-          {/* Zone 3: Update Action (when available) + App ON/OFF Switch + Language (EN/বাং) + Theme Toggle */}
+          {/* Zone 3: Always-Visible Extension Update Action + App ON/OFF Switch + Language (EN/বাং) + Theme Toggle */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {updateAvailable && onOpenExtensionUpdater && (
+            {(isExtensionMode || updateAvailable) && onOpenExtensionUpdater && (
               <button
                 type="button"
                 onClick={onOpenExtensionUpdater}
                 title={
-                  lang === 'en'
-                    ? 'New extension update available — click to update'
-                    : 'নতুন এক্সটেনশন আপডেট পাওয়া গেছে — আপডেট করতে ক্লিক করুন'
+                  updateAvailable
+                    ? lang === 'en'
+                      ? 'New extension update available — click to update without removing'
+                      : 'নতুন এক্সটেনশন আপডেট পাওয়া গেছে — রিমুভ ছাড়াই আপডেট করতে ক্লিক করুন'
+                    : lang === 'en'
+                    ? 'Update extension without removing from Chrome'
+                    : 'রিমুভ না করেই এক্সটেনশন আপডেট করুন'
                 }
-                className="inline-flex h-9 sm:h-8 items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 px-2 text-[11px] font-bold text-amber-700 dark:text-amber-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation"
+                className={`relative inline-flex h-9 sm:h-8 items-center gap-1 rounded-lg border px-2 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation ${
+                  updateAvailable
+                    ? 'border-amber-500/60 bg-amber-500/18 hover:bg-amber-500/28 text-amber-700 dark:text-amber-300'
+                    : 'border-emerald-500/45 bg-emerald-500/12 hover:bg-emerald-500/22 text-emerald-700 dark:text-emerald-300'
+                }`}
               >
                 <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
-                <span className="hidden sm:inline">
-                  {lang === 'en' ? 'Update' : 'আপডেট'}
-                </span>
+                <span>{lang === 'en' ? 'Update' : 'আপডেট'}</span>
+                {updateAvailable && (
+                  <span
+                    className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse"
+                    aria-hidden="true"
+                  />
+                )}
               </button>
+            )}
+
+            {/* Quick Sound ON/OFF & Volume Control Popover */}
+            {audio && onAudioChange && (
+              <div ref={soundMenuRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    unlockAudioContext();
+                    setSoundMenuOpen((v) => !v);
+                  }}
+                  aria-expanded={soundMenuOpen}
+                  aria-haspopup="dialog"
+                  aria-label={
+                    lang === 'en'
+                      ? `Sound control (${soundActive ? `${soundPct}%` : 'Muted'})`
+                      : `সাউন্ড কন্ট্রোল (${soundActive ? `${soundPct}%` : 'বন্ধ'})`
+                  }
+                  title={
+                    lang === 'en'
+                      ? `Sound ${soundActive ? `ON (${soundPct}%)` : 'OFF'} — click to adjust volume`
+                      : `সাউন্ড ${soundActive ? `চালু (${soundPct}%)` : 'বন্ধ'} — সাউন্ড অন/অফ ও কমাতে-বাড়াতে ক্লিক করুন`
+                  }
+                  className={`inline-flex h-9 sm:h-8 items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                    soundActive
+                      ? 'border-cyan-500/45 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20'
+                      : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20'
+                  }`}
+                >
+                  <SoundIcon className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden sm:inline tabular-nums leading-none">
+                    {soundActive ? `${soundPct}%` : lang === 'en' ? 'Mute' : 'অফ'}
+                  </span>
+                </button>
+
+                {soundMenuOpen && (
+                  <div
+                    role="dialog"
+                    aria-label={lang === 'en' ? 'Sound Controls' : 'সাউন্ড কন্ট্রোল'}
+                    className="absolute right-0 top-full mt-1.5 z-50 w-64 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1726] p-3 shadow-2xl shadow-slate-950/30"
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200/80 dark:border-slate-800">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <SoundIcon
+                          className={`h-4 w-4 shrink-0 ${
+                            soundActive ? 'text-cyan-600 dark:text-cyan-400' : 'text-rose-500'
+                          }`}
+                        />
+                        <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                          {lang === 'en' ? 'Sound Control' : 'সাউন্ড কন্ট্রোল'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={soundActive}
+                        onClick={toggleMasterSound}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-bold transition-colors cursor-pointer ${
+                          soundActive
+                            ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : 'border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                        }`}
+                      >
+                        <span>
+                          {soundActive
+                            ? lang === 'en'
+                              ? 'ON'
+                              : 'চালু'
+                            : lang === 'en'
+                            ? 'OFF'
+                            : 'বন্ধ'}
+                        </span>
+                        <span
+                          className={`relative inline-flex h-3.5 w-6 items-center rounded-full transition-colors ${
+                            soundActive ? 'bg-emerald-500' : 'bg-rose-500/70'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-2.5 w-2.5 transform rounded-full bg-white transition-transform ${
+                              soundActive ? 'translate-x-3' : 'translate-x-0.5'
+                            }`}
+                          />
+                        </span>
+                      </button>
+                    </div>
+
+                    <div className="mt-3 space-y-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-semibold text-slate-600 dark:text-slate-300">
+                          {lang === 'en' ? 'Volume' : 'ভলিউম'}
+                        </span>
+                        <span className="font-mono font-bold text-cyan-700 dark:text-cyan-300 tabular-nums">
+                          {soundActive ? `${soundPct}%` : '0%'}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setVolumePct(soundActive ? soundPct - 10 : 0)}
+                          aria-label={lang === 'en' ? 'Decrease volume' : 'সাউন্ড কমান'}
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                        >
+                          <Minus className="h-3.5 w-3.5" />
+                        </button>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={soundActive ? soundPct : 0}
+                          onChange={(e) => setVolumePct(Number(e.target.value))}
+                          aria-label={lang === 'en' ? 'Volume slider' : 'ভলিউম স্লাইডার'}
+                          className="w-full accent-cyan-500 cursor-pointer"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setVolumePct(soundActive ? soundPct + 10 : 25)}
+                          aria-label={lang === 'en' ? 'Increase volume' : 'সাউন্ড বাড়ান'}
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-5 gap-1 pt-0.5">
+                        {[0, 25, 50, 75, 100].map((preset) => {
+                          const isCurrent = (soundActive ? soundPct : 0) === preset;
+                          return (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => setVolumePct(preset)}
+                              className={`rounded-md border py-1 text-[10px] font-bold tabular-nums transition-colors cursor-pointer ${
+                                isCurrent
+                                  ? 'border-cyan-500 bg-cyan-500/20 text-cyan-700 dark:text-cyan-200'
+                                  : 'border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-900/70 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              {preset === 0 ? (lang === 'en' ? 'Off' : 'বন্ধ') : `${preset}%`}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="mt-3 pt-2.5 border-t border-slate-200/80 dark:border-slate-800 flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          unlockAudioContext();
+                          playOtpSound({...audio, enabled: true, volume: Math.max(0.1, audio.volume || 0.75)});
+                        }}
+                        className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 px-2.5 py-1.5 text-[11px] font-bold text-white transition-colors cursor-pointer"
+                      >
+                        <Volume2 className="h-3.5 w-3.5" />
+                        <span>{lang === 'en' ? 'Test Sound' : 'টেস্ট সাউন্ড'}</span>
+                      </button>
+                      {onOpenAudioSettings && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSoundMenuOpen(false);
+                            onOpenAudioSettings();
+                          }}
+                          className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+                        >
+                          <SlidersHorizontal className="h-3.5 w-3.5" />
+                          <span>{lang === 'en' ? 'More' : 'আরও'}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
             )}
             <button
               type="button"

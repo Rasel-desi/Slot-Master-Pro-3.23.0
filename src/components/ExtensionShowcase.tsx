@@ -32,8 +32,8 @@ import {
   isChromeExtension,
   isChromeExtensionToolbarPopup,
   openChromeExtensionsPage,
-  openPersistentExtensionWindow,
   reloadChromeExtension,
+  requestExtSyncLiveRules,
 } from '../utils/extRuntime';
 import {
   clearRememberedExtensionDir,
@@ -132,12 +132,6 @@ export function ExtensionShowcase({
   };
 
   const handleDirectFolderUpdate = async (forceRepick = false) => {
-    // Chrome's toolbar popup closes when a native folder dialog opens; launch persistent window automatically
-    if (inToolbarPopup) {
-      openPersistentExtensionWindow('action=update');
-      return;
-    }
-
     setUpdatingFolder(true);
     setUpdateMessage(null);
     setUpdateProgress({phase: 'picking', written: 0, total: 0});
@@ -582,6 +576,29 @@ export function ExtensionShowcase({
               <button
                 type="button"
                 disabled={updatingFolder}
+                onClick={() => {
+                  requestExtSyncLiveRules();
+                  onLog(
+                    'success',
+                    'Synced latest live IVAC auto-adaptation rules from server.',
+                    'সার্ভার থেকে সর্বশেষ লাইভ IVAC অটো-অ্যাডাপ্টেশন রুলস সিঙ্ক করা হয়েছে।'
+                  );
+                  setUpdateMessage({
+                    kind: 'success',
+                    text:
+                      lang === 'en'
+                        ? 'Live IVAC auto-adaptation rules synced! Any server page changes will be resolved automatically.'
+                        : 'লাইভ IVAC অটো-অ্যাডাপ্টেশন রুলস সিঙ্ক হয়েছে! সার্ভারে নতুন আপডেট এলে এক্সটেনশন স্বয়ংক্রিয়ভাবে সমাধান করবে।',
+                  });
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 px-3 py-2 text-xs font-semibold text-cyan-800 dark:text-cyan-300 transition-colors cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>{lang === 'en' ? 'Sync Live Rules' : 'লাইভ রুলস সিঙ্ক'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={updatingFolder}
                 onClick={() => reloadChromeExtension()}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
               >
@@ -598,6 +615,20 @@ export function ExtensionShowcase({
               </button>
             </>
           )}
+        </div>
+
+        {/* Zero-Removal In-Place Update Callout */}
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/[0.06] dark:bg-emerald-950/25 px-3.5 py-2.5 text-xs text-slate-700 dark:text-slate-300 space-y-1">
+          <div className="font-bold text-emerald-800 dark:text-emerald-300">
+            {lang === 'en'
+              ? 'Update Without Removing Extension (Keeps All Profiles & Slips)'
+              : 'ব্রাউজার থেকে রিমুভ না করেই আপডেট করার নিয়ম (সব প্রোফাইল ও স্লিপ অক্ষত থাকবে)'}
+          </div>
+          <p className="leading-relaxed">
+            {lang === 'en'
+              ? '1) Click "Direct Folder Update & Reload" above and pick your existing extension folder — it overwrites files in-place and reloads automatically without clicking Remove. Or 2) Extract the ZIP (Replace all files) into the exact same folder and click the Reload (↻) icon in chrome://extensions.'
+              : '১) উপরের "ফোল্ডারে সরাসরি আপডেট ও রিলোড" বাটনে ক্লিক করে আপনার আগের এক্সটেনশন ফোল্ডারটি বাছাই করুন — রিমুভ না করেই নতুন ভার্সন অটোমেটিক আপডেট ও রিলোড হবে। অথবা ২) নতুন ZIP একই ফোল্ডারে Replace করে chrome://extensions পেজে শুধু Reload (↻) আইকনে ক্লিক করুন (Remove করবেন না)।'}
+          </p>
         </div>
       </section>
 

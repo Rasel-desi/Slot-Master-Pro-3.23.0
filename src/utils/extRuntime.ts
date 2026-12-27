@@ -8,6 +8,8 @@
 import type {
   ActiveTab,
   LiveOtpTimerState,
+  LivePaymentLinkAlert,
+  LivePaymentSlipCapturedEvent,
   LiveSessionLogoutAlert,
   LiveTabStageInfo,
   ProfileSettings,
@@ -15,11 +17,22 @@ import type {
 import {IVAC_MISSIONS} from '../data/ivacCatalog';
 import {getPdfFile} from './pdfStore';
 
+interface ChromeWindowBounds {
+  id?: number;
+  left?: number;
+  top?: number;
+  width?: number;
+  height?: number;
+  type?: string;
+}
+
 interface ChromeWindowCreateOptions {
   url: string;
   type: 'popup' | 'normal';
   width?: number;
   height?: number;
+  left?: number;
+  top?: number;
   focused?: boolean;
 }
 
@@ -56,7 +69,20 @@ interface ChromeApi {
     create?: (options: {url: string; active?: boolean}, cb?: () => void) => void;
   };
   windows?: {
-    create?: (options: ChromeWindowCreateOptions, cb?: () => void) => void;
+    create?: (
+      options: ChromeWindowCreateOptions,
+      cb?: (created?: ChromeWindowBounds) => void
+    ) => void;
+    getCurrent?: (cb: (win?: ChromeWindowBounds) => void) => void;
+    getLastFocused?: (
+      opts: {windowTypes?: string[]},
+      cb: (win?: ChromeWindowBounds) => void
+    ) => void;
+    update?: (
+      windowId: number,
+      updateInfo: {left?: number; top?: number; width?: number; height?: number; focused?: boolean},
+      cb?: () => void
+    ) => void;
   };
 }
 
@@ -224,6 +250,7 @@ export function buildExtProfilePayload(profile: ProfileSettings): Record<string,
     dateOfBirth: profile.dateOfBirth || profile.extractedApplicant?.dateOfBirth || '',
     email: profile.email,
     phone: profile.phone,
+    primaryApplicantPhone: profile.extractedApplicant?.mobileNo || '',
     paymentWalletNumber: profile.simPhone || profile.phone,
     portalPassword: profile.portalPassword || '',
     portalUserNote: profile.portalUserNote || '',
@@ -392,6 +419,20 @@ export function syncExtActiveProfile(
   }
   sendExtMessage({type: 'SYNC_PROFILE_TO_TABS', profile: payload});
   void syncExtProfilePdfs(profile, allProfiles);
+}
+
+export function syncExtensionAudioPrefs(enabled: boolean, volume: number): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  const ch = getChrome();
+  const safeVolume = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.8));
+  try {
+    ch?.storage?.local?.set?.({
+      soundEnabled: Boolean(enabled),
+      soundVolume: safeVolume,
+    });
+  } catch {
+    // Ignore invalidated context
+  }
 }
 
 export function hitLiveSignIn(profile: ProfileSettings): void {
@@ -698,6 +739,88 @@ export function clearExtSessionLogoutAlert(): void {
   sendExtMessage({type: 'CLEAR_SESSION_LOGOUT_ALERT'});
 }
 
+export async function readExtLatestOtp(): Promise<ExtOtpRecord | null> {
+  if (!isChromeExtension() || !isExtContextValid()) return null;
+  const ch = getChrome();
+  if (!ch?.storage?.local?.get) return null;
+  try {
+    const res = await ch.storage.local.get(['lastReceivedOtp']);
+    const val = res?.lastReceivedOtp as ExtOtpRecord | undefined;
+    if (!val || typeof val !== 'object' || !val.otpCode) return null;
+    if (typeof val.receivedAt === 'number' && Date.now() - val.receivedAt > 3 * 60 * 1000) {
+      return null;
+    }
+    return val;
+  } catch {
+    return null;
+  }
+}
+
+export function requestExtPollOtpNow(): void {
+  sendExtMessage({type: 'POLL_OTP_NOW'});
+}
+
+export async function readExtLivePaymentLinkAlert(): Promise<LivePaymentLinkAlert | null> {
+  if (!isChromeExtension() || !isExtContextValid()) return null;
+  const ch = getChrome();
+  if (!ch?.storage?.local?.get) return null;
+  try {
+    const res = await ch.storage.local.get(['livePaymentLinkAlert']);
+    const val = res?.livePaymentLinkAlert as LivePaymentLinkAlert | undefined;
+    if (!val || typeof val !== 'object' || !val.active || !val.url) return null;
+    if (typeof val.ts === 'number' && Date.now() - val.ts > 30 * 60 * 1000) return null;
+    return val;
+  } catch {
+    return null;
+  }
+}
+
+export function clearExtPaymentLinkAlert(): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  sendExtMessage({type: 'CLEAR_PAYMENT_LINK_ALERT'});
+}
+
+export async function readExtLivePaymentSlipEvent(): Promise<LivePaymentSlipCapturedEvent | null> {
+  if (!isChromeExtension() || !isExtContextValid()) return null;
+  const ch = getChrome();
+  if (!ch?.storage?.local?.get) return null;
+  try {
+    const res = await ch.storage.local.get(['livePaymentSlipEvent']);
+    const val = res?.livePaymentSlipEvent as LivePaymentSlipCapturedEvent | undefined;
+    if (!val || typeof val !== 'object' || !val.id || !val.refId) return null;
+    if (typeof val.ts === 'number' && Date.now() - val.ts > 60 * 60 * 1000) return null;
+    return val;
+  } catch {
+    return null;
+  }
+}
+
+export function requestExtSyncLiveRules(): void {
+  sendExtMessage({type: 'SYNC_LIVE_RULES_NOW'});
+}
+
+export function openSafeExternalUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const ch = getChrome();
+    if (isChromeExtension() && ch?.tabs?.create) {
+      ch.tabs.create({url: parsed.toString(), active: true});
+      return true;
+    }
+    const a = document.createElement('a');
+    a.href = parsed.toString();
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function requestExtLiveDateServerCheck(): void {
   sendExtMessage({type: 'CHECK_LIVE_DATE_SERVER'});
 }
@@ -711,6 +834,8 @@ export function subscribeExtStorageEvents(handlers: {
   onLiveTabStages?: (tabs: LiveTabStageInfo[]) => void;
   onLiveCaptchaAlert?: (alert: ExtLiveCaptchaAlert) => void;
   onLiveSessionLogoutAlert?: (alert: LiveSessionLogoutAlert) => void;
+  onLivePaymentLinkAlert?: (alert: LivePaymentLinkAlert) => void;
+  onLivePaymentSlipCaptured?: (slip: LivePaymentSlipCapturedEvent) => void;
 }): () => void {
   if (!isChromeExtension() || !isExtContextValid()) return () => {};
   const ch = getChrome();
@@ -752,6 +877,14 @@ export function subscribeExtStorageEvents(handlers: {
     if (logoutVal && typeof logoutVal === 'object' && handlers.onLiveSessionLogoutAlert) {
       handlers.onLiveSessionLogoutAlert(logoutVal);
     }
+    const payLinkVal = changes.livePaymentLinkAlert?.newValue as LivePaymentLinkAlert | undefined;
+    if (payLinkVal && typeof payLinkVal === 'object' && handlers.onLivePaymentLinkAlert) {
+      handlers.onLivePaymentLinkAlert(payLinkVal);
+    }
+    const paySlipVal = changes.livePaymentSlipEvent?.newValue as LivePaymentSlipCapturedEvent | undefined;
+    if (paySlipVal && typeof paySlipVal === 'object' && paySlipVal.id && handlers.onLivePaymentSlipCaptured) {
+      handlers.onLivePaymentSlipCaptured(paySlipVal);
+    }
   };
 
   try {
@@ -777,24 +910,112 @@ export function openPersistentExtensionWindow(extraQuery = ''): void {
     const targetUrl = ch?.runtime?.getURL
       ? ch.runtime.getURL(`popup.html?mode=window${suffix}`)
       : `popup.html?mode=window${suffix}`;
-    if (ch?.windows?.create) {
-      ch.windows.create(
+    if (!ch?.windows?.create) return;
+
+    const winWidth = 468;
+    const winHeight = 680;
+
+    const launchAnchoredRight = (anchorWin?: ChromeWindowBounds) => {
+      const scr = window.screen as (Screen & { availLeft?: number; availTop?: number }) | undefined;
+      const availLeft = typeof scr?.availLeft === 'number' ? scr.availLeft : 0;
+      const availTop = typeof scr?.availTop === 'number' ? scr.availTop : 0;
+      const availWidth =
+        typeof window.screen?.availWidth === 'number' && window.screen.availWidth > 0
+          ? window.screen.availWidth
+          : 1280;
+      const availHeight =
+        typeof window.screen?.availHeight === 'number' && window.screen.availHeight > 0
+          ? window.screen.availHeight
+          : 800;
+
+      const parentRight =
+        typeof anchorWin?.left === 'number' &&
+        typeof anchorWin?.width === 'number' &&
+        anchorWin.width > 300
+          ? anchorWin.left + anchorWin.width
+          : availLeft + availWidth;
+      const parentTop =
+        typeof anchorWin?.top === 'number' ? anchorWin.top : availTop;
+
+      const maxLeft = availLeft + Math.max(0, availWidth - winWidth);
+      const rightAlignedLeft = Math.max(
+        availLeft,
+        Math.min(maxLeft, Math.round(parentRight - winWidth - 16))
+      );
+      const alignedTop = Math.max(
+        availTop,
+        Math.min(availTop + Math.max(0, availHeight - winHeight), Math.round(parentTop + 76))
+      );
+
+      ch.windows?.create?.(
         {
           url: targetUrl,
           type: 'popup',
-          width: 520,
-          height: 740,
+          width: winWidth,
+          height: winHeight,
+          left: rightAlignedLeft,
+          top: alignedTop,
           focused: true,
         },
-        () => {
+        (createdWin) => {
           try {
             void ch.runtime?.lastError;
+            if (createdWin?.id && ch.windows?.update) {
+              ch.windows.update(
+                createdWin.id,
+                {left: rightAlignedLeft, top: alignedTop, focused: true},
+                () => {
+                  try {
+                    void ch.runtime?.lastError;
+                  } catch {
+                    // Ignore
+                  }
+                  window.close();
+                }
+              );
+              return;
+            }
           } catch {
             // Ignore
           }
           window.close();
         }
       );
+    };
+
+    if (ch.windows.getLastFocused) {
+      ch.windows.getLastFocused({windowTypes: ['normal']}, (normalWin) => {
+        try {
+          void ch.runtime?.lastError;
+        } catch {
+          // Ignore
+        }
+        if (normalWin && typeof normalWin.left === 'number' && typeof normalWin.width === 'number') {
+          launchAnchoredRight(normalWin);
+        } else if (ch.windows?.getCurrent) {
+          ch.windows.getCurrent((curWin) => {
+            try {
+              void ch.runtime?.lastError;
+            } catch {
+              // Ignore
+            }
+            launchAnchoredRight(curWin);
+          });
+        } else {
+          launchAnchoredRight(undefined);
+        }
+      });
+    } else if (ch.windows.getCurrent) {
+      ch.windows.getCurrent((curWin) => {
+        try {
+          void ch.runtime?.lastError;
+        } catch {
+          // Ignore
+        }
+        launchAnchoredRight(curWin);
+      });
+    } else {
+      launchAnchoredRight(undefined);
     }
   } catch {
     // Ignore invalidated context
@@ -825,24 +1046,6 @@ function patchExtensionFetch(): void {
   };
 }
 
-function installPopupFilePickerGuard(): void {
-  if (!isChromeExtensionToolbarPopup()) return;
-  // In Chrome's toolbar popup, native OS file dialogs close the popup before onChange fires.
-  // Opening the exact same UI in a persistent extension window keeps file uploads working 100%.
-  document.addEventListener(
-    'click',
-    (ev) => {
-      const target = ev.target as HTMLElement | null;
-      if (target instanceof HTMLInputElement && target.type === 'file') {
-        ev.preventDefault();
-        ev.stopPropagation();
-        openPersistentExtensionWindow();
-      }
-    },
-    true
-  );
-}
-
 export function initExtensionRuntimeSync(): boolean {
   if (runtimeInitialized || !isChromeExtension()) return false;
   runtimeInitialized = true;
@@ -851,7 +1054,10 @@ export function initExtensionRuntimeSync(): boolean {
     resolvedApiBase = window.__SLOT_MASTER_API_BASE__.replace(/\/+$/, '');
   }
 
-  // Apply standard 460px popup frame ONLY in Chrome's toolbar popup
+  // Always tag ext-mode so Chrome extension views stay rock-solid with zero typing/hover shift
+  document.documentElement.classList.add('ext-mode');
+
+  // Apply standard 460px popup frame ONLY if explicitly rendered as a narrow toolbar popup
   if (isChromeExtensionToolbarPopup()) {
     document.documentElement.classList.add('ext-popup-mode');
   } else {
@@ -860,9 +1066,6 @@ export function initExtensionRuntimeSync(): boolean {
 
   // Patch relative /api/* fetches immediately (0ms synchronous)
   patchExtensionFetch();
-
-  // Protect file uploads from Chrome's ephemeral toolbar popup focus-loss bug
-  installPopupFilePickerGuard();
 
   // Only need async preset hydration on very first install when localStorage is empty
   try {

@@ -109,6 +109,7 @@ interface RunConsoleProps {
   onPauseResumeProfile: (profileId: string) => void;
   onStopProfile: (profileId: string) => void;
   onDownloadSlip: (profile: ProfileSettings) => void;
+  onPrintSlip?: (profile: ProfileSettings) => void;
   onShareSlip: (profile: ProfileSettings) => void;
   onAddProfile: () => void;
   onSimulateServerUpdate: () => void;
@@ -340,6 +341,7 @@ export function RunConsole({
   onPauseResumeProfile,
   onStopProfile,
   onDownloadSlip,
+  onPrintSlip,
   onShareSlip,
   onAddProfile,
   onSimulateServerUpdate,
@@ -1523,19 +1525,11 @@ export function RunConsole({
             return (
               <motion.div
                 key={p.id}
-                layout
-                initial={{opacity: 0, y: 18, scale: 0.965}}
-                animate={{opacity: 1, y: 0, scale: 1}}
-                exit={{opacity: 0, y: -10, scale: 0.96}}
+                initial={{opacity: 0}}
+                animate={{opacity: 1}}
+                exit={{opacity: 0}}
                 onClick={() => onSelectProfile(p.id)}
-                whileHover={{y: -3}}
-                whileTap={{scale: 0.99}}
-                transition={{
-                  opacity: {duration: 0.28, delay: Math.min(cardIndex * 0.05, 0.3), ease: [0.22, 1, 0.36, 1]},
-                  y: {type: 'spring', stiffness: 360, damping: 28, delay: Math.min(cardIndex * 0.05, 0.3)},
-                  scale: {type: 'spring', stiffness: 380, damping: 28, delay: Math.min(cardIndex * 0.05, 0.3)},
-                  layout: {duration: 0.28, ease: [0.22, 1, 0.36, 1]},
-                }}
+                transition={{duration: 0.16, ease: 'easeOut'}}
                 className={`profile-card-elevate relative overflow-hidden rounded-xl border p-3.5 pb-4 cursor-pointer flex flex-col gap-3 ${cardHighlightClass} ${
                   isActiveView
                     ? isPaymentConfirmed
@@ -2281,7 +2275,7 @@ export function RunConsole({
                       {p.lastConfirmed.paymentProvider.toUpperCase()}
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => onDownloadSlip(p)}
@@ -2291,21 +2285,32 @@ export function RunConsole({
                             : `${p.label} পেমেন্ট স্লিপ ডাউনলোড`
                         }
                         aria-label={`Download Payment Slip for ${p.label}`}
-                        className="flex-1 inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-3 text-xs font-bold text-white dark:text-slate-950 shadow-xs shadow-emerald-600/20 transition-all active:scale-[0.98] cursor-pointer whitespace-nowrap"
+                        className="flex-1 inline-flex h-8 items-center justify-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 px-2.5 text-[11px] font-bold text-white dark:text-slate-950 shadow-xs shadow-emerald-600/20 transition-all active:scale-[0.98] cursor-pointer whitespace-nowrap"
                       >
                         <Download className="h-3.5 w-3.5 shrink-0" />
-                        <span>
-                          {lang === 'en' ? 'Download Payment Slip' : 'পেমেন্ট স্লিপ ডাউনলোড'}
-                        </span>
+                        <span>{lang === 'en' ? 'Download' : 'ডাউনলোড'}</span>
                       </button>
+                      {onPrintSlip && (
+                        <button
+                          type="button"
+                          onClick={() => onPrintSlip(p)}
+                          title={lang === 'en' ? 'Print Payment Slip' : 'পেমেন্ট স্লিপ প্রিন্ট'}
+                          aria-label={`Print Payment Slip for ${p.label}`}
+                          className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-emerald-500/40 bg-white/90 dark:bg-[#0D1624] hover:bg-emerald-100 dark:hover:bg-emerald-900/40 px-2.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer transition-colors shrink-0"
+                        >
+                          <Printer className="h-3.5 w-3.5 shrink-0" />
+                          <span>{lang === 'en' ? 'Print' : 'প্রিন্ট'}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onShareSlip(p)}
                         title={lang === 'en' ? 'Share Payment Slip' : 'পেমেন্ট স্লিপ শেয়ার'}
                         aria-label={`Share Payment Slip for ${p.label}`}
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-500/35 bg-white/90 dark:bg-[#0D1624] hover:bg-emerald-100 dark:hover:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 cursor-pointer transition-colors shrink-0"
+                        className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-emerald-500/40 bg-white/90 dark:bg-[#0D1624] hover:bg-emerald-100 dark:hover:bg-emerald-900/40 px-2.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer transition-colors shrink-0"
                       >
-                        <Share2 className="h-3.5 w-3.5" />
+                        <Share2 className="h-3.5 w-3.5 shrink-0" />
+                        <span>{lang === 'en' ? 'Share' : 'শেয়ার'}</span>
                       </button>
                     </div>
                   </div>

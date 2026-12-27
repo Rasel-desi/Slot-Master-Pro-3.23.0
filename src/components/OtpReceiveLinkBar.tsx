@@ -1,7 +1,7 @@
 import {Check, Copy, HelpCircle, Link2, Send} from 'lucide-react';
 import {useState} from 'react';
 import type {AndroidOtpEvent, Language} from '../types';
-import {getPublicOrigin} from '../utils/extRuntime';
+import {getPublicOrigin, requestExtPollOtpNow} from '../utils/extRuntime';
 
 interface OtpReceiveLinkBarProps {
   lang: Language;
@@ -58,7 +58,7 @@ export function OtpReceiveLinkBar({
     setTestResult(null);
     const sampleOtp = String(Math.floor(100000 + Math.random() * 900000));
     try {
-      const res = await fetch(`/api/otp/receive/${encodeURIComponent(cleanCode)}`, {
+      const res = await fetch(webhookUrl, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -68,6 +68,7 @@ export function OtpReceiveLinkBar({
       });
       const data = (await res.json()) as {ok?: boolean; otpCode?: string; error?: string};
       if (res.ok && data.ok) {
+        requestExtPollOtpNow();
         setTestResult({
           ok: true,
           text:
