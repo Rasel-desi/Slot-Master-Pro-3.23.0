@@ -1838,9 +1838,47 @@ function renderProfileList() {
     const actions = document.createElement('div');
     actions.className = 'btn-group wrap';
 
+    const btnFillLogin = document.createElement('button');
+    btnFillLogin.type = 'button';
+    btnFillLogin.className = 'chip chip-emerald';
+    btnFillLogin.textContent = lang === 'en' ? '1-Click Login' : 'লগইন ফিলাপ';
+    btnFillLogin.title = lang === 'en'
+      ? 'Switch to this account and auto-fill mobile & password into the login fields'
+      : 'এই একাউন্ট সিলেক্ট করে মোবাইল ও পাসওয়ার্ড লগইন ফিল্ডে অটো ফিলাপ করুন';
+    btnFillLogin.addEventListener('click', async () => {
+      activeProfileId = p.id;
+      await chrome.storage.local.set({ activeProfileId: p.id, activeProfile: p });
+      renderProfileDropdown();
+      renderProfileList();
+      if (p.androidPairingCode) await applyPairingCode(p.androidPairingCode, true);
+      await sendMsg({ type: 'SYNC_PROFILE_TO_TABS', profile: p });
+      const resp = await sendMsg({
+        type: 'FILL_PROFILE_ACTIVE_TAB',
+        profile: p,
+        overwriteLogin: true,
+      });
+      if (resp && resp.ok) {
+        beep(1);
+        const detail = resp.missingPassword
+          ? (lang === 'en'
+              ? \`\${p.label}: mobile filled (add password in Edit).\`
+              : \`\${p.label}: মোবাইল ফিলাপ হয়েছে (পাসওয়ার্ড এডিট করে সেভ করুন)।\`)
+          : (lang === 'en'
+              ? \`\${p.label}: mobile & password auto-filled on login form.\`
+              : \`\${p.label}: মোবাইল ও পাসওয়ার্ড লগইন ফিল্ডে ফিলাপ হয়েছে।\`);
+        await appendLog(detail);
+      } else {
+        await appendLog(
+          lang === 'en'
+            ? \`Selected \${p.label}. Open IVAC login tab to auto-fill.\`
+            : \`\${p.label} সিলেক্ট হয়েছে। অটো ফিলাপের জন্য IVAC লগইন ট্যাব খুলুন।\`
+        );
+      }
+    });
+
     const btnUse = document.createElement('button');
     btnUse.type = 'button';
-    btnUse.className = 'chip chip-emerald';
+    btnUse.className = 'chip';
     btnUse.textContent = lang === 'en' ? 'Use' : 'সিলেক্ট';
     btnUse.addEventListener('click', async () => {
       activeProfileId = p.id;
@@ -1893,7 +1931,7 @@ function renderProfileList() {
       renderProfileList();
     });
 
-    actions.append(btnUse, btnEdit, btnClone, btnDel);
+    actions.append(btnFillLogin, btnUse, btnEdit, btnClone, btnDel);
     card.append(titleRow, sub, actions);
     wrap.appendChild(card);
   });
@@ -1903,6 +1941,7 @@ async function persistProfiles() {
   const act = getActiveProfile();
   await chrome.storage.local.set({
     savedProfiles: profiles,
+    profiles: profiles,
     activeProfileId: act?.id || '',
     activeProfile: act || null,
   });
@@ -4123,13 +4162,17 @@ async function fillPinOnActiveTab(account, pin, expiry, cvv) {
   }
 }
 
-async function fillProfileOnActiveTab(profile) {
+async function fillProfileOnActiveTab(profile, overwriteLogin) {
   try {
     const tab = await findTargetWebTab(true);
     if (!tab?.id || !isInjectableUrl(tab.url)) {
       return { ok: false, error: 'Open payment.ivacbd.com tab first' };
     }
-    return await sendToTabWithAutoInject(tab.id, { type: 'EXT_FILL_PROFILE', profile });
+    return await sendToTabWithAutoInject(tab.id, {
+      type: 'EXT_FILL_PROFILE',
+      profile,
+      overwriteLogin: Boolean(overwriteLogin),
+    });
   } catch (err) {
     return { ok: false, error: err?.message || 'Cannot access tab' };
   }
@@ -4718,15 +4761,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'START_ASSISTANT') {
     return runMessageAsync(async () => {
       const prev = await chrome.storage.local.get(['ivacState', 'activeProfileId']);
-      const alreadyRunningSame =
-        prev.ivacState === 'running' &&
-        (!msg.profileId || prev.activeProfileId === msg.profileId);
-
       const updates = {
         appEnabled: true,
         ivacState: 'running',
-        stageLabel: 'Running · Checking slots',
+        stageLabel: 'Running · Starting automation',
         autoOtpSync: true,
+        autoAdvanceSteps: true,
+        autoFillOnLoad: true,
       };
       if (msg.profileId) updates.activeProfileId = msg.profileId;
       if (msg.profile) updates.activeProfile = msg.profile;
@@ -4736,14 +4777,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       await chrome.storage.local.set(updates);
       updateBadge('running');
       startFastPoll();
-      if (alreadyRunningSame) {
-        return { ok: true, portalTabs: 0, alreadyRunning: true };
-      }
       const portalTabs = await broadcastToPortalTabs({
         type: 'EXT_STATE_CHANGED',
         state: 'running',
         profile: msg.profile || null,
         appEnabled: true,
+        forceAutoSignIn: true,
+        alreadyRunning: prev.ivacState === 'running' && (!msg.profileId || prev.activeProfileId === msg.profileId),
       });
       return { ok: true, portalTabs };
     }, sendResponse);
@@ -4922,7 +4962,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === 'FILL_PROFILE_ACTIVE_TAB') {
-    return runMessageAsync(() => fillProfileOnActiveTab(msg.profile), sendResponse);
+    return runMessageAsync(
+      () => fillProfileOnActiveTab(msg.profile, Boolean(msg.overwriteLogin)),
+      sendResponse
+    );
   }
 
   if (msg.type === 'ATTACH_PDF_ACTIVE_TAB') {
@@ -5610,10 +5653,21 @@ export function getExtensionContentJs(): string {
   let lastPdfAttachedAt = 0;
   let lastModalDismissAt = 0;
   let lastConfirmModalAt = 0;
+  let autoSignInAttemptedAt = 0;
+  let autoSignInClickCount = 0;
   let lastWebfileRetryAt = 0;
   let webfileRetryCount = 0;
   let lastSelectedSlotSig = '';
   let lastCalendarNavAt = 0;
+  let calendarNavCount = 0;
+  let exhaustedDates = new Map();
+  let activeHuntedDateIso = '';
+  let activeHuntedDateClickedAt = 0;
+  let activeDateContinueClickedAt = 0;
+  let activeDateContinueClickCount = 0;
+  let activeDateToastBaseline = '';
+  let activeDateCycleCount = 0;
+  let lastDateHuntStepAt = 0;
   let lastOtpWakePingAt = 0;
   let lastNoPdfHintAt = 0;
   let captchaPaused = false;
@@ -5654,6 +5708,12 @@ export function getExtensionContentJs(): string {
   let hudRefs = null;
   let hudHost = null;
   let hudFlashTimer = null;
+  let loginBarHost = null;
+  let loginBarSig = '';
+  let loginBarAnchor = null;
+  let loginBarFlashId = '';
+  let loginBarFlashTimer = null;
+  let uiLang = 'bn';
   let observer = null;
   let liveAutomationRules = null;
   let lastServerUpdateHealAt = 0;
@@ -5700,6 +5760,7 @@ export function getExtensionContentJs(): string {
         observer = null;
       }
     } catch (_e) {}
+    removeInlineLoginAccountBar();
     if (hudRefs?.status) hudRefs.status.textContent = 'RELOAD TAB';
     if (hudRefs?.dot) hudRefs.dot.style.background = '#f59e0b';
     setHudHint('Extension updated — reload this tab (F5)');
@@ -6440,7 +6501,7 @@ export function getExtensionContentJs(): string {
       const cy = Math.min(Math.max(rect.top + rect.height / 2, 1), window.innerHeight - 1);
       const hit = document.elementFromPoint(cx, cy);
       if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return false;
-      if (hit.closest('#slot-master-pro-hud')) return false;
+      if (hit.closest('#slot-master-pro-hud') || hit.closest('#slot-master-pro-login-bar')) return false;
       const hitModal = hit.closest('[role="dialog"], [aria-modal="true"], .modal, [class*="modal" i], [class*="overlay" i], [class*="backdrop" i]');
       if (hitModal) return true;
       const st = window.getComputedStyle(hit);
@@ -6490,7 +6551,7 @@ export function getExtensionContentJs(): string {
       )
     ).filter((el) => {
       if (!isVisible(el)) return false;
-      if (el.closest('#slot-master-pro-hud')) return false;
+      if (el.closest('#slot-master-pro-hud') || el.closest('#slot-master-pro-login-bar')) return false;
       if (el.hasAttribute('download')) return false;
       if (el.querySelector('input[type="file"]')) return false;
       const href = String(el.getAttribute('href') || '').toLowerCase();
@@ -7456,7 +7517,7 @@ export function getExtensionContentJs(): string {
     // 2. All visible text/email/tel/password/date inputs matched by attribute OR ancestor label text
     const inputs = Array.from(
       document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="file"])')
-    ).filter((el) => isVisible(el) && !el.closest('#slot-master-pro-hud'));
+    ).filter((el) => isVisible(el) && !el.closest('#slot-master-pro-hud') && !el.closest('#slot-master-pro-login-bar'));
 
     const extraBgdrs = Array.isArray(profile.additionalBgdrNos) ? profile.additionalBgdrNos : [];
     let extraBgdrCursor = 0;
@@ -7683,18 +7744,29 @@ export function getExtensionContentJs(): string {
   }
 
   function normalizeModalBtnText(el) {
-    return String(el?.innerText || el?.textContent || el?.value || el?.getAttribute?.('aria-label') || '')
-      .replace(/[→➜➔⟶▶►»›•·]+/g, ' ')
+    if (!el) return '';
+    let raw = '';
+    try {
+      // Clone without nested SVG/title nodes so arrow icons never corrupt "Confirm" text matching
+      const clone = el.cloneNode(true);
+      clone.querySelectorAll?.('svg, title, desc').forEach((n) => n.remove());
+      raw = clone.innerText || clone.textContent || '';
+    } catch (_e) {
+      raw = el.innerText || el.textContent || '';
+    }
+    raw = String(raw || el.value || el.getAttribute?.('aria-label') || '')
+      .replace(/(?:->|=>|[→➜➔⟶▶►»›•·]+)/g, ' ')
       .replace(/\\s+/g, ' ')
       .trim()
       .toLowerCase();
+    return raw;
   }
 
   function isConfirmModalActionButton(el) {
     if (!el || el.closest?.('#slot-master-pro-hud')) return false;
     if (!isVisible(el) || el.disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
     const t = normalizeModalBtnText(el);
-    if (!t || t.length > 36) return false;
+    if (!t || t.length > 42) return false;
     // Never click background page actions or cancel/close/download buttons
     if (
       t.includes('mission') ||
@@ -7705,33 +7777,44 @@ export function getExtensionContentJs(): string {
       t.includes('back') ||
       t.includes('download') ||
       t.includes('delete') ||
-      t.includes('remove')
+      t.includes('remove') ||
+      t.includes('upload') ||
+      t.includes('browse') ||
+      t.includes('choose')
     ) {
       return false;
     }
-    return (
+    if (
       t === 'confirm' ||
+      t === 'confirm now' ||
       t === 'confirm to continue' ||
       t === 'confirm & continue' ||
       t === 'confirm and continue' ||
       t === 'confirm & proceed' ||
       t === 'confirm and proceed' ||
       t === 'yes, confirm' ||
+      t === 'yes confirm' ||
       t === 'continue' ||
-      t === 'proceed'
-    );
+      t === 'proceed' ||
+      t === 'ok'
+    ) {
+      return true;
+    }
+    return /^confirm\\b/.test(t) && t.length <= 28;
   }
 
   function handleIvacConfirmContinueModal() {
     if (!isIvacSite || !isTopFrame || !appEnabled) return false;
     if (!(autoAdvanceSteps || autoFillOnLoad || currentState === 'running')) return false;
-    if (Date.now() - lastConfirmModalAt < 750) return false;
+    if (Date.now() - lastConfirmModalAt < 450) return false;
 
     const matchModalText = (txt) =>
       txt.includes('confirm to continue') ||
       txt.includes('proceed to uploading your web files') ||
       txt.includes('proceed to uploading your webfile') ||
-      txt.includes('confirm to proceed');
+      txt.includes('proceed to upload') ||
+      txt.includes('confirm to proceed') ||
+      (txt.includes('uploading your web') && txt.includes('confirm'));
 
     const bodyTextLower = String(document.body?.innerText || '')
       .replace(/\\s+/g, ' ')
@@ -7740,30 +7823,42 @@ export function getExtensionContentJs(): string {
     if (!matchModalText(bodyTextLower)) return false;
 
     const clickableSelector =
-      'button, [role="button"], a, input[type="submit"], input[type="button"], div[class*="cursor-pointer"], div[class*="bg-orange"], div[class*="rounded-full"]';
+      'button, [role="button"], a, input[type="submit"], input[type="button"], div[class*="cursor-pointer"], div[class*="bg-orange"], div[class*="bg-primary"], span[class*="cursor-pointer"]';
+
+    const scoreBtn = (btn) => {
+      const t = normalizeModalBtnText(btn);
+      const st = window.getComputedStyle(btn);
+      const bg = String(st.backgroundColor || '');
+      const hasVividBg = bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'rgb(255, 255, 255)';
+      return (
+        (t === 'confirm' ? 20 : t.startsWith('confirm') ? 14 : 6) +
+        (btn.tagName === 'BUTTON' ? 8 : 0) +
+        (hasVividBg ? 6 : 0)
+      );
+    };
 
     const findBestBtnInScope = (scope) => {
       const rawBtns = Array.from(scope.querySelectorAll(clickableSelector)).filter((b) => {
         if (!isConfirmModalActionButton(b)) return false;
         const tag = String(b.tagName || '').toLowerCase();
-        if (tag === 'div') {
-          // Only accept a div if it doesn't contain a real button inside it and looks clickable
+        if (tag === 'div' || tag === 'span') {
           if (b.querySelector('button, [role="button"], a')) return false;
           const st = window.getComputedStyle(b);
-          if (st.cursor !== 'pointer') return false;
+          const bg = String(st.backgroundColor || '');
+          const isStyledCta =
+            st.cursor === 'pointer' ||
+            (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'rgb(255, 255, 255)');
+          if (!isStyledCta) return false;
         }
         return true;
       });
       if (rawBtns.length === 0) return null;
-      // Prefer exact "confirm" button, then real <button>, then topmost/last in DOM (React portals)
       rawBtns.sort((a, b) => {
-        const ta = normalizeModalBtnText(a);
-        const tb = normalizeModalBtnText(b);
-        const sa = (ta === 'confirm' ? 10 : 0) + (a.tagName === 'BUTTON' ? 5 : 0);
-        const sb = (tb === 'confirm' ? 10 : 0) + (b.tagName === 'BUTTON' ? 5 : 0);
+        const sb = scoreBtn(b);
+        const sa = scoreBtn(a);
         if (sb !== sa) return sb - sa;
-        const za = getEffectiveZIndex(a);
         const zb = getEffectiveZIndex(b);
+        const za = getEffectiveZIndex(a);
         if (zb !== za) return zb - za;
         const pos = a.compareDocumentPosition(b);
         return pos & Node.DOCUMENT_POSITION_FOLLOWING ? 1 : -1;
@@ -7771,16 +7866,16 @@ export function getExtensionContentJs(): string {
       return rawBtns[0];
     };
 
-    // Tier 1: Find the innermost high-z modal card that contains BOTH the modal text AND a valid Confirm button
+    // Tier 1: Find the innermost high-z modal card (or inline tab card) containing BOTH modal text AND a valid Confirm button
     let targetBtn = null;
     const modalCandidates = [];
     const containers = queryAllDeep(
-      '[role="dialog"], [aria-modal="true"], dialog[open], .modal, [class*="modal" i], [class*="dialog" i], [class*="popup" i], div[class*="fixed"], div[class*="z-50"], div[class*="rounded"]'
+      '[role="dialog"], [aria-modal="true"], dialog[open], .modal, [class*="modal" i], [class*="dialog" i], [class*="popup" i], [class*="card" i], div[class*="fixed"], div[class*="z-50"], div[class*="rounded"], section, form'
     );
     for (const el of containers) {
       if (!isVisible(el) || el.closest?.('#slot-master-pro-hud')) continue;
       const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-      if (!txt || txt.length > 900 || !matchModalText(txt)) continue;
+      if (!txt || txt.length > 1200 || !matchModalText(txt)) continue;
       const btn = findBestBtnInScope(el);
       if (!btn) continue;
       const rect = el.getBoundingClientRect();
@@ -7793,7 +7888,6 @@ export function getExtensionContentJs(): string {
     }
 
     if (modalCandidates.length > 0) {
-      // Keep innermost containers that have a valid button, then sort by highest z-index and smallest card area
       const deduped = modalCandidates.filter(
         (c) => !modalCandidates.some((o) => o !== c && c.el.contains(o.el))
       );
@@ -7808,21 +7902,18 @@ export function getExtensionContentJs(): string {
     if (!targetBtn) {
       const allBtns = queryAllDeep(clickableSelector).filter((b) => {
         if (!isConfirmModalActionButton(b)) return false;
-        if (b.tagName === 'DIV') {
+        if (b.tagName === 'DIV' || b.tagName === 'SPAN') {
           if (b.querySelector('button, [role="button"], a')) return false;
-          if (window.getComputedStyle(b).cursor !== 'pointer') return false;
         }
         return true;
       });
       if (allBtns.length > 0) {
         allBtns.sort((a, b) => {
-          const za = getEffectiveZIndex(a);
           const zb = getEffectiveZIndex(b);
+          const za = getEffectiveZIndex(a);
           if (zb !== za) return zb - za;
-          const ta = normalizeModalBtnText(a);
-          const tb = normalizeModalBtnText(b);
-          const sa = (ta === 'confirm' ? 10 : 0) + (a.tagName === 'BUTTON' ? 5 : 0);
-          const sb = (tb === 'confirm' ? 10 : 0) + (b.tagName === 'BUTTON' ? 5 : 0);
+          const sb = scoreBtn(b);
+          const sa = scoreBtn(a);
           if (sb !== sa) return sb - sa;
           const pos = a.compareDocumentPosition(b);
           return pos & Node.DOCUMENT_POSITION_FOLLOWING ? 1 : -1;
@@ -7838,6 +7929,10 @@ export function getExtensionContentJs(): string {
     lastAdvanceSig = '';
     try {
       smartClickElement(clickTarget);
+      // If a child span inside an orange pill button was matched, click outer target too
+      if (clickTarget !== targetBtn) {
+        try { targetBtn.click(); } catch (_e2) {}
+      }
       flashHud('CONFIRMED');
       setHudHint('Auto-clicked "Confirm" to upload webfiles');
       reportLiveStep(
@@ -7846,8 +7941,8 @@ export function getExtensionContentJs(): string {
         '"Confirm to continue" পপআপে স্বয়ংক্রিয়ভাবে Confirm ক্লিক করা হয়েছে।',
         'success'
       );
-      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 380);
-      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 950);
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 300);
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 780);
       return true;
     } catch (_e) {
       return false;
@@ -8567,12 +8662,177 @@ export function getExtensionContentJs(): string {
     return '';
   }
 
+  function isAppointmentDatePage() {
+    if (!isIvacSite) return false;
+    const pathLower = String(location.pathname || '').toLowerCase();
+    if (/time-slot|appointment[-_]?date|select[-_]?date|booking[-_]?date|\\bslots?\\b/i.test(pathLower)) {
+      return true;
+    }
+    const bodyLower = String(document.body?.innerText || '').slice(0, 4000).toLowerCase();
+    return (
+      bodyLower.includes('select an appointment date') ||
+      bodyLower.includes('select appointment date') ||
+      bodyLower.includes('appointment time will be provided') ||
+      (bodyLower.includes('continue booking') && (bodyLower.includes('202') || bodyLower.includes('slot')))
+    );
+  }
+
+  function resetDateHunterState(clearExhausted) {
+    activeHuntedDateIso = '';
+    activeHuntedDateClickedAt = 0;
+    activeDateContinueClickedAt = 0;
+    activeDateContinueClickCount = 0;
+    activeDateToastBaseline = '';
+    lastSelectedSlotSig = '';
+    calendarNavCount = 0;
+    if (clearExhausted) {
+      exhaustedDates.clear();
+      activeDateCycleCount = 0;
+    }
+    for (const tid of continueBookingRetryTimers) clearTimeout(tid);
+    continueBookingRetryTimers = [];
+  }
+
+  function detectNoSlotErrorSignal() {
+    const noSlotRegex = /(no\\s+(?:available\\s+)?slots?|slots?\\s+(?:are\\s+|is\\s+)?(?:not\\s+available|full|booked|unavailable|closed|exhausted)|no\\s+appointment(?:s)?\\s+(?:found|available)|appointment\\s+not\\s+found|fully\\s+booked|all\\s+slots?\\s+(?:are\\s+)?(?:booked|full|taken)|sold\\s+out|quota\\s+(?:is\\s+)?full|capacity\\s+(?:is\\s+)?full|limit\\s+reached|date\\s+(?:is\\s+)?(?:full|not\\s+available|unavailable|closed)|(?:try|select|choose|pick)\\s+another\\s+date|different\\s+date|currently\\s+unavailable|not\\s+available\\s+for\\s+this\\s+date|please\\s+try\\s+again\\s+later|slot\\s+has\\s+expired|already\\s+booked)/i;
+    const ignoreRegex = /(payment\\s+invoice|will\\s+be\\s+provided\\s+in\\s+the|registered\\s+email\\s+address|cannot\\s+be\\s+changed\\s+after\\s+submission|total\\s+number\\s+of\\s+applicants)/i;
+
+    const selectors = '[role="alert"], [role="status"], [data-sonner-toast], [data-radix-toast-root], .toast, .Toastify__toast, .swal2-popup, .swal2-html-container, .ant-message, .ant-notification, .text-red-500, .text-red-600, .text-red-700, .text-rose-500, .text-rose-600, .text-rose-700, [class*="error" i], [class*="alert" i], [class*="danger" i], [class*="warning" i], p, div';
+    const nodes = Array.from(document.querySelectorAll(selectors));
+    for (const el of nodes) {
+      if (!el || el.closest('#slot-master-pro-hud')) continue;
+      if (el.children && el.children.length > 3) continue;
+      if (!isVisible(el)) continue;
+      const tag = String(el.tagName || '');
+      if (tag === 'DIV' || tag === 'P') {
+        const cls = String(el.className || '').toLowerCase();
+        const role = String(el.getAttribute('role') || '').toLowerCase();
+        const isAlertLike =
+          role === 'alert' ||
+          role === 'status' ||
+          el.hasAttribute('data-sonner-toast') ||
+          cls.includes('toast') ||
+          cls.includes('alert') ||
+          cls.includes('error') ||
+          cls.includes('danger') ||
+          cls.includes('red-') ||
+          cls.includes('rose-') ||
+          cls.includes('amber-') ||
+          cls.includes('orange-');
+        if (!isAlertLike) {
+          const quickTxt = String(el.innerText || el.textContent || '').trim();
+          if (quickTxt.length > 140 || !noSlotRegex.test(quickTxt)) continue;
+        }
+      }
+      const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (!txt || txt.length > 220) continue;
+      if (ignoreRegex.test(txt)) continue;
+      if (noSlotRegex.test(txt)) {
+        return txt.slice(0, 140);
+      }
+    }
+    return '';
+  }
+
+  function parseRgbColor(rawColor) {
+    const m = String(rawColor || '').match(/rgba?\\((\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)(?:\\s*,\\s*([\\d.]+))?\\)/i);
+    if (!m) return null;
+    return {
+      r: parseInt(m[1], 10),
+      g: parseInt(m[2], 10),
+      b: parseInt(m[3], 10),
+      a: m[4] === undefined ? 1 : parseFloat(m[4]),
+    };
+  }
+
+  function hasNonWhiteColoredBg(st) {
+    const rgb = parseRgbColor(st.backgroundColor);
+    if (!rgb || rgb.a < 0.15) return false;
+    // Exclude pure white / ultra-light gray hover tints
+    const isNearWhite = rgb.r >= 242 && rgb.g >= 242 && rgb.b >= 242;
+    return !isNearWhite;
+  }
+
+  function hasVisibleRingOrBorder(st) {
+    const sides = [
+      [parseFloat(st.borderTopWidth || '0'), st.borderTopColor],
+      [parseFloat(st.borderRightWidth || '0'), st.borderRightColor],
+      [parseFloat(st.borderBottomWidth || '0'), st.borderBottomColor],
+      [parseFloat(st.borderLeftWidth || '0'), st.borderLeftColor],
+    ];
+    for (const [w, c] of sides) {
+      if (w >= 0.7) {
+        const rgb = parseRgbColor(c);
+        if (rgb && rgb.a >= 0.2 && !(rgb.r >= 245 && rgb.g >= 245 && rgb.b >= 245)) {
+          return true;
+        }
+      }
+    }
+    const outlineW = parseFloat(st.outlineWidth || '0');
+    if (outlineW >= 0.7 && st.outlineStyle && st.outlineStyle !== 'none') {
+      const rgb = parseRgbColor(st.outlineColor);
+      if (rgb && rgb.a >= 0.2) return true;
+    }
+    // Tailwind ring-1 / ring-2 renders via box-shadow spread rather than CSS border
+    const bs = String(st.boxShadow || '');
+    if (bs && bs !== 'none' && /\\b0px\\s+0px\\s+0px\\s+[1-9]/.test(bs)) {
+      return true;
+    }
+    return false;
+  }
+
+  function isDarkOrCrispText(st) {
+    const rgb = parseRgbColor(st.color);
+    if (!rgb || rgb.a < 0.4) return false;
+    // Perceived luminance: disabled gray text on IVAC is ~#9CA3AF-#CBD5E1 (lum > 160)
+    const lum = 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b;
+    return lum < 140;
+  }
+
+  function isCalendarNavArrow(btn, direction) {
+    if (!btn || !isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+    if (btn.closest('#slot-master-pro-hud')) return false;
+    const label = String(btn.getAttribute('aria-label') || btn.getAttribute('title') || btn.innerText || btn.textContent || '')
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    if (direction === 'next') {
+      return label.includes('next') || label === '>' || label === '›' || label === '→' || label === '❯';
+    }
+    return label.includes('prev') || label === '<' || label === '‹' || label === '←' || label === '❮';
+  }
+
+  function findCalendarMonthNavButton(headerNode, direction) {
+    let container = headerNode?.parentElement || null;
+    for (let d = 0; d < 3 && container && container !== document.body; d++) {
+      const rect = container.getBoundingClientRect();
+      if (rect.height > 120) break;
+      const navBtns = Array.from(container.querySelectorAll('button, [role="button"], a')).filter((b) => {
+        if (!isVisible(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+        if (b.closest('#slot-master-pro-hud')) return false;
+        const br = b.getBoundingClientRect();
+        if (br.width < 12 || br.width > 80 || br.height < 12 || br.height > 80) return false;
+        const txt = String(b.innerText || b.textContent || '').trim();
+        return txt.length <= 2 || /next|prev|month|forward|back/i.test(String(b.getAttribute('aria-label') || b.getAttribute('title') || txt));
+      });
+      const explicit = navBtns.find((b) => isCalendarNavArrow(b, direction));
+      if (explicit) return explicit;
+      if (navBtns.length >= 2) {
+        const sorted = [...navBtns].sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+        return direction === 'next' ? sorted[sorted.length - 1] : sorted[0];
+      }
+      container = container.parentElement;
+    }
+    return null;
+  }
+
   function scanAppointmentCalendarDates() {
     const result = {
       hasCalendar: false,
       displayedSelectedIso: '',
       monthYear: null,
       nextMonthBtn: null,
+      prevMonthBtn: null,
       items: [],
     };
     if (!isIvacSite) return result;
@@ -8585,8 +8845,8 @@ export function getExtensionContentJs(): string {
       bodyLower.includes('appointment time will be provided');
 
     // Read any already-displayed selected date near "Select an Appointment Date" (e.g., "28-12-2026" or "2026-12-28")
-    const selMatchDmy = bodyText.match(/select\\s+an?\\s+appointment\\s+date[\\s\\S]{0,60}?(\\d{1,2}[-/]\\d{1,2}[-/]20\\d{2})/i);
-    const selMatchIso = bodyText.match(/select\\s+an?\\s+appointment\\s+date[\\s\\S]{0,60}?(20\\d{2}[-/]\\d{1,2}[-/]\\d{1,2})/i);
+    const selMatchDmy = bodyText.match(/select\\s+an?\\s+appointment\\s+date[\\s\\S]{0,80}?(\\d{1,2}[-/]\\d{1,2}[-/]20\\d{2})/i);
+    const selMatchIso = bodyText.match(/select\\s+an?\\s+appointment\\s+date[\\s\\S]{0,80}?(20\\d{2}[-/]\\d{1,2}[-/]\\d{1,2})/i);
     if (selMatchDmy) {
       result.displayedSelectedIso = normalizePreferredDateIso(selMatchDmy[1]);
     } else if (selMatchIso) {
@@ -8595,51 +8855,46 @@ export function getExtensionContentJs(): string {
 
     // Detect Month + Year header (e.g., "December 2026")
     let calendarRoot = null;
-    const headerNodes = Array.from(document.querySelectorAll('h1, h2, h3, h4, p, span, div, button')).filter(
-      (el) => isVisible(el) && !el.closest('#slot-master-pro-hud') && (!el.children || el.children.length <= 2)
+    const headerNodes = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, p, span, div, button')).filter(
+      (el) => isVisible(el) && !el.closest('#slot-master-pro-hud') && (!el.children || el.children.length <= 3)
     );
     for (const node of headerNodes) {
       const txt = String(node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();
-      if (txt.length < 7 || txt.length > 26) continue;
+      if (txt.length < 7 || txt.length > 30) continue;
       const parsed = parseMonthYearLabel(txt);
       if (parsed) {
         result.monthYear = parsed;
         result.hasCalendar = true;
         // Walk up to the calendar card containing this Month Year header and day cells
         let anc = node.parentElement;
-        for (let depth = 0; depth < 6 && anc && anc !== document.body; depth++) {
+        for (let depth = 0; depth < 7 && anc && anc !== document.body; depth++) {
           const t = String(anc.innerText || '');
-          if (t.includes('28') && (t.includes('1') || t.includes('15'))) {
+          if (/\\b28\\b/.test(t) && (/\\b15\\b/.test(t) || /\\b1\\b/.test(t))) {
             calendarRoot = anc;
             break;
           }
           anc = anc.parentElement;
         }
-        // Look for Next Month (>) button near the Month Year header
-        const headerBar = node.parentElement;
-        if (headerBar) {
-          const navBtns = Array.from(headerBar.querySelectorAll('button, [role="button"]')).filter(
-            (b) => isVisible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
-          );
-          if (navBtns.length >= 2) {
-            result.nextMonthBtn = navBtns[navBtns.length - 1];
-          } else {
-            const explicitNext = navBtns.find((b) => {
-              const l = String(b.getAttribute('aria-label') || b.innerText || '').toLowerCase();
-              return l.includes('next') || l === '>' || l === '›' || l === '→';
-            });
-            if (explicitNext) result.nextMonthBtn = explicitNext;
-          }
-        }
+        result.nextMonthBtn = findCalendarMonthNavButton(node, 'next');
+        result.prevMonthBtn = findCalendarMonthNavButton(node, 'prev');
         break;
       }
     }
 
-    const addedEls = new Set();
-    const pushDayItem = (el, isoDate, labelText, isSelected) => {
-      if (!el || addedEls.has(el)) return;
-      addedEls.add(el);
-      result.items.push({ el, isoDate, labelText, isSelected: Boolean(isSelected) });
+    const byIso = new Map();
+    const registerDayItem = (el, isoDate, labelText, isSelected, score) => {
+      if (!el || !isoDate) return;
+      const existing = byIso.get(isoDate);
+      if (existing) {
+        // Prefer the more clickable / styled element for the same date
+        if (score > existing.score) {
+          byIso.set(isoDate, { el, isoDate, labelText, isSelected: Boolean(isSelected || existing.isSelected), score });
+        } else if (isSelected && !existing.isSelected) {
+          existing.isSelected = true;
+        }
+        return;
+      }
+      byIso.set(isoDate, { el, isoDate, labelText, isSelected: Boolean(isSelected), score });
     };
 
     // 1. Custom React/Tailwind Calendar on appointment.ivacbd.com/appointment/time-slot
@@ -8653,71 +8908,118 @@ export function getExtensionContentJs(): string {
         const txt = String(el.innerText || el.textContent || '').trim();
         if (!/^(?:[1-9]|[12]\\d|3[01])$/.test(txt)) return false;
         const rect = el.getBoundingClientRect();
-        if (rect.width < 18 || rect.width > 76 || rect.height < 18 || rect.height > 76) return false;
+        if (rect.width < 16 || rect.width > 124 || rect.height < 16 || rect.height > 124) return false;
         const st = window.getComputedStyle(el);
         if (st.pointerEvents === 'none' || st.cursor === 'not-allowed') return false;
-        if (parseFloat(st.opacity || '1') < 0.55) return false;
+        if (parseFloat(st.opacity || '1') < 0.5) return false;
         const cls = String(el.className || '').toLowerCase();
-        if (cls.includes('disabled') || cls.includes('muted') || cls.includes('outside')) return false;
+        if (cls.includes('disabled') || cls.includes('muted') || cls.includes('outside') || cls.includes('line-through')) return false;
+        if (String(st.textDecorationLine || '').includes('line-through')) return false;
         return true;
       });
 
-      // Keep innermost day element (prefer button over inner span)
-      const dayEls = rawCells.filter((el) => {
-        if (el.tagName !== 'BUTTON' && el.parentElement && rawCells.includes(el.parentElement) && el.parentElement.tagName === 'BUTTON') {
-          return false;
-        }
-        return true;
-      });
-
-      // Inspect visual availability cues: on IVAC's calendar, available days are either enabled <button>s
-      // OR have a circular border / solid orange background / cursor:pointer, whereas unavailable days are plain gray text.
-      const styledDays = dayEls.map((el) => {
+      // Inspect visual availability cues across the element AND its direct inner child circle / outer button wrapper
+      const styledDays = rawCells.map((el) => {
         const st = window.getComputedStyle(el);
-        const bg = String(st.backgroundColor || '');
+        const child = el.children && el.children.length === 1 ? el.children[0] : null;
+        const cst = child ? window.getComputedStyle(child) : null;
+        const parentBtn = el.parentElement && (el.parentElement.tagName === 'BUTTON' || el.parentElement.getAttribute('role') === 'button')
+          ? el.parentElement
+          : null;
+        const pst = parentBtn ? window.getComputedStyle(parentBtn) : null;
+
         const hasColoredBg =
-          Boolean(bg) &&
-          bg !== 'transparent' &&
-          bg !== 'rgba(0, 0, 0, 0)' &&
-          bg !== 'rgb(255, 255, 255)' &&
-          bg !== 'rgba(255, 255, 255, 1)';
-        const bw = parseFloat(st.borderTopWidth || '0') || parseFloat(st.borderWidth || '0') || 0;
-        const bc = String(st.borderTopColor || st.borderColor || '');
-        const hasVisibleBorder = bw >= 0.8 && bc !== 'transparent' && bc !== 'rgba(0, 0, 0, 0)';
-        const isButton = el.tagName === 'BUTTON' || el.getAttribute('role') === 'button';
-        const isPointer = st.cursor === 'pointer';
+          hasNonWhiteColoredBg(st) ||
+          (cst ? hasNonWhiteColoredBg(cst) : false) ||
+          (pst ? hasNonWhiteColoredBg(pst) : false);
+        const hasVisibleBorder =
+          hasVisibleRingOrBorder(st) ||
+          (cst ? hasVisibleRingOrBorder(cst) : false) ||
+          (pst ? hasVisibleRingOrBorder(pst) : false);
+        const isDarkText =
+          isDarkOrCrispText(st) ||
+          (cst ? isDarkOrCrispText(cst) : false);
+
+        const isButton = el.tagName === 'BUTTON' || el.getAttribute('role') === 'button' || Boolean(parentBtn);
+        const clickTarget = parentBtn || el;
+        const isPointer = st.cursor === 'pointer' || (pst ? pst.cursor === 'pointer' : false) || (cst ? cst.cursor === 'pointer' : false);
+        const cls = \`\${String(el.className || '')} \${child ? String(child.className || '') : ''} \${parentBtn ? String(parentBtn.className || '') : ''}\`.toLowerCase();
+
+        // Check for orange/emerald selected fill specifically (like IVAC solid orange "28")
+        const checkSelectedFill = (styleObj) => {
+          const rgb = parseRgbColor(styleObj?.backgroundColor);
+          if (!rgb || rgb.a < 0.45) return false;
+          // Vivid colored button fill (e.g. orange rgb(249,115,22) or emerald rgb(16,185,129))
+          const sat = Math.max(rgb.r, rgb.g, rgb.b) - Math.min(rgb.r, rgb.g, rgb.b);
+          return sat >= 45;
+        };
+        const isVividSelected =
+          checkSelectedFill(st) ||
+          (cst ? checkSelectedFill(cst) : false) ||
+          (pst ? checkSelectedFill(pst) : false);
         const isSelected =
-          hasColoredBg ||
+          isVividSelected ||
           el.getAttribute('aria-selected') === 'true' ||
           el.getAttribute('aria-pressed') === 'true' ||
-          String(el.className || '').toLowerCase().includes('selected') ||
-          String(el.className || '').toLowerCase().includes('active');
-        return { el, hasColoredBg, hasVisibleBorder, isButton, isPointer, isSelected };
+          (parentBtn && (parentBtn.getAttribute('aria-selected') === 'true' || parentBtn.getAttribute('aria-pressed') === 'true')) ||
+          cls.includes('selected') ||
+          cls.includes('bg-orange') ||
+          cls.includes('bg-primary');
+
+        // Detect disabled gray numbers even when wrapped in un-disabled button
+        const looksAvailableClass =
+          cls.includes('border-') ||
+          cls.includes('ring-') ||
+          cls.includes('rounded-full') ||
+          cls.includes('available') ||
+          cls.includes('cursor-pointer');
+
+        const score =
+          (clickTarget.tagName === 'BUTTON' ? 20 : 0) +
+          (hasColoredBg ? 10 : 0) +
+          (hasVisibleBorder ? 8 : 0) +
+          (isPointer ? 4 : 0) +
+          (isDarkText ? 3 : 0);
+
+        return {
+          el: clickTarget,
+          hasColoredBg,
+          hasVisibleBorder,
+          isVividSelected,
+          isDarkText,
+          isButton,
+          isPointer,
+          isSelected,
+          looksAvailableClass,
+          score,
+        };
       });
 
       const anyHighlightedOrBordered = styledDays.some((d) => d.hasColoredBg || d.hasVisibleBorder);
-      const allAreButtons = styledDays.length > 0 && styledDays.every((d) => d.isButton);
+      const borderedOrColoredCount = styledDays.filter((d) => d.hasColoredBg || d.hasVisibleBorder).length;
 
       for (const d of styledDays) {
-        // If calendar distinguishes available days with circles/colors (like Screenshot 1: 28 orange, 29/30/31 circled),
-        // filter out plain unbordered gray text cells that aren't disabled buttons.
-        if (anyHighlightedOrBordered && !(d.hasColoredBg || d.hasVisibleBorder)) {
-          if (!allAreButtons) continue;
-          // Even if buttons, if >15 days are enabled simultaneously without border while a few have circular borders, skip unbordered ones
-          if (styledDays.length > 10) continue;
+        if (anyHighlightedOrBordered) {
+          // On IVAC's calendar (Screenshot 1): 28 is solid orange, 29/30/31 have circular ring/border, past days are plain gray text.
+          if (!(d.hasColoredBg || d.hasVisibleBorder)) {
+            // Also keep crisp dark clickable buttons when very few cells are bordered (e.g., only today is highlighted)
+            const keepDarkClickable = borderedOrColoredCount <= 1 && d.isButton && d.isDarkText && d.isPointer;
+            if (!keepDarkClickable) continue;
+          }
+        } else {
+          if (!d.isButton && !d.isPointer && !d.isDarkText && !d.looksAvailableClass) continue;
         }
-        if (!d.isButton && !d.isPointer && !d.hasColoredBg && !d.hasVisibleBorder) continue;
 
         const dayNum = parseInt(String(d.el.innerText || d.el.textContent || '').trim(), 10);
         if (!dayNum || dayNum < 1 || dayNum > 31) continue;
         const isoDate = \`\${result.monthYear.year}-\${String(result.monthYear.month).padStart(2, '0')}-\${String(dayNum).padStart(2, '0')}\`;
         const selected = d.isSelected || (result.displayedSelectedIso && result.displayedSelectedIso === isoDate);
-        pushDayItem(d.el, isoDate, isoDate, selected);
+        registerDayItem(d.el, isoDate, isoDate, selected, d.score);
       }
     }
 
     // 2. Traditional <select> / library datepickers fallback
-    if (result.items.length === 0 && (isDatePage || document.querySelector('select[name*="date" i], select[id*="date" i], [data-date], .rdp-day, .flatpickr-day, .react-datepicker__day'))) {
+    if (byIso.size === 0 && (isDatePage || document.querySelector('select[name*="date" i], select[id*="date" i], [data-date], .rdp-day, .flatpickr-day, .react-datepicker__day'))) {
       const legacyControls = Array.from(
         document.querySelectorAll(
           'select[name*="date" i] option, select[id*="date" i] option, button[data-date], td[data-date], button[name="day"]:not([disabled]), .rdp-day:not([disabled]), [role="gridcell"] button:not([disabled]), .flatpickr-day:not(.flatpickr-disabled), .react-datepicker__day:not(.react-datepicker__day--disabled), .datepicker-days td.day:not(.disabled), .ant-picker-cell:not(.ant-picker-cell-disabled), [data-available="true"]'
@@ -8734,92 +9036,43 @@ export function getExtensionContentJs(): string {
           el.getAttribute('aria-selected') === 'true' ||
           el.classList.contains('selected') ||
           el.classList.contains('active');
-        pushDayItem(el, isoGuess, text, isSel);
+        registerDayItem(el, isoGuess, text, isSel, el.tagName === 'BUTTON' ? 20 : 10);
       }
     }
+
+    result.items = Array.from(byIso.values())
+      .map(({ el, isoDate, labelText, isSelected }) => ({ el, isoDate, labelText, isSelected }))
+      .sort((a, b) => String(a.isoDate).localeCompare(String(b.isoDate)));
 
     return result;
   }
 
-  function checkForAvailableSlots(profile) {
+  function buildPrioritizedDateCandidates(calItems, profile) {
     const preferredRaw = Array.isArray(profile?.preferredDates) ? profile.preferredDates : [];
     const preferredIso = preferredRaw.map((d) => normalizePreferredDateIso(d)).filter(Boolean);
-    const cal = scanAppointmentCalendarDates();
+    const ordered = [];
+    const seen = new Set();
 
-    if (cal.items.length > 0) {
-      let chosen = null;
-      if (preferredIso.length > 0) {
-        for (const pref of preferredIso) {
-          const exact = cal.items.find(
-            (it) => it.isoDate === pref || it.labelText.includes(pref)
-          );
-          if (exact) {
-            chosen = exact;
-            break;
-          }
-        }
-        // Fallback: day-number match only if calendar monthYear isn't known
-        if (!chosen && !cal.monthYear) {
-          const dayTokens = preferredIso.map((d) => d.slice(-2).replace(/^0/, ''));
-          chosen = cal.items.find((it) => it.labelText.length <= 2 && dayTokens.includes(it.labelText)) || null;
-        }
+    // 1. User's preferred dates that are open on this calendar (in exact user priority order)
+    for (const pref of preferredIso) {
+      const exact = calItems.find((it) => it.isoDate === pref || it.labelText.includes(pref));
+      if (exact && !seen.has(exact.isoDate)) {
+        seen.add(exact.isoDate);
+        ordered.push({ ...exact, isPreferred: true });
       }
-
-      // If preferred dates are in a FUTURE month and the calendar has an enabled ">" Next Month button, check that first!
-      const curYm = cal.monthYear ? cal.monthYear.year * 100 + cal.monthYear.month : 0;
-      const hasFuturePref =
-        !chosen &&
-        preferredIso.length > 0 &&
-        curYm > 0 &&
-        Boolean(cal.nextMonthBtn) &&
-        preferredIso.some((iso) => {
-          const y = parseInt(iso.slice(0, 4), 10);
-          const m = parseInt(iso.slice(5, 7), 10);
-          return y * 100 + m > curYm;
-        });
-
-      if (hasFuturePref && Date.now() - lastCalendarNavAt > 2600) {
-        lastCalendarNavAt = Date.now();
-        try {
-          smartClickElement(cal.nextMonthBtn);
-          setHudHint('Checking next month for preferred date...');
-        } catch (_e) {}
-        return null;
-      }
-
-      // Smart fallback: if no preferred date matches open dates in this month, pick already-selected or earliest open date so booking proceeds!
-      if (!chosen) {
-        chosen = cal.items.find((it) => it.isSelected) || cal.items[0];
-      }
-
-      if (chosen) {
-        const slotSig = \`\${location.pathname}|\${chosen.isoDate}\`;
-        const alreadySelected = Boolean(chosen.isSelected || (cal.displayedSelectedIso && cal.displayedSelectedIso === chosen.isoDate));
-        if (!alreadySelected) {
-          if (chosen.el.tagName === 'OPTION' && chosen.el.parentElement && chosen.el.parentElement.tagName === 'SELECT') {
-            setNativeValue(chosen.el.parentElement, chosen.el.value);
-          } else {
-            chosen.el.style.outline = '3px solid #10b981';
-            smartClickElement(chosen.el);
-          }
-        }
-        const timeChosen = selectAvailableTimeSlot();
-        const label = timeChosen ? \`\${chosen.isoDate} (\${timeChosen})\` : chosen.isoDate;
-        const newlySelected = slotSig !== lastSelectedSlotSig;
-        lastSelectedSlotSig = slotSig;
-        return { date: label, alreadySelected, newlySelected };
-      }
-    } else if (cal.displayedSelectedIso && cal.hasCalendar) {
-      // Calendar already shows a selected date header (e.g. "28-12-2026") — still trigger Continue Booking!
-      return { date: cal.displayedSelectedIso, alreadySelected: true, newlySelected: false };
     }
-    return null;
+    // 2. ALL remaining open dates on this calendar (earliest first) for instant zero-waste hunting
+    for (const it of calItems) {
+      if (!seen.has(it.isoDate)) {
+        seen.add(it.isoDate);
+        ordered.push({ ...it, isPreferred: false });
+      }
+    }
+    return ordered;
   }
 
-  function clickContinueBookingButton(profile) {
-    if (!appEnabled || !isTopFrame) return false;
-    if (hasUnsolvedCaptcha()) return false;
-    const bookingBtn = findActionButton([
+  function findBookingActionButton() {
+    const priorityKeywords = [
       'continue booking',
       'proceed to booking',
       'confirm booking',
@@ -8827,34 +9080,103 @@ export function getExtensionContentJs(): string {
       'confirm and book',
       'book appointment',
       'book now',
+      'book slot',
       'confirm appointment',
       'confirm date',
       'confirm slot',
       'proceed to payment',
       'make payment',
       'go to payment',
+      'pay now',
+      'confirm & pay',
+      'confirm and pay',
       'confirm & proceed',
       'confirm and proceed',
       'confirm & continue',
       'confirm and continue',
       'continue',
-      'confirm',
       'proceed',
-    ]);
+      'confirm',
+    ];
+    const negativeKeywords = [
+      'cancel',
+      'back',
+      'previous',
+      'logout',
+      'log out',
+      'sign out',
+      'delete',
+      'remove',
+      'close',
+      'download',
+      'print',
+      'edit',
+      'reset',
+      'clear',
+      'resend',
+    ];
+
+    const candidates = Array.from(
+      document.querySelectorAll('button, input[type="submit"], input[type="button"], a[role="button"], a[href], [role="button"], div[class*="cursor-pointer"]')
+    ).filter((el) => {
+      if (!el || el.closest('#slot-master-pro-hud')) return false;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+      if (el.hasAttribute('download') || el.querySelector('input[type="file"]')) return false;
+      const tag = String(el.tagName || '').toLowerCase();
+      if (tag === 'div' && el.querySelector('button, [role="button"], a')) return false;
+      const st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none' || st.cursor === 'not-allowed') return false;
+      if (parseFloat(st.opacity || '1') < 0.55) return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 40 || rect.height < 20) return false;
+      // Note: Do NOT reject below-the-fold buttons — smartClickElement scrolls them into view first!
+      return true;
+    });
+
+    for (const kw of priorityKeywords) {
+      for (const btn of candidates) {
+        const txt = String(btn.innerText || btn.textContent || btn.value || btn.getAttribute('aria-label') || '')
+          .replace(/[→➜➔⟶▶►»›•·]+/g, ' ')
+          .replace(/\\s+/g, ' ')
+          .trim()
+          .toLowerCase();
+        if (!txt || txt.length > 56) continue;
+        if (negativeKeywords.some((neg) => txt.includes(neg))) continue;
+        if (txt === kw || txt.includes(kw)) {
+          return { btn, label: txt };
+        }
+      }
+    }
+    return null;
+  }
+
+  function clickContinueBookingButton(profile) {
+    if (!appEnabled || !isTopFrame) return false;
+    if (hasUnsolvedCaptcha()) return false;
+    const bookingBtn = findBookingActionButton();
     if (!bookingBtn) return false;
     if ((bookingBtn.label.includes('pay') || bookingBtn.label.includes('payment')) && profile && profile.autoJumpToPayment === false) {
       return false;
     }
     lastAdvanceAt = Date.now();
+    activeDateContinueClickedAt = Date.now();
+    activeDateContinueClickCount += 1;
     smartClickElement(bookingBtn.btn);
     flashHud('BOOKING!');
-    setHudHint(\`Auto-clicked "\${bookingBtn.label}"\`);
+    setHudHint(\`Booked \${activeHuntedDateIso || 'date'} → "\${bookingBtn.label}"\`);
     reportLiveStep(
       'continue_booking',
-      \`Auto-clicked "\${bookingBtn.label}" right after appointment date selection.\`,
-      \`তারিখ সিলেক্ট হওয়ার সাথে সাথেই স্বয়ংক্রিয়ভাবে "\${bookingBtn.label}" ক্লিক করা হয়েছে।\`,
+      \`Rapidly clicked "\${bookingBtn.label}" for date \${activeHuntedDateIso || 'selected'} — advancing to payment.\`,
+      \`তারিখ \${activeHuntedDateIso || 'নির্বাচিত'} এর জন্য দ্রুত "\${bookingBtn.label}" ক্লিক করা হয়েছে — পেমেন্ট পেজে নেওয়া হচ্ছে।\`,
       'slot'
     );
+    // Immediately check for payment gateway link right after clicking Continue Booking
+    setTimeout(() => {
+      if (contextAlive && appEnabled) scanAndNotifyPaymentLink(profile);
+    }, 320);
+    setTimeout(() => {
+      if (contextAlive && appEnabled) scanAndNotifyPaymentLink(profile);
+    }, 850);
     return true;
   }
 
@@ -8862,11 +9184,21 @@ export function getExtensionContentJs(): string {
     for (const tid of continueBookingRetryTimers) clearTimeout(tid);
     continueBookingRetryTimers = [];
     const startPath = location.pathname;
-    const delays = [240, 720, 1400, 2200];
+    const startDate = activeHuntedDateIso;
+    const delays = [80, 220, 480, 920];
     for (const ms of delays) {
       const tid = setTimeout(() => {
         if (!contextAlive || !appEnabled) return;
         if (location.pathname !== startPath) return;
+        // Abort retry if we already rotated to another date or a no-slot error appeared for this date
+        if (startDate && activeHuntedDateIso !== startDate) return;
+        const err = detectNoSlotErrorSignal();
+        if (err && err !== activeDateToastBaseline) {
+          for (const rem of continueBookingRetryTimers) clearTimeout(rem);
+          continueBookingRetryTimers = [];
+          runAutoAssistPass(true).catch(() => {});
+          return;
+        }
         if (clickContinueBookingButton(profile)) {
           for (const rem of continueBookingRetryTimers) clearTimeout(rem);
           continueBookingRetryTimers = [];
@@ -8874,6 +9206,201 @@ export function getExtensionContentJs(): string {
       }, ms);
       continueBookingRetryTimers.push(tid);
     }
+  }
+
+  function clickCalendarDateCandidate(chosen) {
+    if (!chosen || !chosen.el) return false;
+    try {
+      if (chosen.el.tagName === 'OPTION' && chosen.el.parentElement && chosen.el.parentElement.tagName === 'SELECT') {
+        setNativeValue(chosen.el.parentElement, chosen.el.value);
+      } else {
+        chosen.el.style.outline = '3px solid #10b981';
+        smartClickElement(chosen.el);
+      }
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function markDateExhausted(isoDate, reason) {
+    if (!isoDate) return;
+    const cooldownMs = turboMode ? 8000 : 12000;
+    exhaustedDates.set(isoDate, { until: Date.now() + cooldownMs, reason: String(reason || 'No slot') });
+  }
+
+  function pruneExhaustedDates(nowMs) {
+    for (const [iso, meta] of exhaustedDates.entries()) {
+      if (!meta || nowMs >= meta.until) {
+        exhaustedDates.delete(iso);
+      }
+    }
+  }
+
+  function huntAndBookAvailableSlot(profile) {
+    const now = Date.now();
+    const minStepGap = turboMode ? 120 : 200;
+    if (now - lastDateHuntStepAt < minStepGap) return { handled: true };
+    lastDateHuntStepAt = now;
+
+    const cal = scanAppointmentCalendarDates();
+    if (!cal.hasCalendar && cal.items.length === 0) {
+      return { handled: false };
+    }
+
+    pruneExhaustedDates(now);
+    const allCandidates = buildPrioritizedDateCandidates(cal.items, profile);
+    const currentError = detectNoSlotErrorSignal();
+    const hasFreshNoSlotError = Boolean(currentError && currentError !== activeDateToastBaseline);
+    const failWaitMs = turboMode ? 1150 : 1650;
+    const clickedContinueTimedOut =
+      Boolean(activeHuntedDateIso) &&
+      activeDateContinueClickedAt > 0 &&
+      now - activeDateContinueClickedAt >= failWaitMs;
+
+    // 1. If our currently hunted date just showed "No slot / Full / Try another date" OR Continue Booking didn't advance in time,
+    //    mark it exhausted IMMEDIATELY and jump straight to the NEXT available date!
+    if (activeHuntedDateIso && allCandidates.length > 1 && (hasFreshNoSlotError || clickedContinueTimedOut)) {
+      const failReason = hasFreshNoSlotError ? currentError : 'No slot response after Continue Booking';
+      markDateExhausted(activeHuntedDateIso, failReason);
+      const skippedIso = activeHuntedDateIso;
+      activeHuntedDateIso = '';
+      activeDateContinueClickedAt = 0;
+      activeDateContinueClickCount = 0;
+      activeHuntedDateClickedAt = 0;
+      for (const tid of continueBookingRetryTimers) clearTimeout(tid);
+      continueBookingRetryTimers = [];
+      reportLiveStep(
+        'date_skip_no_slot',
+        \`No open slot on \${skippedIso} (\${failReason.slice(0, 60)}) — jumping to next date immediately.\`,
+        \`\${skippedIso} তারিখে ফাঁকা স্লট নেই — সাথে সাথেই পরবর্তী তারিখে খোঁজা হচ্ছে।\`,
+        'warn'
+      );
+    }
+
+    // 2. If there are available calendar dates, hunt strictly through every non-exhausted date in priority order!
+    if (allCandidates.length > 0) {
+      let availablePool = allCandidates.filter((it) => !exhaustedDates.has(it.isoDate));
+
+      // If every open date in THIS month was tried and failed:
+      if (availablePool.length === 0) {
+        // Check Next Month (>) first if available (up to 2 forward hops)
+        if (cal.nextMonthBtn && calendarNavCount < 2 && now - lastCalendarNavAt > 1400) {
+          calendarNavCount += 1;
+          lastCalendarNavAt = now;
+          activeHuntedDateIso = '';
+          activeDateContinueClickedAt = 0;
+          smartClickElement(cal.nextMonthBtn);
+          flashHud('NEXT MONTH');
+          setHudHint('All dates full this month — checking next month...');
+          return { handled: true, waiting: true };
+        }
+        // Otherwise reset exhaustion and immediately sweep ALL open dates again (new slots drop dynamically!)
+        exhaustedDates.clear();
+        activeDateCycleCount += 1;
+        availablePool = allCandidates;
+      }
+
+      // If currently actively booking a valid non-exhausted date, finish time-slot + Continue Booking before rotating
+      if (activeHuntedDateIso && !exhaustedDates.has(activeHuntedDateIso)) {
+        const currentCand = availablePool.find((it) => it.isoDate === activeHuntedDateIso);
+        if (currentCand) {
+          const timeChosen = selectAvailableTimeSlot();
+          if (timeChosen || now - activeHuntedDateClickedAt >= 90) {
+            if (profile?.autoJumpToPayment !== false && autoAdvanceSteps && activeDateContinueClickCount < 2) {
+              const btnGap = activeDateContinueClickCount === 0 ? 0 : (turboMode ? 320 : 480);
+              if (now - activeDateContinueClickedAt >= btnGap) {
+                if (!clickContinueBookingButton(profile)) {
+                  scheduleContinueBookingRetries(profile);
+                }
+              }
+            }
+          }
+          return { handled: true, date: currentCand.isoDate };
+        }
+      }
+
+      // Pick the NEXT best candidate date (preferred first, then earliest open date)
+      const chosen = availablePool[0];
+      const chosenIndex = allCandidates.findIndex((it) => it.isoDate === chosen.isoDate) + 1;
+      const alreadySelected = Boolean(
+        chosen.isSelected || (cal.displayedSelectedIso && cal.displayedSelectedIso === chosen.isoDate)
+      );
+
+      activeDateToastBaseline = currentError || '';
+      activeHuntedDateIso = chosen.isoDate;
+      activeHuntedDateClickedAt = now;
+      activeDateContinueClickedAt = 0;
+      activeDateContinueClickCount = 0;
+
+      if (!alreadySelected) {
+        clickCalendarDateCandidate(chosen);
+      }
+
+      const timeChosen = selectAvailableTimeSlot();
+      const label = timeChosen ? \`\${chosen.isoDate} (\${timeChosen})\` : chosen.isoDate;
+      const slotSig = \`\${location.pathname}|\${chosen.isoDate}\`;
+      const newlySelected = slotSig !== lastSelectedSlotSig;
+      lastSelectedSlotSig = slotSig;
+
+      const cycleTag = activeDateCycleCount > 0 ? \` R\${activeDateCycleCount + 1}\` : '';
+      flashHud(\`DATE \${chosenIndex}/\${allCandidates.length}\`);
+      setHudHint(\`Trying \${chosen.isoDate} (\${chosenIndex}/\${allCandidates.length}\${cycleTag}) → Continue Booking...\`);
+      reportLiveTabStage('slot_check');
+
+      if (newlySelected) {
+        safeSendMessage({ type: 'SLOT_FOUND', date: label });
+        reportLiveStep(
+          'slot_selected',
+          \`Testing date \${label} (\${chosenIndex}/\${allCandidates.length}\${chosen.isPreferred ? ' · preferred' : ''}) — auto-booking!\`,
+          \`তারিখ \${label} (\${chosenIndex}/\${allCandidates.length}) সিলেক্ট করে দ্রুত বুকিং কনফার্ম করা হচ্ছে...\`,
+          'slot'
+        );
+      }
+
+      // Click Continue Booking almost instantly after date click (80ms wait lets React commit the date selection)
+      if (profile?.autoJumpToPayment !== false && autoAdvanceSteps) {
+        if (alreadySelected || timeChosen) {
+          if (!clickContinueBookingButton(profile)) {
+            scheduleContinueBookingRetries(profile);
+          }
+        } else {
+          scheduleContinueBookingRetries(profile);
+        }
+      }
+      return { handled: true, date: label, newlySelected };
+    }
+
+    // 3. No open dates visible in current month: check Next Month (>) immediately if enabled
+    if (cal.nextMonthBtn && calendarNavCount < 2 && now - lastCalendarNavAt > 1800) {
+      calendarNavCount += 1;
+      lastCalendarNavAt = now;
+      smartClickElement(cal.nextMonthBtn);
+      flashHud('NEXT MONTH');
+      setHudHint('No open date in this month — checking next month...');
+      return { handled: true, waiting: true };
+    }
+
+    // 4. Calendar already displays a selected date header (e.g. "28-12-2026") — still trigger Continue Booking!
+    if (cal.displayedSelectedIso && cal.hasCalendar && profile?.autoJumpToPayment !== false && autoAdvanceSteps) {
+      activeHuntedDateIso = cal.displayedSelectedIso;
+      if (now - activeDateContinueClickedAt >= (turboMode ? 350 : 600)) {
+        if (!clickContinueBookingButton(profile)) {
+          scheduleContinueBookingRetries(profile);
+        }
+      }
+      return { handled: true, date: cal.displayedSelectedIso };
+    }
+
+    return { handled: false };
+  }
+
+  function checkForAvailableSlots(profile) {
+    const res = huntAndBookAvailableSlot(profile);
+    if (res && res.date) {
+      return { date: res.date, alreadySelected: false, newlySelected: Boolean(res.newlySelected) };
+    }
+    return null;
   }
 
   function hasUnfilledRequiredFields() {
@@ -8921,9 +9448,494 @@ export function getExtensionContentJs(): string {
   function isSignInScreen() {
     if (/signin|sign-in|login|log-in|auth/i.test(String(location.pathname || ''))) return true;
     const hasPass = Array.from(document.querySelectorAll('input[type="password"]')).some(
-      (el) => isVisible(el) && !el.closest('#slot-master-pro-hud')
+      (el) => isVisible(el) && !el.closest('#slot-master-pro-hud') && !el.closest('#slot-master-pro-login-bar')
     );
     return hasPass && Boolean(findActionButton(['sign in', 'signin', 'log in', 'login', 'send otp', 'get otp']));
+  }
+
+  function extractProfilesList(store) {
+    if (store && Array.isArray(store.savedProfiles) && store.savedProfiles.length > 0) {
+      return store.savedProfiles;
+    }
+    if (store && Array.isArray(store.profiles) && store.profiles.length > 0) {
+      return store.profiles;
+    }
+    return [];
+  }
+
+  function flashFilledLoginInput(el) {
+    try {
+      const prevOutline = el.style.outline;
+      const prevOffset = el.style.outlineOffset;
+      const prevTransition = el.style.transition;
+      el.style.transition = 'outline-color 160ms ease';
+      el.style.outline = '2px solid #10b981';
+      el.style.outlineOffset = '1px';
+      setTimeout(() => {
+        try {
+          el.style.outline = prevOutline;
+          el.style.outlineOffset = prevOffset;
+          el.style.transition = prevTransition;
+        } catch (_e) {}
+      }, 1150);
+    } catch (_e) {}
+  }
+
+  function removeInlineLoginAccountBar() {
+    if (loginBarFlashTimer) {
+      clearTimeout(loginBarFlashTimer);
+      loginBarFlashTimer = null;
+    }
+    if (loginBarHost && loginBarHost.parentNode) {
+      try {
+        loginBarHost.parentNode.removeChild(loginBarHost);
+      } catch (_e) {}
+    }
+    loginBarHost = null;
+    loginBarAnchor = null;
+    loginBarSig = '';
+    loginBarFlashId = '';
+  }
+
+  function findLoginFormAnchor() {
+    const inputs = Array.from(
+      document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="file"])')
+    ).filter((el) => {
+      if (!isVisible(el)) return false;
+      if (el.closest('#slot-master-pro-hud') || el.closest('#slot-master-pro-login-bar')) return false;
+      const ctx = getFieldContext(el);
+      if (el.hasAttribute('data-input-otp') || ctx.includes('otp') || ctx.includes('captcha') || ctx.includes('search')) {
+        return false;
+      }
+      return true;
+    });
+    if (inputs.length === 0) return null;
+    const phoneOrPass =
+      inputs.find((el) => {
+        const ctx = getFieldContext(el);
+        return el.type === 'tel' || ctx.includes('mobile') || ctx.includes('phone') || hasBdPhonePrefix(el);
+      }) ||
+      inputs.find((el) => el.type === 'password') ||
+      inputs[0];
+    const formEl = phoneOrPass.closest('form');
+    if (formEl && formEl.parentNode) return formEl;
+    let node = phoneOrPass.parentElement;
+    for (let i = 0; i < 4 && node && node.parentElement && node !== document.body; i++) {
+      const box = node.getBoundingClientRect();
+      if (box.width >= 260 && box.height >= 120) {
+        return node;
+      }
+      node = node.parentElement;
+    }
+    return phoneOrPass.parentElement && phoneOrPass.parentElement.parentNode
+      ? phoneOrPass.parentElement
+      : null;
+  }
+
+  function fillLoginCredentialsNow(profile, overwriteExisting) {
+    if (!profile) {
+      return { ok: false, filled: 0, phoneFilled: false, emailFilled: false, passwordFilled: false, missingPassword: false };
+    }
+    const shouldOverwrite = overwriteExisting !== false;
+    const prevId = activeProfile?.id;
+    activeProfile = profile;
+    if (prevId && prevId !== profile.id) {
+      attachedPdfKeys.clear();
+      webfileRetryCount = 0;
+      autoSignInAttemptedAt = 0;
+      autoSignInClickCount = 0;
+      resetDateHunterState(true);
+    }
+    if (profile.androidPairingCode) {
+      activePairingCode = String(profile.androidPairingCode);
+    }
+    safeStorageSet({
+      activeProfile: profile,
+      activeProfileId: profile.id || '',
+      ...(profile.androidPairingCode ? { pairingCode: String(profile.androidPairingCode) } : {}),
+    });
+    if (profile.androidPairingCode) {
+      safeSendMessage({ type: 'SET_PAIRING_CODE', pairingCode: String(profile.androidPairingCode) });
+    }
+    try {
+      const guardToast = document.getElementById('smp-phone-guard-toast');
+      if (guardToast && guardToast.parentNode) guardToast.parentNode.removeChild(guardToast);
+    } catch (_e) {}
+
+    const inputs = Array.from(
+      document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="file"])')
+    ).filter((el) => isVisible(el) && !el.closest('#slot-master-pro-hud') && !el.closest('#slot-master-pro-login-bar'));
+
+    let filled = 0;
+    let phoneFilled = false;
+    let emailFilled = false;
+    let passwordFilled = false;
+    let missingPassword = false;
+    const fallbackIdCandidates = [];
+
+    for (const el of inputs) {
+      const ctx = getFieldContext(el);
+      if (
+        el.hasAttribute('data-input-otp') ||
+        ctx.includes('otp') ||
+        ctx.includes('verification code') ||
+        ctx.includes('passcode') ||
+        ctx.includes('captcha') ||
+        ctx.includes('search')
+      ) {
+        continue;
+      }
+
+      if (el.type === 'password' || (ctx.includes('password') && !ctx.includes('otp') && !ctx.includes('pin'))) {
+        if (profile.portalPassword) {
+          if (shouldOverwrite || !String(el.value || '').trim()) {
+            setNativeValue(el, String(profile.portalPassword));
+            flashFilledLoginInput(el);
+            filled++;
+            passwordFilled = true;
+          }
+        } else {
+          missingPassword = true;
+        }
+        continue;
+      }
+
+      if (
+        profile.phone &&
+        (el.type === 'tel' ||
+          ctx.includes('mobile') ||
+          ctx.includes('phone') ||
+          ctx.includes('contact') ||
+          ctx.includes('01x') ||
+          ctx.includes('880') ||
+          hasBdPhonePrefix(el))
+      ) {
+        const formatted = normalizePhoneForInput(el, profile.phone);
+        if (formatted && (shouldOverwrite || !String(el.value || '').trim())) {
+          setNativeValue(el, formatted);
+          flashFilledLoginInput(el);
+          filled++;
+          phoneFilled = true;
+        }
+        continue;
+      }
+
+      if (profile.email && (el.type === 'email' || ctx.includes('email') || ctx.includes('e-mail'))) {
+        if (shouldOverwrite || !String(el.value || '').trim()) {
+          setNativeValue(el, String(profile.email));
+          flashFilledLoginInput(el);
+          filled++;
+          emailFilled = true;
+        }
+        continue;
+      }
+
+      if (el.type === 'text' || el.type === 'number' || !el.type) {
+        fallbackIdCandidates.push(el);
+      }
+    }
+
+    if (!phoneFilled && !emailFilled && fallbackIdCandidates.length > 0) {
+      const target = fallbackIdCandidates[0];
+      const signInId = profile.phone
+        ? normalizePhoneForInput(target, profile.phone)
+        : String(profile.email || '');
+      if (signInId && (shouldOverwrite || !String(target.value || '').trim())) {
+        setNativeValue(target, signInId);
+        flashFilledLoginInput(target);
+        filled++;
+        if (profile.phone) phoneFilled = true;
+        else emailFilled = true;
+      }
+    }
+
+    if (filled > 0) {
+      flashHud(missingPassword ? 'MOBILE OK · NO PW' : 'LOGIN FILLED');
+      setHudHint(
+        missingPassword
+          ? \`\${profile.label}: mobile filled (add password)\`
+          : \`\${profile.label}: mobile & password filled\`
+      );
+      reportLiveStep(
+        'quick_login_fill',
+        \`1-click login fill applied for \${profile.label} (\${filled} field(s)).\`,
+        \`\${profile.label}: এক ক্লিকে মোবাইল ও পাসওয়ার্ড লগইন ফিল্ডে ফিলাপ হয়েছে (\${filled}টি ফিল্ড)।\`,
+        missingPassword ? 'warn' : 'success'
+      );
+    } else if (missingPassword) {
+      flashHud('NO PW SAVED');
+      setHudHint(\`\${profile.label}: save mobile/password in Profile\`);
+    }
+
+    loginBarFlashId = String(profile.id || '');
+    if (loginBarFlashTimer) clearTimeout(loginBarFlashTimer);
+    loginBarFlashTimer = setTimeout(() => {
+      loginBarFlashId = '';
+      renderInlineLoginAccountBar();
+    }, 1400);
+    updateHud();
+    reportLiveTabStage();
+    renderInlineLoginAccountBar();
+    return {
+      ok: filled > 0,
+      filled,
+      phoneFilled,
+      emailFilled,
+      passwordFilled,
+      missingPassword,
+    };
+  }
+
+  function renderInlineLoginAccountBar() {
+    if (!contextAlive || !isIvacSite || !isTopFrame || !appEnabled || !isSignInScreen()) {
+      removeInlineLoginAccountBar();
+      return;
+    }
+    const anchor = findLoginFormAnchor();
+    if (!anchor || !anchor.parentNode) return;
+
+    const listRaw = cachedProfiles.length > 0 ? cachedProfiles : (activeProfile ? [activeProfile] : []);
+    const accounts = listRaw.filter((p) => p && (p.phone || p.email || p.portalPassword || p.label));
+    if (accounts.length === 0) {
+      removeInlineLoginAccountBar();
+      return;
+    }
+
+    const sig =
+      \`\${uiLang}|\${activeProfile?.id || ''}|\${loginBarFlashId}|\` +
+      accounts
+        .map((p) => \`\${p.id}:\${p.label || ''}:\${p.phone || ''}:\${p.portalPassword ? 1 : 0}\`)
+        .join('|');
+
+    if (loginBarHost && loginBarHost.isConnected && loginBarAnchor === anchor && loginBarSig === sig) {
+      return;
+    }
+
+    if (!loginBarHost) {
+      loginBarHost = document.createElement('div');
+      loginBarHost.id = 'slot-master-pro-login-bar';
+      loginBarHost.style.cssText = 'display:block;width:100%;max-width:560px;margin:0 auto 12px auto;position:relative;z-index:20;';
+      loginBarHost.attachShadow({ mode: 'open' });
+    }
+    if (loginBarAnchor !== anchor || !loginBarHost.isConnected) {
+      try {
+        anchor.parentNode.insertBefore(loginBarHost, anchor);
+        loginBarAnchor = anchor;
+      } catch (_e) {
+        return;
+      }
+    }
+    loginBarSig = sig;
+
+    const shadow = loginBarHost.shadowRoot;
+    if (!shadow) return;
+
+    const titleText = uiLang === 'en' ? '1-Click Login Fill' : '১-ক্লিকে লগইন ফিলাপ';
+    const subText = uiLang === 'en' ? 'Mobile + Password' : 'মোবাইল + পাসওয়ার্ড';
+
+    shadow.innerHTML = '';
+    const style = document.createElement('style');
+    style.textContent = \`
+      * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .wrap {
+        background: rgba(11, 18, 28, 0.94);
+        border: 1px solid rgba(16, 185, 129, 0.45);
+        border-radius: 12px;
+        padding: 10px 11px;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+        color: #ecfdf5;
+      }
+      .head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+      .head-left {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: #10b981;
+        box-shadow: 0 0 8px rgba(16, 185, 129, 0.9);
+        flex-shrink: 0;
+      }
+      .title {
+        font-size: 12px;
+        font-weight: 700;
+        color: #ffffff;
+        letter-spacing: 0.01em;
+      }
+      .count {
+        font-size: 10px;
+        font-weight: 700;
+        color: #6ee7b7;
+        background: rgba(16, 185, 129, 0.16);
+        border: 1px solid rgba(16, 185, 129, 0.4);
+        border-radius: 6px;
+        padding: 1px 5px;
+      }
+      .sub {
+        font-size: 10px;
+        color: #94a3b8;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+      .list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        max-height: 128px;
+        overflow-y: auto;
+        padding-right: 2px;
+      }
+      .acct {
+        appearance: none;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 2px;
+        min-width: 124px;
+        max-width: 210px;
+        flex: 1 1 138px;
+        padding: 6px 8px;
+        border-radius: 9px;
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        background: rgba(30, 41, 59, 0.85);
+        color: #f8fafc;
+        cursor: pointer;
+        text-align: left;
+        transition: border-color 140ms ease, background 140ms ease, transform 100ms ease;
+      }
+      .acct:hover {
+        border-color: #10b981;
+        background: rgba(16, 185, 129, 0.2);
+        transform: translateY(-1px);
+      }
+      .acct.active {
+        border-color: #10b981;
+        background: rgba(16, 185, 129, 0.22);
+        box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.45);
+      }
+      .acct.flashed {
+        border-color: #34d399;
+        background: rgba(16, 185, 129, 0.42);
+      }
+      .acct-top {
+        width: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 4px;
+      }
+      .acct-name {
+        font-size: 11px;
+        font-weight: 700;
+        color: #ffffff;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .tag {
+        font-size: 9px;
+        font-weight: 700;
+        padding: 1px 4px;
+        border-radius: 4px;
+        flex-shrink: 0;
+        text-transform: uppercase;
+      }
+      .tag-ok {
+        background: rgba(16, 185, 129, 0.24);
+        color: #6ee7b7;
+        border: 1px solid rgba(16, 185, 129, 0.45);
+      }
+      .tag-warn {
+        background: rgba(245, 158, 11, 0.2);
+        color: #fcd34d;
+        border: 1px solid rgba(245, 158, 11, 0.45);
+      }
+      .acct-phone {
+        font-size: 10.5px;
+        font-weight: 600;
+        color: #cbd5e1;
+        font-variant-numeric: tabular-nums;
+      }
+    \`;
+    shadow.appendChild(style);
+
+    const wrap = document.createElement('div');
+    wrap.className = 'wrap';
+
+    const head = document.createElement('div');
+    head.className = 'head';
+    const headLeft = document.createElement('div');
+    headLeft.className = 'head-left';
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    const title = document.createElement('span');
+    title.className = 'title';
+    title.textContent = titleText;
+    const count = document.createElement('span');
+    count.className = 'count';
+    count.textContent = String(accounts.length);
+    headLeft.append(dot, title, count);
+
+    const sub = document.createElement('span');
+    sub.className = 'sub';
+    sub.textContent = subText;
+    head.append(headLeft, sub);
+    wrap.appendChild(head);
+
+    const list = document.createElement('div');
+    list.className = 'list';
+
+    accounts.forEach((prof) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const isAct = Boolean(activeProfile?.id && prof.id === activeProfile.id);
+      const isFlashed = Boolean(loginBarFlashId && prof.id === loginBarFlashId);
+      btn.className = 'acct' + (isAct ? ' active' : '') + (isFlashed ? ' flashed' : '');
+
+      const top = document.createElement('div');
+      top.className = 'acct-top';
+      const name = document.createElement('span');
+      name.className = 'acct-name';
+      name.textContent = String(prof.label || prof.applicantName || prof.phone || 'Account');
+
+      const tag = document.createElement('span');
+      if (isFlashed) {
+        tag.className = 'tag tag-ok';
+        tag.textContent = uiLang === 'en' ? 'FILLED' : 'ফিলাপ';
+      } else if (prof.portalPassword) {
+        tag.className = 'tag tag-ok';
+        tag.textContent = 'PW';
+      } else {
+        tag.className = 'tag tag-warn';
+        tag.textContent = 'NO PW';
+      }
+      top.append(name, tag);
+
+      const phone = document.createElement('span');
+      phone.className = 'acct-phone';
+      phone.textContent = String(prof.phone || prof.email || '—');
+
+      btn.append(top, phone);
+      btn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        fillLoginCredentialsNow(prof, true);
+      });
+      list.appendChild(btn);
+    });
+
+    wrap.appendChild(list);
+    shadow.appendChild(wrap);
   }
 
   function executeManualSignInHit(profile) {
@@ -8933,7 +9945,7 @@ export function getExtensionContentJs(): string {
 
     const inputs = Array.from(
       document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="file"])')
-    ).filter((el) => isVisible(el) && !el.closest('#slot-master-pro-hud'));
+    ).filter((el) => isVisible(el) && !el.closest('#slot-master-pro-hud') && !el.closest('#slot-master-pro-login-bar'));
 
     let filled = 0;
     let missingPassword = false;
@@ -9049,6 +10061,36 @@ export function getExtensionContentJs(): string {
     flashHud(filled > 0 ? \`FILLED (\${filled})\` : 'NO SIGN-IN');
     setHudHint(missingPassword ? 'Enter IVAC Password in Profile' : 'Filled Sign-In fields on live page');
     return { ok: filled > 0, filled, clicked: false, missingPassword };
+  }
+
+  function executeAutoSignInOnStart(profile, forceHit) {
+    if (!profile || !isIvacSite || !isTopFrame || !appEnabled) return false;
+    if (!isSignInScreen()) return false;
+    if (hasEmptyOtpField() || Date.now() - lastOtpSubmittedAt < 10000) return false;
+    if (hasUnsolvedCaptcha()) return false;
+    const now = Date.now();
+    if (!forceHit && autoSignInAttemptedAt > 0 && now - autoSignInAttemptedAt < 15000) {
+      return false;
+    }
+    if (!forceHit && autoSignInClickCount >= 2) {
+      return false;
+    }
+    // Check if page has a visible empty password box AND profile has no saved password
+    const emptyPassEl = Array.from(document.querySelectorAll('input[type="password"]')).find(
+      (el) => isVisible(el) && !el.closest('#slot-master-pro-hud') && !String(el.value || '').trim()
+    );
+    if (emptyPassEl && !String(profile.portalPassword || '').trim()) {
+      fillProfileFields(profile);
+      setHudHint('Enter IVAC Password in Profile to auto sign-in');
+      return false;
+    }
+    autoSignInAttemptedAt = now;
+    const res = executeManualSignInHit(profile);
+    if (res && res.clicked) {
+      autoSignInClickCount += 1;
+      return true;
+    }
+    return false;
   }
 
   function tryAutoAdvanceStep(profile) {
@@ -9624,16 +10666,20 @@ export function getExtensionContentJs(): string {
   }
 
   async function ensureActiveProfileLoaded() {
-    if (activeProfile) return activeProfile;
-    const store = await safeStorageGet(['activeProfile', 'profiles', 'pairingCode']);
+    if (activeProfile && cachedProfiles.length > 0) return activeProfile;
+    const store = await safeStorageGet(['activeProfile', 'savedProfiles', 'profiles', 'pairingCode', 'uiLang']);
+    if (store?.uiLang === 'en' || store?.uiLang === 'bn') uiLang = store.uiLang;
     if (store?.pairingCode) activePairingCode = String(store.pairingCode);
+    const list = extractProfilesList(store);
+    if (list.length > 0) cachedProfiles = list;
+    if (activeProfile) return activeProfile;
     if (store?.activeProfile) {
       activeProfile = store.activeProfile;
       updateHud();
       return activeProfile;
     }
-    if (Array.isArray(store?.profiles) && store.profiles.length > 0) {
-      activeProfile = store.profiles[0];
+    if (cachedProfiles.length > 0) {
+      activeProfile = cachedProfiles[0];
       updateHud();
       return activeProfile;
     }
@@ -9671,8 +10717,10 @@ export function getExtensionContentJs(): string {
         lastKnownPathname = curPath;
         attachedPdfKeys.clear();
         webfileRetryCount = 0;
-        lastSelectedSlotSig = '';
         lastAdvanceSig = '';
+        autoSignInAttemptedAt = 0;
+        autoSignInClickCount = 0;
+        resetDateHunterState(true);
         if (!findOtpInputs()) {
           clearOtpUiAfterSubmit('route_changed');
         }
@@ -9716,6 +10764,13 @@ export function getExtensionContentJs(): string {
         return;
       }
 
+      // Show 1-click account login bar right above login form even if captcha is visible
+      if (isSignInScreen()) {
+        renderInlineLoginAccountBar();
+      } else {
+        removeInlineLoginAccountBar();
+      }
+
       // 0.5 Auto-pause with loud audio alert & pulsing HUD banner if Captcha is active
       if (handleCaptchaSafeguard()) {
         return;
@@ -9730,16 +10785,21 @@ export function getExtensionContentJs(): string {
         return;
       }
 
-      // NEVER auto-sign-in on login/signin screen! Wait for user to click "Hit Sign-In" in Extension.
+      // On Sign-In screen: show 1-click per-account mobile + password bar, and when running auto-hit Sign-In!
       if (isSignInScreen()) {
+        renderInlineLoginAccountBar();
         if (Date.now() - lastOtpSubmittedAt < 10000) {
           setHudHint('OTP submitted · completing sign-in...');
         } else if (hasEmptyOtpField()) {
           setHudHint(\`Waiting Android OTP\${activePairingCode ? ' (' + activePairingCode + ')' : ''}...\`);
+        } else if (currentState === 'running') {
+          executeAutoSignInOnStart(prof, false);
         } else {
-          setHudHint('Manual Sign-In — Click "Hit Sign-In" in Extension');
+          setHudHint('Click an account above to fill mobile & password');
         }
         return;
+      } else {
+        removeInlineLoginAccountBar();
       }
 
       // 1.5 Auto-close Important Notice & Advisory popups on post-login IVAC screens (never clicks Download)
@@ -9750,6 +10810,15 @@ export function getExtensionContentJs(): string {
       // 1.6 Auto-click "Confirm" on "Confirm to continue" modal (proceed to uploading web files)
       if (handleIvacConfirmContinueModal()) {
         return;
+      }
+
+      // 1.7 ULTRA-FAST PATH on Appointment Date / Time-Slot Page:
+      //     Skip unnecessary form/PDF checks and immediately sweep every open date until Continue Booking succeeds!
+      if (isAppointmentDatePage()) {
+        const huntRes = huntAndBookAvailableSlot(prof);
+        if (huntRes && huntRes.handled) {
+          return;
+        }
       }
 
       // 2. Auto-fill visible post-login form/cascading dropdowns & checkboxes
@@ -9781,31 +10850,9 @@ export function getExtensionContentJs(): string {
         return;
       }
 
-      // 3. Check for open appointment dates & time slots (including /appointment/time-slot calendar)
-      const foundSlot = checkForAvailableSlots(prof);
-      if (foundSlot && foundSlot.date) {
-        if (foundSlot.newlySelected) {
-          safeSendMessage({ type: 'SLOT_FOUND', date: foundSlot.date });
-          flashHud('SLOT HIT!');
-          setHudHint(\`Date selected: \${foundSlot.date} — clicking Continue Booking...\`);
-          reportLiveTabStage('slot_check');
-          reportLiveStep(
-            'slot_selected',
-            \`Appointment date \${foundSlot.date} selected on IVAC portal.\`,
-            \`IVAC পোর্টালে অ্যাপয়েন্টমেন্ট তারিখ \${foundSlot.date} সিলেক্ট হয়েছে।\`,
-            'slot'
-          );
-          if (prof.autoJumpToPayment !== false && autoAdvanceSteps) {
-            scheduleContinueBookingRetries(prof);
-          }
-          return;
-        }
-        // Date is already selected on this screen: click Continue Booking / Confirm immediately with retries!
-        if (prof.autoJumpToPayment !== false && autoAdvanceSteps) {
-          if (!clickContinueBookingButton(prof)) {
-            scheduleContinueBookingRetries(prof);
-          }
-        }
+      // 3. Check for open appointment dates & time slots (fallback if page didn't match isAppointmentDatePage)
+      const slotHunt = huntAndBookAvailableSlot(prof);
+      if (slotHunt && slotHunt.handled) {
         return;
       }
 
@@ -10023,9 +11070,11 @@ export function getExtensionContentJs(): string {
   function startLoop() {
     if (!appEnabled || !isTopFrame || !isIvacSite || !isContextValid()) return;
     stopLoop();
-    const rawMs = (Number(activeProfile?.retryIntervalSec) || (turboMode ? 0.7 : 1.5)) * 1000;
-    const minMs = turboMode ? 650 : 900;
-    const intervalMs = Math.max(minMs, Math.min(60000, turboMode ? Math.min(rawMs, 800) : rawMs));
+    const onDatePage = isAppointmentDatePage();
+    const rawMs = (Number(activeProfile?.retryIntervalSec) || (turboMode ? 0.45 : 0.9)) * 1000;
+    const minMs = onDatePage ? 260 : (turboMode ? 550 : 850);
+    const maxMs = onDatePage ? 500 : 60000;
+    const intervalMs = Math.max(minMs, Math.min(maxMs, turboMode ? Math.min(rawMs, onDatePage ? 300 : 750) : rawMs));
     runCheckCycle().catch(() => {});
     checkTimer = setInterval(() => {
       runCheckCycle().catch(() => {});
@@ -10384,14 +11433,25 @@ export function getExtensionContentJs(): string {
       }
     });
     shadow.getElementById('hudStart').addEventListener('click', async () => {
+      currentState = 'running';
+      appEnabled = true;
       autoAdvanceSteps = true;
       autoFillOnLoad = true;
+      autoSignInAttemptedAt = 0;
+      autoSignInClickCount = 0;
+      lastConfirmModalAt = 0;
       const prof = await ensureActiveProfileLoaded();
-      safeStorageSet({ autoAdvanceSteps: true, autoFillOnLoad: true });
+      safeStorageSet({ autoAdvanceSteps: true, autoFillOnLoad: true, ivacState: 'running', appEnabled: true });
       if (!safeSendMessage({ type: 'START_ASSISTANT', profile: prof })) {
         flashHud('RELOAD TAB');
       } else {
-        runAutoAssistPass(true).catch(() => {});
+        startLoop();
+        updateHud();
+        if (prof && isSignInScreen()) {
+          executeAutoSignInOnStart(prof, true);
+        } else {
+          runAutoAssistPass(true).catch(() => {});
+        }
       }
     });
     shadow.getElementById('hudPause').addEventListener('click', () => {
@@ -10453,7 +11513,10 @@ export function getExtensionContentJs(): string {
     if (!contextAlive || !appEnabled) return;
     if (document.hidden && currentState !== 'running') return;
     if (mutationDebounceTimer) clearTimeout(mutationDebounceTimer);
-    const delayMs = turboMode
+    const onDatePage = isAppointmentDatePage();
+    const delayMs = onDatePage
+      ? 45
+      : turboMode
       ? (currentState === 'running' ? 75 : 160)
       : (currentState === 'running' ? 180 : 450);
     mutationDebounceTimer = setTimeout(() => {
@@ -10463,11 +11526,14 @@ export function getExtensionContentJs(): string {
 
   observer = new MutationObserver((mutations) => {
     if (!contextAlive || !appEnabled) return;
-    // Ignore mutations coming exclusively from our own Floating HUD
+    // Ignore mutations coming exclusively from our own Floating HUD or 1-Click Login Bar
     if (
-      hudHost &&
       mutations.length > 0 &&
-      mutations.every((m) => m.target === hudHost || hudHost.contains(m.target))
+      mutations.every(
+        (m) =>
+          (hudHost && (m.target === hudHost || hudHost.contains(m.target))) ||
+          (loginBarHost && (m.target === loginBarHost || loginBarHost.contains(m.target)))
+      )
     ) {
       return;
     }
@@ -10489,9 +11555,11 @@ export function getExtensionContentJs(): string {
         if (changes.activeProfile?.newValue) {
           if (changes.activeProfile.newValue.id !== activeProfile?.id) {
             attachedPdfKeys.clear();
+            resetDateHunterState(true);
           }
           activeProfile = changes.activeProfile.newValue;
           updateHud();
+          if (isSignInScreen()) renderInlineLoginAccountBar();
           scheduleAutoPass();
         }
         if (changes.activeProfilePdfs?.newValue) {
@@ -10506,9 +11574,18 @@ export function getExtensionContentJs(): string {
           webfileRetryCount = 0;
           runAutoAssistPass(true).catch(() => {});
         }
-        if (Array.isArray(changes.profiles?.newValue)) {
+        if (Array.isArray(changes.savedProfiles?.newValue)) {
+          cachedProfiles = changes.savedProfiles.newValue;
+          updateHud();
+          if (isSignInScreen()) renderInlineLoginAccountBar();
+        } else if (Array.isArray(changes.profiles?.newValue)) {
           cachedProfiles = changes.profiles.newValue;
           updateHud();
+          if (isSignInScreen()) renderInlineLoginAccountBar();
+        }
+        if (changes.uiLang?.newValue === 'en' || changes.uiLang?.newValue === 'bn') {
+          uiLang = changes.uiLang.newValue;
+          if (isSignInScreen()) renderInlineLoginAccountBar();
         }
         if (changes.turboMode) {
           turboMode = Boolean(changes.turboMode.newValue);
@@ -10582,7 +11659,7 @@ export function getExtensionContentJs(): string {
           const btn = ev.target && ev.target.closest
             ? ev.target.closest('button, input[type="submit"], [role="button"]')
             : null;
-          if (!btn || btn.closest('#slot-master-pro-hud') || btn.closest('#smp-phone-guard-toast')) return;
+          if (!btn || btn.closest('#slot-master-pro-hud') || btn.closest('#slot-master-pro-login-bar') || btn.closest('#smp-phone-guard-toast')) return;
           const label = String(btn.innerText || btn.textContent || btn.value || '').toLowerCase();
 
           // Block sending OTP if user typed a different mobile number than the active profile's primary mobile number!
@@ -10680,9 +11757,20 @@ export function getExtensionContentJs(): string {
 
         if (msg.type === 'EXT_FILL_PROFILE' && msg.profile) {
           activeProfile = msg.profile;
-          const res = fillProfileFields(msg.profile);
+          let res;
+          if (msg.overwriteLogin || isSignInScreen()) {
+            res = fillLoginCredentialsNow(msg.profile, true);
+          } else {
+            res = fillProfileFields(msg.profile);
+          }
           updateHud();
-          reply({ ok: true, filledCount: res.filled, missingPassword: res.missingPassword });
+          reply({
+            ok: true,
+            filledCount: res.filled,
+            missingPassword: res.missingPassword,
+            phoneFilled: Boolean(res.phoneFilled),
+            passwordFilled: Boolean(res.passwordFilled),
+          });
           return false;
         }
 
@@ -10749,8 +11837,21 @@ export function getExtensionContentJs(): string {
           if (typeof msg.appEnabled === 'boolean') appEnabled = msg.appEnabled;
           currentState = msg.state || 'idle';
           if (msg.profile) activeProfile = msg.profile;
-          if (appEnabled && currentState === 'running') startLoop();
-          else stopLoop();
+          if (appEnabled && currentState === 'running') {
+            autoAdvanceSteps = true;
+            autoFillOnLoad = true;
+            autoSignInAttemptedAt = 0;
+            autoSignInClickCount = 0;
+            lastConfirmModalAt = 0;
+            startLoop();
+            if (activeProfile && msg.forceAutoSignIn && isSignInScreen()) {
+              executeAutoSignInOnStart(activeProfile, true);
+            } else {
+              runAutoAssistPass(true).catch(() => {});
+            }
+          } else {
+            stopLoop();
+          }
           updateHud();
           reply({ ok: true });
           return false;
@@ -10789,7 +11890,9 @@ export function getExtensionContentJs(): string {
       'activeProfile',
       'activeProfilePdfs',
       'profilePdfsMap',
+      'savedProfiles',
       'profiles',
+      'uiLang',
       'pairingCode',
       'showFloatingHud',
       'autoFillOnLoad',
@@ -10801,9 +11904,10 @@ export function getExtensionContentJs(): string {
       'soundVolume',
     ]);
     if (!store) return;
+    if (store.uiLang === 'en' || store.uiLang === 'bn') uiLang = store.uiLang;
     appEnabled = store.appEnabled !== false;
     currentState = store.ivacState || 'idle';
-    cachedProfiles = Array.isArray(store.profiles) ? store.profiles : [];
+    cachedProfiles = extractProfilesList(store);
     activeProfile = store.activeProfile || cachedProfiles[0] || null;
     cachedProfilePdfs = store.activeProfilePdfs || null;
     cachedProfilePdfsMap = store.profilePdfsMap && typeof store.profilePdfsMap === 'object' ? store.profilePdfsMap : {};

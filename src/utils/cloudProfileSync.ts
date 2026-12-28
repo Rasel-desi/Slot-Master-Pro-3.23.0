@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   onSnapshot,
@@ -15,7 +16,7 @@ import {
   type Timestamp,
   type Unsubscribe,
 } from 'firebase/firestore';
-import {db, handleFirestoreError, OperationType} from '../firebase';
+import {auth, db, handleFirestoreError, OperationType} from '../firebase';
 import {
   createDefaultProfile,
   DEMO_PROFILE_ID,
@@ -491,6 +492,13 @@ export async function pushAllProfilesToCloud(
   }
 }
 
+function isPermissionDeniedError(error: unknown): boolean {
+  const code = (error as {code?: unknown})?.code;
+  if (code === 'permission-denied') return true;
+  const msg = error instanceof Error ? error.message : String(error || '');
+  return msg.toLowerCase().includes('missing or insufficient permissions');
+}
+
 export async function syncSingleProfileToCloud(
   uid: string,
   profile: ProfileSettings
@@ -504,22 +512,54 @@ export async function syncSingleProfileToCloud(
   const deviceLabel = getReadableDeviceLabel();
   const nowMs = Date.now();
   const mutable = buildMutableCloudFields(profile, deviceLabel, nowMs);
+  const createPayload = {
+    id: safeId,
+    uid: trimMax(uid, 128),
+    ...mutable,
+    createdAt: serverTimestamp(),
+  };
 
-  try {
-    const snap = await getDoc(ref);
+  let opType: OperationType = OperationType.GET;
+  const attemptSync = async (useServerRead: boolean) => {
+    opType = OperationType.GET;
+    const snap = useServerRead ? await getDocFromServer(ref) : await getDoc(ref);
     if (snap.exists()) {
+      opType = OperationType.UPDATE;
       await updateDoc(ref, mutable);
     } else {
-      await setDoc(ref, {
-        id: safeId,
-        uid: trimMax(uid, 128),
-        ...mutable,
-        createdAt: serverTimestamp(),
-      });
+      opType = OperationType.CREATE;
+      try {
+        await setDoc(ref, createPayload);
+      } catch (createErr) {
+        if (!isPermissionDeniedError(createErr)) throw createErr;
+        // Handle race where doc was created remotely after local cache check
+        opType = OperationType.GET;
+        const serverSnap = await getDocFromServer(ref);
+        if (serverSnap.exists()) {
+          opType = OperationType.UPDATE;
+          await updateDoc(ref, mutable);
+        } else {
+          throw createErr;
+        }
+      }
+    }
+  };
+
+  try {
+    try {
+      await attemptSync(false);
+    } catch (firstErr) {
+      if (isPermissionDeniedError(firstErr) && auth.currentUser?.emailVerified) {
+        // Refresh ID token once in case email_verified claim was stale
+        await auth.currentUser.getIdToken(true);
+        await attemptSync(true);
+      } else {
+        throw firstErr;
+      }
     }
     return {syncedAtMs: nowMs, deviceLabel};
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreError(error, opType, path);
   }
 }
 
