@@ -370,6 +370,9 @@ export interface DateServerSnapshot {
   endpointRevision: string;
   serverOpen?: boolean;
   availableDates: string[];
+  availableSlots?: string[];
+  openSlotCount?: number;
+  missionLabel?: string;
   recommendedRetrySec: number;
   lastChangeType: 'initial' | 'dates_updated' | 'endpoint_shifted' | 'session_refresh' | 'slot_opened';
   source?: 'live_ivac_tab' | 'live_probe' | 'relay_probe' | 'demo_sim';
@@ -386,6 +389,9 @@ export interface DateServerSyncStatus {
   state: 'synced' | 'update_detected' | 'adapting' | 'resolved';
   serverOpen: boolean;
   availableDates: string[];
+  availableSlots?: string[];
+  openSlotCount?: number;
+  missionLabel?: string;
   serverOpenedAt: string | null;
   lastChangeType?: DateServerSnapshot['lastChangeType'];
   source?: DateServerSnapshot['source'];

@@ -633,6 +633,9 @@ export interface ExtLiveDateServerStatus {
   serverOpen: boolean;
   liveStatus: 'dates_open' | 'no_slots_yet' | 'waiting_login' | 'cloudflare_or_busy' | 'offline' | 'open_ivac_tab';
   availableDates: string[];
+  availableSlots?: string[];
+  openSlotCount?: number;
+  missionLabel?: string;
   portalUrl: string;
   httpStatus?: number;
   latencyMs?: number;

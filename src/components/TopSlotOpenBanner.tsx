@@ -233,14 +233,14 @@ export function TopSlotOpenBanner({
                     <span className="text-xs sm:text-sm font-extrabold text-emerald-900 dark:text-emerald-200">
                       {lang === 'en'
                         ? 'SLOT OPEN! Live IVAC Date Server Released Dates'
-                        : 'স্লট ওপেন হয়েছে! লাইভ ডেট সার্ভারে আসল ডেট পাওয়া গেছে'}
+                        : 'স্লট ওপেন হয়েছে! লাইভ ডেট সার্ভারে ডেট পাওয়া গেছে'}
                     </span>
                     <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/45 bg-emerald-600 dark:bg-emerald-500 px-2 py-0.5 text-[10px] font-mono font-bold uppercase text-white dark:text-slate-950 whitespace-nowrap">
                       <BellRing className="h-2.5 w-2.5 shrink-0" />
                       <span>
                         {lang === 'en'
-                          ? `REAL LIVE · ${serverSync.availableDates.length} DATES`
-                          : `রিয়াল লাইভ · ${serverSync.availableDates.length}টি তারিখ`}
+                          ? `LIVE · ${serverSync.availableDates.length} DATES`
+                          : `লাইভ · ${serverSync.availableDates.length}টি তারিখ`}
                       </span>
                     </span>
                   </div>
@@ -260,8 +260,18 @@ export function TopSlotOpenBanner({
                         {lang === 'en' ? 'more' : 'আরও'}
                       </span>
                     )}
+                    {Array.isArray(serverSync.availableSlots) &&
+                      serverSync.availableSlots.slice(0, 4).map((slot) => (
+                        <span
+                          key={slot}
+                          className="rounded border border-teal-500/35 bg-teal-50/90 dark:bg-teal-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-teal-800 dark:text-teal-200 tabular-nums"
+                        >
+                          {slot}
+                        </span>
+                      ))}
                     <span className="text-[10px] text-slate-600 dark:text-slate-400">
-                      · {serverSync.source === 'live_ivac_tab' ? 'Live IVAC Tab' : serverSync.endpointRevision}
+                      · {serverSync.missionLabel ? `${serverSync.missionLabel} · ` : ''}
+                      {serverSync.source === 'live_ivac_tab' ? 'Live IVAC Tab' : serverSync.endpointRevision}
                       {serverSync.latencyMs ? ` · ${serverSync.latencyMs}ms` : ''}
                       {serverSync.lastCheckedAt ? ` · ${serverSync.lastCheckedAt}` : ''}
                     </span>

@@ -2799,6 +2799,17 @@ export default function App() {
           : Array.isArray(snapshot.availableDates)
           ? snapshot.availableDates
           : prev.availableDates,
+        availableSlots: demoOnly
+          ? prev.availableSlots
+          : Array.isArray(snapshot.availableSlots)
+          ? snapshot.availableSlots
+          : prev.availableSlots,
+        openSlotCount: demoOnly
+          ? prev.openSlotCount
+          : typeof snapshot.openSlotCount === 'number'
+          ? snapshot.openSlotCount
+          : snapshot.availableDates?.length || prev.openSlotCount,
+        missionLabel: demoOnly ? prev.missionLabel : snapshot.missionLabel || prev.missionLabel,
         serverOpenedAt: demoOnly
           ? prev.serverOpenedAt
           : isOpenNow
@@ -2825,13 +2836,20 @@ export default function App() {
 
       if (shouldAlertOpen && appEnabledRef.current) {
         playSlotFoundSound(audioRef.current);
+        const snapDates = Array.isArray(snapshot.availableDates) ? snapshot.availableDates : [];
+        const snapSlots = Array.isArray(snapshot.availableSlots) ? snapshot.availableSlots : [];
+        const missionPartEn = snapshot.missionLabel ? `${snapshot.missionLabel} · ` : '';
+        const missionPartBn = snapshot.missionLabel ? `${snapshot.missionLabel} · ` : '';
+        const dateListStr = snapDates.length > 0 ? snapDates.slice(0, 5).join(', ') : '';
+        const slotListStr = snapSlots.length > 0 ? ` | Slots: ${snapSlots.slice(0, 4).join(', ')}` : '';
+        const slotListBn = snapSlots.length > 0 ? ` | স্লট: ${snapSlots.slice(0, 4).join(', ')}` : '';
         triggerNotification(
           langRef.current === 'en'
             ? 'Live IVAC Date Server Open!'
             : 'লাইভ ডেট সার্ভার ওপেন হয়েছে!',
           langRef.current === 'en'
-            ? `${snapshot.availableDates.length} real date(s) open (${snapshot.endpointRevision}). Click Start to hit slots now.`
-            : `${snapshot.availableDates.length}টি আসল তারিখ ওপেন আছে (${snapshot.endpointRevision})। এখনই ডেট হিট শুরু করুন।`,
+            ? `${missionPartEn}${snapDates.length} open date(s)${dateListStr ? ': ' + dateListStr : ''}${slotListStr}. Click Start to hit slots now.`
+            : `${missionPartBn}${snapDates.length}টি তারিখ ওপেন আছে${dateListStr ? ': ' + dateListStr : ''}${slotListBn}। এখনই ডেট হিট শুরু করুন।`,
           audioRef.current.browserNotifications
         );
       }
@@ -2972,9 +2990,24 @@ export default function App() {
     (status: ExtLiveDateServerStatus) => {
       const checkedStr = new Date(status.checkedAt || Date.now()).toLocaleTimeString();
       const dates = Array.isArray(status.availableDates) ? status.availableDates : [];
+      const openSlots = Array.isArray(status.availableSlots) ? status.availableSlots : [];
       const isOpen = Boolean(status.serverOpen && dates.length > 0);
       const justOpened = !wasServerOpenRef.current && isOpen;
       wasServerOpenRef.current = isOpen;
+
+      const curProf = activeProfileRef.current;
+      const mObj = IVAC_MISSIONS.find((m) => m.id === curProf?.missionId) || IVAC_MISSIONS[0];
+      const cObj =
+        mObj?.centers.find((c) => c.id === curProf?.centerId) || mObj?.centers[0];
+      const resolvedMissionLabel =
+        status.missionLabel ||
+        (cObj?.nameEn ? cObj.nameEn : mObj?.nameEn || '');
+      const openSlotCount =
+        typeof status.openSlotCount === 'number' && status.openSlotCount > 0
+          ? status.openSlotCount
+          : openSlots.length > 0
+          ? openSlots.length
+          : dates.length;
 
       const revLabel =
         status.source === 'live_ivac_tab'
@@ -3004,6 +3037,9 @@ export default function App() {
           ...prev,
           serverOpen: isOpen,
           availableDates: dates,
+          availableSlots: openSlots,
+          openSlotCount: isOpen ? openSlotCount : 0,
+          missionLabel: resolvedMissionLabel,
           serverOpenedAt: isOpen ? prev.serverOpenedAt || checkedStr : null,
           source: status.source,
           portalUrl: status.portalUrl || prev.portalUrl,
@@ -3020,23 +3056,27 @@ export default function App() {
 
       if (justOpened && appEnabledRef.current) {
         playSlotFoundSound(audioRef.current);
+        const dateText = dates.slice(0, 5).join(', ');
+        const extraDates = dates.length > 5 ? ` +${dates.length - 5}` : '';
+        const slotTextEn =
+          openSlots.length > 0 ? ` · Open Slots (${openSlots.length}): ${openSlots.slice(0, 4).join(', ')}` : '';
+        const slotTextBn =
+          openSlots.length > 0 ? ` · ফাঁকা স্লট (${openSlots.length}টি): ${openSlots.slice(0, 4).join(', ')}` : '';
+        const centerPrefix = resolvedMissionLabel ? `${resolvedMissionLabel} · ` : '';
+
         triggerNotification(
           langRef.current === 'en' ? 'LIVE IVAC Date Server OPEN!' : 'লাইভ ডেট সার্ভার ওপেন হয়েছে!',
           langRef.current === 'en'
-            ? `${dates.length} real appointment date(s) released on live IVAC: ${dates.slice(0, 3).join(', ')}`
-            : `লাইভ IVAC সার্ভারে ${dates.length}টি আসল ডেট ছেড়েছে: ${dates.slice(0, 3).join(', ')}`,
+            ? `${centerPrefix}${dates.length} open date(s): ${dateText}${extraDates}${slotTextEn}`
+            : `${centerPrefix}${dates.length}টি তারিখ ওপেন: ${dateText}${extraDates}${slotTextBn}`,
           audioRef.current.browserNotifications
         );
         addLog(
           'slot',
-          `LIVE IVAC Date Server OPEN! ${dates.length} real date(s) detected: ${dates.slice(0, 4).join(', ')}`,
-          `লাইভ IVAC ডেট সার্ভার ওপেন হয়েছে! ${dates.length}টি আসল তারিখ শনাক্ত হয়েছে: ${dates.slice(0, 4).join(', ')}`,
+          `LIVE IVAC Date Server OPEN! ${centerPrefix}${dates.length} open date(s): ${dateText}${extraDates}${slotTextEn}`,
+          `লাইভ IVAC ডেট সার্ভার ওপেন হয়েছে! ${centerPrefix}${dates.length}টি তারিখ শনাক্ত হয়েছে: ${dateText}${extraDates}${slotTextBn}`,
           {id: 'server', label: 'Live Date Server'}
         );
-        const curProf = activeProfileRef.current;
-        const mObj = IVAC_MISSIONS.find((m) => m.id === curProf?.missionId) || IVAC_MISSIONS[0];
-        const cObj =
-          mObj?.centers.find((c) => c.id === curProf?.centerId) || mObj?.centers[0];
         recordSlotDropHistory(
           mObj?.nameEn || 'IVAC',
           cObj?.nameEn || 'Center',
@@ -3111,6 +3151,9 @@ export default function App() {
         serverOpen: isOpen,
         liveStatus: data.liveStatus || (isOpen ? 'dates_open' : 'open_ivac_tab'),
         availableDates: dates,
+        availableSlots: Array.isArray(data.availableSlots) ? data.availableSlots : [],
+        openSlotCount: typeof data.openSlotCount === 'number' ? data.openSlotCount : dates.length,
+        missionLabel: data.missionLabel,
         portalUrl: data.portalUrl || 'https://appointment.ivacbd.com/signin',
         httpStatus: data.httpStatus,
         latencyMs: data.latencyMs,

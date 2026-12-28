@@ -5164,6 +5164,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       updateBadge('hit');
       const s = await chrome.storage.local.get(['telegramConfig', 'activeProfile']);
       const ts = Date.now();
+      const openSlots = Array.isArray(msg.availableSlots) ? msg.availableSlots.slice(0, 8) : [];
+      const openDates = Array.isArray(msg.openDates) ? msg.openDates.slice(0, 8) : [];
+      const missionLabel = String(msg.missionLabel || s.activeProfile?.centerName || s.activeProfile?.missionName || s.activeProfile?.missionId || '').trim();
+      const slotInfo = openSlots.length > 0 ? \` · Slots (\${openSlots.length}): \${openSlots.slice(0, 4).join(', ')}\` : '';
+      const dateListInfo = openDates.length > 0 ? \` · Open dates: \${openDates.slice(0, 4).join(', ')}\` : '';
+      const missionInfo = missionLabel ? \`\${missionLabel} · \` : '';
       await chrome.storage.local.set({
         ivacState: 'paused',
         stageLabel: \`Slot Found: \${msg.date || 'Available'}\`,
@@ -5176,14 +5182,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       });
       await safeNotify(
         'Appointment Slot Found!',
-        \`Date \${msg.date || 'available'} is ready on IVAC portal. Proceed to payment.\`,
+        \`\${missionInfo}Date \${msg.date || 'available'} is ready\${slotInfo}\${dateListInfo}. Proceed to payment.\`,
         2
       );
-      await appendBgLog(\`SLOT FOUND: \${msg.date || 'Available'} — Paused for payment!\`);
+      await appendBgLog(\`SLOT FOUND: \${missionInfo}\${msg.date || 'Available'}\${slotInfo}\${dateListInfo} — Paused for payment!\`);
       if (s.telegramConfig?.enabled) {
         await sendTelegramAlert(
           s.telegramConfig,
-          \`[SLOT FOUND] Slot Master Pro 3.26.5\\nProfile: \${s.activeProfile?.label || 'Active'}\\nDate: \${msg.date || 'Available'}\`
+          \`[SLOT FOUND] Slot Master Pro 3.26.5\\nProfile: \${s.activeProfile?.label || 'Active'}\${missionLabel ? '\\nCenter: ' + missionLabel : ''}\\nDate: \${msg.date || 'Available'}\${openSlots.length > 0 ? '\\nOpen Slots (' + openSlots.length + '): ' + openSlots.join(', ') : ''}\${openDates.length > 0 ? '\\nAvailable Dates: ' + openDates.join(', ') : ''}\`
         );
       }
       return { ok: true };
@@ -5192,14 +5198,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   if (msg.type === 'REPORT_LIVE_DATE_SERVER_STATUS' && msg.status) {
     return runMessageAsync(async () => {
-      const prevStore = await chrome.storage.local.get(['liveDateServerStatus']);
+      const prevStore = await chrome.storage.local.get(['liveDateServerStatus', 'telegramConfig', 'activeProfile']);
       const prevOpen = Boolean(prevStore.liveDateServerStatus?.serverOpen);
+      const dates = Array.isArray(msg.status.availableDates) ? msg.status.availableDates.slice(0, 20) : [];
+      const openSlots = Array.isArray(msg.status.availableSlots) ? msg.status.availableSlots.slice(0, 12) : [];
+      const missionLabel = String(msg.status.missionLabel || prevStore.activeProfile?.centerName || prevStore.activeProfile?.missionName || prevStore.activeProfile?.missionId || '').trim();
+      const openSlotCount = Number(msg.status.openSlotCount || openSlots.length || dates.length || 0);
       const nextStatus = {
         source: 'live_ivac_tab',
         reachable: msg.status.reachable !== false,
-        serverOpen: Boolean(msg.status.serverOpen) && Array.isArray(msg.status.availableDates) && msg.status.availableDates.length > 0,
+        serverOpen: Boolean(msg.status.serverOpen) && dates.length > 0,
         liveStatus: msg.status.liveStatus || 'no_slots_yet',
-        availableDates: Array.isArray(msg.status.availableDates) ? msg.status.availableDates.slice(0, 20) : [],
+        availableDates: dates,
+        availableSlots: openSlots,
+        openSlotCount,
+        missionLabel,
         portalUrl: String(msg.status.portalUrl || 'https://appointment.ivacbd.com/'),
         httpStatus: Number(msg.status.httpStatus || 200),
         latencyMs: Number(msg.status.latencyMs || 0),
@@ -5211,12 +5224,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
       if (nextStatus.serverOpen && !prevOpen) {
         updateBadge('open');
+        const dateText = nextStatus.availableDates.slice(0, 5).join(', ');
+        const extraDates = nextStatus.availableDates.length > 5 ? \` +\${nextStatus.availableDates.length - 5}\` : '';
+        const slotText = nextStatus.availableSlots.length > 0
+          ? \` · Open Slots (\${nextStatus.availableSlots.length}): \${nextStatus.availableSlots.slice(0, 4).join(', ')}\`
+          : '';
+        const centerPrefix = nextStatus.missionLabel ? \`\${nextStatus.missionLabel} · \` : '';
         await safeNotify(
           'Live Date Server OPEN!',
-          \`\${nextStatus.availableDates.length} real date(s) opened on \${nextStatus.portalUrl}: \${nextStatus.availableDates.slice(0, 3).join(', ')}\`,
+          \`\${centerPrefix}\${nextStatus.availableDates.length} date(s) open: \${dateText}\${extraDates}\${slotText}\`,
           2
         );
-        await appendBgLog(\`LIVE DATE SERVER OPEN (\${nextStatus.availableDates.length} dates): \${nextStatus.availableDates.slice(0, 4).join(', ')}\`);
+        await appendBgLog(\`LIVE DATE SERVER OPEN · \${centerPrefix}\${nextStatus.availableDates.length} dates: \${dateText}\${extraDates}\${slotText}\`);
+        if (prevStore.telegramConfig?.enabled) {
+          await sendTelegramAlert(
+            prevStore.telegramConfig,
+            \`[DATE OPEN] Slot Master Pro 3.26.5\${nextStatus.missionLabel ? '\\nCenter: ' + nextStatus.missionLabel : ''}\\nOpen Dates (\${nextStatus.availableDates.length}): \${nextStatus.availableDates.join(', ')}\${nextStatus.availableSlots.length > 0 ? '\\nOpen Slots (' + nextStatus.availableSlots.length + '): ' + nextStatus.availableSlots.join(', ') : ''}\`
+          );
+        }
       } else if (!nextStatus.serverOpen && prevOpen) {
         const s = await chrome.storage.local.get(['appEnabled', 'ivacState']);
         updateBadge(s.appEnabled === false ? 'off' : s.ivacState || 'idle');
@@ -5234,14 +5259,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         for (const tab of ivacTabs) {
           const res = await sendToTabWithAutoInject(tab.id, { type: 'EXT_SCAN_DATE_SERVER' });
           if (res && res.ok && res.status) {
-            const prevStore = await chrome.storage.local.get(['liveDateServerStatus']);
+            const prevStore = await chrome.storage.local.get(['liveDateServerStatus', 'telegramConfig', 'activeProfile']);
             const prevOpen = Boolean(prevStore.liveDateServerStatus?.serverOpen);
+            const dates = Array.isArray(res.status.availableDates) ? res.status.availableDates.slice(0, 20) : [];
+            const openSlots = Array.isArray(res.status.availableSlots) ? res.status.availableSlots.slice(0, 12) : [];
+            const missionLabel = String(res.status.missionLabel || prevStore.activeProfile?.centerName || prevStore.activeProfile?.missionName || prevStore.activeProfile?.missionId || '').trim();
+            const openSlotCount = Number(res.status.openSlotCount || openSlots.length || dates.length || 0);
             const nextStatus = {
               source: 'live_ivac_tab',
               reachable: true,
-              serverOpen: Boolean(res.status.serverOpen) && Array.isArray(res.status.availableDates) && res.status.availableDates.length > 0,
+              serverOpen: Boolean(res.status.serverOpen) && dates.length > 0,
               liveStatus: res.status.liveStatus || 'no_slots_yet',
-              availableDates: Array.isArray(res.status.availableDates) ? res.status.availableDates.slice(0, 20) : [],
+              availableDates: dates,
+              availableSlots: openSlots,
+              openSlotCount,
+              missionLabel,
               portalUrl: tab.url || res.status.portalUrl || 'https://appointment.ivacbd.com/',
               httpStatus: 200,
               latencyMs: Number(res.status.latencyMs || 0),
@@ -5252,11 +5284,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             await chrome.storage.local.set({ liveDateServerStatus: nextStatus });
             if (nextStatus.serverOpen && !prevOpen) {
               updateBadge('open');
+              const dateText = nextStatus.availableDates.slice(0, 5).join(', ');
+              const extraDates = nextStatus.availableDates.length > 5 ? \` +\${nextStatus.availableDates.length - 5}\` : '';
+              const slotText = nextStatus.availableSlots.length > 0
+                ? \` · Open Slots (\${nextStatus.availableSlots.length}): \${nextStatus.availableSlots.slice(0, 4).join(', ')}\`
+                : '';
+              const centerPrefix = nextStatus.missionLabel ? \`\${nextStatus.missionLabel} · \` : '';
               await safeNotify(
                 'Live Date Server OPEN!',
-                \`\${nextStatus.availableDates.length} real date(s) opened on IVAC portal!\`,
+                \`\${centerPrefix}\${nextStatus.availableDates.length} date(s) open: \${dateText}\${extraDates}\${slotText}\`,
                 2
               );
+              await appendBgLog(\`LIVE DATE SERVER OPEN · \${centerPrefix}\${nextStatus.availableDates.length} dates: \${dateText}\${extraDates}\${slotText}\`);
+              if (prevStore.telegramConfig?.enabled) {
+                await sendTelegramAlert(
+                  prevStore.telegramConfig,
+                  \`[DATE OPEN] Slot Master Pro 3.26.5\${nextStatus.missionLabel ? '\\nCenter: ' + nextStatus.missionLabel : ''}\\nOpen Dates (\${nextStatus.availableDates.length}): \${nextStatus.availableDates.join(', ')}\${nextStatus.availableSlots.length > 0 ? '\\nOpen Slots (' + nextStatus.availableSlots.length + '): ' + nextStatus.availableSlots.join(', ') : ''}\`
+                );
+              }
             }
             return { ok: true, status: nextStatus };
           }
@@ -5282,10 +5327,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           latencyMs,
           checkedAt: Date.now(),
           noteEn: isCf
-            ? \`Live IVAC server HTTP \${httpStatus} (\${latencyMs}ms · Cloudflare/Busy). Open & sign in on appointment.ivacbd.com to monitor real date release live.\`
-            : \`Live IVAC portal reachable (HTTP \${httpStatus}, \${latencyMs}ms). Open & sign in on appointment.ivacbd.com so the extension triggers Date Open Signal the moment real dates appear.\`,
+            ? \`Live IVAC server HTTP \${httpStatus} (\${latencyMs}ms · Cloudflare/Busy). Open & sign in on appointment.ivacbd.com to monitor date release live.\`
+            : \`Live IVAC portal reachable (HTTP \${httpStatus}, \${latencyMs}ms). Open & sign in on appointment.ivacbd.com so the extension triggers Date Open Signal the moment dates appear.\`,
           noteBn: isCf
-            ? \`লাইভ IVAC সার্ভার HTTP \${httpStatus} (\${latencyMs}ms · Cloudflare/ব্যস্ত)। আসল ডেট ছাড়া মাত্র সিগনাল পেতে ক্রোমে appointment.ivacbd.com লগইন করে খোলা রাখুন।\`
+            ? \`লাইভ IVAC সার্ভার HTTP \${httpStatus} (\${latencyMs}ms · Cloudflare/ব্যস্ত)। ডেট ছাড়া মাত্র সিগনাল পেতে ক্রোমে appointment.ivacbd.com লগইন করে খোলা রাখুন।\`
             : \`লাইভ IVAC পোর্টাল অনলাইন (HTTP \${httpStatus}, \${latencyMs}ms)। ডেট ছাড়া মাত্র এক্সটেনশনে ওপেন সিগনাল পেতে appointment.ivacbd.com লগইন করে খোলা রাখুন।\`,
         };
         await chrome.storage.local.set({ liveDateServerStatus: nextStatus });
@@ -9349,7 +9394,15 @@ export function getExtensionContentJs(): string {
       reportLiveTabStage('slot_check');
 
       if (newlySelected) {
-        safeSendMessage({ type: 'SLOT_FOUND', date: label });
+        const detectedOpenSlots = scanOpenTimeSlots();
+        const missionLabel = String(profile?.centerName || profile?.missionName || profile?.missionId || '').trim();
+        safeSendMessage({
+          type: 'SLOT_FOUND',
+          date: label,
+          availableSlots: detectedOpenSlots,
+          openDates: allCandidates.slice(0, 8).map((c) => c.isoDate),
+          missionLabel,
+        });
         reportLiveStep(
           'slot_selected',
           \`Testing date \${label} (\${chosenIndex}/\${allCandidates.length}\${chosen.isPreferred ? ' · preferred' : ''}) — auto-booking!\`,
@@ -10920,6 +10973,67 @@ export function getExtensionContentJs(): string {
   let lastDateReportAt = 0;
   let lastDateReportOpen = null;
 
+  function scanOpenTimeSlots() {
+    const out = [];
+    const seen = new Set();
+    const pushSlot = (raw) => {
+      const clean = String(raw || '').replace(/\\s+/g, ' ').trim();
+      if (!clean || clean.length > 48) return;
+      const lower = clean.toLowerCase();
+      if (lower.includes('select') || lower.includes('choose') || lower.includes('unavailable') || lower.includes('full') || lower.includes('0 slot')) {
+        return;
+      }
+      if (!seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    };
+
+    const slotCandidates = Array.from(
+      document.querySelectorAll('button, label, [role="radio"], [role="option"], input[type="radio"]')
+    ).filter((el) => {
+      if (!isVisible(el) || el.disabled) return false;
+      if (el.closest('#slot-master-pro-hud') || el.closest('#slot-master-pro-login-bar')) return false;
+      if (el.getAttribute('aria-disabled') === 'true') return false;
+      const st = window.getComputedStyle(el);
+      if (st.pointerEvents === 'none') return false;
+      return true;
+    });
+
+    for (const el of slotCandidates) {
+      const txt = String(
+        el.innerText ||
+          el.textContent ||
+          (el.tagName === 'INPUT' ? el.parentElement?.innerText || '' : '') ||
+          ''
+      )
+        .replace(/\\s+/g, ' ')
+        .trim();
+      if (/\\b\\d{1,2}:\\d{2}\\s*(am|pm)?\\b/i.test(txt) || /\\b\\d+\\s*(slot|seat)s?\\s*(left|open|available)?\\b/i.test(txt)) {
+        pushSlot(txt);
+        if (out.length >= 12) break;
+      }
+    }
+
+    if (out.length < 12) {
+      const timeSelects = Array.from(document.querySelectorAll('select')).filter((sel) => {
+        if (!isVisible(sel) || sel.closest('#slot-master-pro-hud') || sel.closest('#slot-master-pro-login-bar')) return false;
+        const ctx = \`\${getFieldContext(sel)} \${sel.options[0]?.textContent || ''}\`.toLowerCase();
+        return ctx.includes('time') || ctx.includes('slot');
+      });
+      for (const sel of timeSelects) {
+        for (const opt of Array.from(sel.options)) {
+          if (opt.disabled || !opt.value) continue;
+          const label = String(opt.textContent || opt.value || '').trim();
+          if (label) pushSlot(label);
+          if (out.length >= 12) break;
+        }
+      }
+    }
+
+    return out;
+  }
+
   function scanLiveDateServerStatus() {
     const started = Date.now();
     const pathLower = String(location.pathname || '').toLowerCase();
@@ -10931,6 +11045,8 @@ export function getExtensionContentJs(): string {
         serverOpen: false,
         liveStatus: 'waiting_login',
         availableDates: [],
+        availableSlots: [],
+        openSlotCount: 0,
         portalUrl: location.href,
         httpStatus: 200,
         latencyMs: Math.max(1, Date.now() - started),
@@ -10951,6 +11067,8 @@ export function getExtensionContentJs(): string {
         serverOpen: false,
         liveStatus: 'cloudflare_or_busy',
         availableDates: [],
+        availableSlots: [],
+        openSlotCount: 0,
         portalUrl: location.href,
         httpStatus: 503,
         latencyMs: Math.max(1, Date.now() - started),
@@ -10991,7 +11109,7 @@ export function getExtensionContentJs(): string {
     }
 
     const dateSelects = Array.from(document.querySelectorAll('select')).filter((sel) => {
-      if (!isVisible(sel) || sel.closest('#slot-master-pro-hud')) return false;
+      if (!isVisible(sel) || sel.closest('#slot-master-pro-hud') || sel.closest('#slot-master-pro-login-bar')) return false;
       const ctx = \`\${getFieldContext(sel)} \${sel.options[0]?.textContent || ''}\`.toLowerCase();
       return (ctx.includes('date') || ctx.includes('appointment')) && !ctx.includes('birth') && !ctx.includes('dob') && !ctx.includes('issue') && !ctx.includes('expiry');
     });
@@ -11007,7 +11125,7 @@ export function getExtensionContentJs(): string {
         'button[data-date], td[data-date], button[name="day"]:not([disabled]), .rdp-day:not([disabled]), [role="gridcell"] button:not([disabled]), .flatpickr-day:not(.flatpickr-disabled), .react-datepicker__day:not(.react-datepicker__day--disabled), .datepicker-days td.day:not(.disabled), .ant-picker-cell:not(.ant-picker-cell-disabled), [data-available="true"]'
       )
     ).filter((el) => {
-      if (!isVisible(el) || el.disabled || el.closest('#slot-master-pro-hud')) return false;
+      if (!isVisible(el) || el.disabled || el.closest('#slot-master-pro-hud') || el.closest('#slot-master-pro-login-bar')) return false;
       if (el.classList.contains('disabled') || el.classList.contains('flatpickr-disabled')) return false;
       return true;
     });
@@ -11016,16 +11134,32 @@ export function getExtensionContentJs(): string {
     }
 
     if (foundDates.length > 0) {
+      const openSlots = scanOpenTimeSlots();
+      const missionLabel = String(
+        activeProfile?.centerName || activeProfile?.missionName || activeProfile?.missionId || ''
+      ).trim();
+      const slotInfoEn =
+        openSlots.length > 0
+          ? \` Open slots (\${openSlots.length}): \${openSlots.slice(0, 4).join(', ')}.\`
+          : '';
+      const slotInfoBn =
+        openSlots.length > 0
+          ? \` ফাঁকা স্লট (\${openSlots.length}টি): \${openSlots.slice(0, 4).join(', ')}।\`
+          : '';
+      const centerTag = missionLabel ? \`\${missionLabel} · \` : '';
       return {
         reachable: true,
         serverOpen: true,
         liveStatus: 'dates_open',
         availableDates: foundDates.slice(0, 20),
+        availableSlots: openSlots,
+        openSlotCount: openSlots.length || foundDates.length,
+        missionLabel,
         portalUrl: location.href,
         httpStatus: 200,
         latencyMs: Math.max(1, Date.now() - started),
-        noteEn: \`LIVE DATE SERVER OPEN on \${location.hostname}! \${foundDates.length} real date(s) available: \${foundDates.slice(0, 4).join(', ')}.\`,
-        noteBn: \`লাইভ \${location.hostname} সার্ভারে ডেট ওপেন হয়েছে! \${foundDates.length}টি আসল তারিখ খালি পাওয়া গেছে: \${foundDates.slice(0, 4).join(', ')}।\`,
+        noteEn: \`LIVE DATE SERVER OPEN on \${location.hostname}! \${centerTag}\${foundDates.length} date(s) available: \${foundDates.slice(0, 4).join(', ')}.\${slotInfoEn}\`,
+        noteBn: \`লাইভ \${location.hostname} সার্ভারে ডেট ওপেন হয়েছে! \${centerTag}\${foundDates.length}টি তারিখ খালি পাওয়া গেছে: \${foundDates.slice(0, 4).join(', ')}।\${slotInfoBn}\`,
       };
     }
 
@@ -11041,6 +11175,8 @@ export function getExtensionContentJs(): string {
       serverOpen: false,
       liveStatus: 'no_slots_yet',
       availableDates: [],
+      availableSlots: [],
+      openSlotCount: 0,
       portalUrl: location.href,
       httpStatus: 200,
       latencyMs: Math.max(1, Date.now() - started),
@@ -11062,7 +11198,10 @@ export function getExtensionContentJs(): string {
     lastDateReportOpen = snap.serverOpen;
     if (snap.serverOpen) {
       flashHud('DATE OPEN!');
-      setHudHint(\`LIVE OPEN: \${snap.availableDates.slice(0, 3).join(', ')}\`);
+      const slotHint = Array.isArray(snap.availableSlots) && snap.availableSlots.length > 0
+        ? \` · Slots: \${snap.availableSlots.slice(0, 2).join(', ')}\`
+        : '';
+      setHudHint(\`LIVE OPEN: \${snap.availableDates.slice(0, 3).join(', ')}\${slotHint}\`);
     }
     safeSendMessage({ type: 'REPORT_LIVE_DATE_SERVER_STATUS', status: snap });
   }
