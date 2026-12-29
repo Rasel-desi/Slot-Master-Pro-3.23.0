@@ -3705,8 +3705,9 @@ async function syncLiveAutomationRules(preferredOrigin) {
           method: 'GET',
           cache: 'no-store',
           credentials: 'include',
+          redirect: 'manual',
         });
-        if (!resp.ok) continue;
+        if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400) || !resp.ok) continue;
         const ct = String(resp.headers.get('content-type') || '').toLowerCase();
         if (ct.includes('text/html')) continue;
         const data = await resp.json().catch(() => null);
@@ -4298,11 +4299,16 @@ async function testRelayServer(urlOverride) {
   const cfg = await getRelayConfig();
   const base = (urlOverride || cfg.relayBaseUrl || DEFAULT_RELAY_BASE_URL).replace(/\\/+$/, '');
   try {
-    const resp = await fetch(\`\${base}/api/otp/health\`, { cache: 'no-store' });
-    const ct = (resp.headers.get('content-type') || '').toLowerCase();
-    if (!resp.ok || !ct.includes('application/json')) {
-      const errMsg = resp.status === 401 || resp.status === 403 || ct.includes('text/html')
-        ? 'Auth required — use public ais-pre URL'
+    const resp = await fetch(\`\${base}/api/otp/health\`, {
+      cache: 'no-store',
+      credentials: 'include',
+      redirect: 'manual',
+    });
+    const isAuthRedirect = resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400);
+    const ct = isAuthRedirect ? '' : (resp.headers.get('content-type') || '').toLowerCase();
+    if (isAuthRedirect || !resp.ok || !ct.includes('application/json')) {
+      const errMsg = isAuthRedirect || resp.status === 401 || resp.status === 403 || ct.includes('text/html')
+        ? 'Auth required — open Web Portal once to refresh session'
         : \`HTTP \${resp.status}\`;
       await chrome.storage.local.set({ relayStatus: 'error', relayError: errMsg });
       return { ok: false, error: errMsg };
@@ -4363,15 +4369,20 @@ async function pollAndroidOtp() {
       const url = \`\${cfg.relayBaseUrl}/api/otp/latest?pairingCode=\${encodeURIComponent(code)}&since=0\${expectedParam}\`;
       let resp;
       try {
-        resp = await fetch(url, { cache: 'no-store' });
+        resp = await fetch(url, {
+          cache: 'no-store',
+          credentials: 'include',
+          redirect: 'manual',
+        });
       } catch (netErr) {
         lastError = netErr?.message || 'Network error';
         continue;
       }
-      const ct = (resp.headers.get('content-type') || '').toLowerCase();
-      if (!resp.ok || !ct.includes('application/json')) {
-        lastError = ct.includes('text/html')
-          ? 'Relay URL redirected (use ais-pre URL)'
+      const isAuthRedirect = resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400);
+      const ct = isAuthRedirect ? '' : (resp.headers.get('content-type') || '').toLowerCase();
+      if (isAuthRedirect || !resp.ok || !ct.includes('application/json')) {
+        lastError = isAuthRedirect || ct.includes('text/html')
+          ? 'Server session refresh needed'
           : \`Relay HTTP \${resp.status}\`;
         continue;
       }
@@ -4497,6 +4508,8 @@ async function pollAndroidOtp() {
     if (latest.id) {
       fetch(\`\${cfg.relayBaseUrl}/api/otp/ack\`, {
         method: 'POST',
+        credentials: 'include',
+        redirect: 'manual',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pairingCode: matchedCode, id: latest.id }),
       }).catch(() => {});
@@ -6290,10 +6303,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         method: 'GET',
         cache: 'no-store',
         credentials: 'include',
+        redirect: 'manual',
       });
-      const ct = String(res.headers.get('content-type') || '').toLowerCase();
+      const isAuthRedirect = res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400);
+      const ct = isAuthRedirect ? '' : String(res.headers.get('content-type') || '').toLowerCase();
       const finalUrl = String(res.url || '');
       if (
+        isAuthRedirect ||
+        finalUrl.includes('applet-auth-bridge') ||
         finalUrl.includes('__cookie_check') ||
         finalUrl.includes('accounts.google.com') ||
         ct.includes('text/html')
@@ -6301,7 +6318,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return {
           ok: false,
           authRequired: true,
-          status: res.status,
+          status: res.status || 302,
           error: 'Preview session cookie required',
         };
       }
@@ -6326,16 +6343,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         method,
         cache: 'no-store',
         credentials: 'include',
-        redirect: 'follow',
+        redirect: 'manual',
       };
       if (method === 'POST' && typeof msg.body === 'string') {
         fetchOpts.headers = { 'Content-Type': 'text/plain;charset=UTF-8' };
         fetchOpts.body = msg.body;
       }
       const res = await fetch(targetUrl, fetchOpts);
-      const ct = String(res.headers.get('content-type') || '').toLowerCase();
+      const isAuthRedirect = res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400);
+      const ct = isAuthRedirect ? '' : String(res.headers.get('content-type') || '').toLowerCase();
       const finalUrl = String(res.url || '');
       if (
+        isAuthRedirect ||
+        finalUrl.includes('applet-auth-bridge') ||
         finalUrl.includes('__cookie_check') ||
         finalUrl.includes('accounts.google.com') ||
         ct.includes('text/html')
@@ -6343,7 +6363,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return {
           ok: false,
           authRequired: true,
-          status: res.status,
+          status: res.status || 302,
           error: 'Preview session cookie required',
         };
       }

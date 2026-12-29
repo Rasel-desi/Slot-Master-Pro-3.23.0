@@ -9,13 +9,13 @@ export const INITIAL_APP_VERSION = '3.26.0';
  * Current compiled build version. Each code release increments the patch digit:
  * 3.26.0 -> 3.26.1 -> 3.26.2 -> 3.26.3 ...
  */
-export const BUILD_APP_VERSION = '3.26.10';
+export const BUILD_APP_VERSION = '3.26.11';
 
 export const DEFAULT_RELEASE_NOTE_EN =
-  'Version 3.26.10 update: Fixed Preview dev service worker caching, added auth-load safety fallback, and made Chrome Extension & Updater 1-click accessible across both login and dashboard screens.';
+  'Version 3.26.11 update: Eliminated Chrome Extension startup CORS errors caused by proxy auth redirects (redirect: manual across background.js, updater, and runtime API calls).';
 
 export const DEFAULT_RELEASE_NOTE_BN =
-  'ভার্সন 3.26.10 আপডেট: Preview-তে পুরোনো ক্যাশ ও লোডিং আটকে যাওয়ার সমস্যা সমাধান করা হয়েছে এবং লগইন ও ড্যাশবোর্ড দুই জায়গাতেই সরাসরি "এক্সটেনশন" বাটন যুক্ত করা হয়েছে।';
+  'ভার্সন 3.26.11 আপডেট: এক্সটেনশন লোড দেওয়ার সময় aistudio.google.com/applet-auth-bridge রিডাইরেক্ট থেকে হওয়া CORS এরর সম্পূর্ণ বন্ধ করা হয়েছে।';
 
 export interface VersionChangelogEntry {
   version: string;
@@ -26,6 +26,19 @@ export interface VersionChangelogEntry {
 }
 
 export const VERSION_CHANGELOGS: VersionChangelogEntry[] = [
+  {
+    version: '3.26.11',
+    titleEn: 'Zero-Error Chrome Extension Load (CORS Redirect Fix)',
+    titleBn: 'এক্সটেনশন লোড CORS এরর স্থায়ী সমাধান',
+    itemsEn: [
+      'Switched all extension background & UI API fetches to redirect: manual so auth-bridge redirects never trigger CORS policy errors in chrome://extensions',
+      'Cleanly converts proxy auth redirects into silent authRequired states with zero red console errors',
+    ],
+    itemsBn: [
+      'এক্সটেনশনের ব্যাকগ্রাউন্ড ও UI-এর সব API কল redirect: manual করা হয়েছে যাতে chrome://extensions এ কোনো CORS এরর না আসে',
+      'প্রক্সি সেশন না থাকলে এরর না দেখিয়ে নীরবে authRequired হ্যান্ডেল করে',
+    ],
+  },
   {
     version: '3.26.10',
     titleEn: 'Preview Reliability & Direct Extension Access',

@@ -312,9 +312,13 @@ function sendBgUpdaterRequest<T>(
 }
 
 function isHtmlOrCookieGateResponse(res: Response): boolean {
+  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    return true;
+  }
   const ct = String(res.headers.get('content-type') || '').toLowerCase();
   const finalUrl = String(res.url || '');
   return (
+    finalUrl.includes('applet-auth-bridge') ||
     finalUrl.includes('__cookie_check') ||
     finalUrl.includes('accounts.google.com') ||
     ct.includes('text/html')
@@ -409,6 +413,7 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
         method: 'GET',
         cache: 'no-store',
         credentials: inExt ? 'include' : 'same-origin',
+        redirect: inExt ? 'manual' : 'follow',
       });
       if (isHtmlOrCookieGateResponse(res)) {
         authRequired = true;
@@ -607,6 +612,7 @@ export async function fetchLatestExtensionZipBlob(
       method: 'POST',
       cache: 'no-store',
       credentials: inExt ? 'include' : 'same-origin',
+      redirect: inExt ? 'manual' : 'follow',
       headers: {'Content-Type': 'text/plain;charset=UTF-8'},
       body: slimPayload,
     });
@@ -623,6 +629,7 @@ export async function fetchLatestExtensionZipBlob(
       method: 'GET',
       cache: 'no-store',
       credentials: inExt ? 'include' : 'same-origin',
+      redirect: inExt ? 'manual' : 'follow',
     });
     if (tier2) {
       if (apiBase) {

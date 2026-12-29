@@ -1422,6 +1422,29 @@ export function openPersistentExtensionWindow(extraQuery = ''): void {
 function patchExtensionFetch(): void {
   if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
   const nativeFetch = window.fetch.bind(window);
+  const fetchWithoutAuthBridgeCors = (targetUrl: string, init?: RequestInit): Promise<Response> => {
+    const mergedInit: RequestInit = {
+      ...init,
+      credentials: init?.credentials ?? 'include',
+      redirect: init?.redirect ?? 'manual',
+    };
+    return nativeFetch(targetUrl, mergedInit).then((resp) => {
+      if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            authRequired: true,
+            error: 'Server session required — open Web Portal once to refresh session.',
+          }),
+          {
+            status: 401,
+            headers: {'Content-Type': 'application/json'},
+          }
+        );
+      }
+      return resp;
+    });
+  };
   window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
     try {
       const apiBase = (
@@ -1431,10 +1454,10 @@ function patchExtensionFetch(): void {
       ).replace(/\/+$/, '');
 
       if (typeof input === 'string' && input.startsWith('/api/')) {
-        return nativeFetch(`${apiBase}${input}`, init);
+        return fetchWithoutAuthBridgeCors(`${apiBase}${input}`, init);
       }
       if (input instanceof URL && input.protocol === 'chrome-extension:' && input.pathname.startsWith('/api/')) {
-        return nativeFetch(`${apiBase}${input.pathname}${input.search}`, init);
+        return fetchWithoutAuthBridgeCors(`${apiBase}${input.pathname}${input.search}`, init);
       }
     } catch {
       // Fall through to native fetch
