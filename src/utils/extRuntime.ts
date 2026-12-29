@@ -98,6 +98,7 @@ declare global {
   interface Window {
     __SLOT_MASTER_IS_EXT__?: boolean;
     __SLOT_MASTER_API_BASE__?: string;
+    __SLOT_MASTER_UPDATE_ORIGIN__?: string;
     __SLOT_MASTER_BUILD_ID__?: string;
     __SLOT_MASTER_MANIFEST_VERSION__?: string;
     __SLOT_MASTER_BUILT_AT__?: string;
@@ -106,6 +107,8 @@ declare global {
 
 const DEFAULT_PUBLIC_API_BASE =
   'https://ais-pre-2dbncrn7wj7ufgxnr5pyhz-984495279464.asia-southeast1.run.app';
+const DEFAULT_DEV_UPDATE_ORIGIN =
+  'https://ais-dev-2dbncrn7wj7ufgxnr5pyhz-984495279464.asia-southeast1.run.app';
 const UI_STATE_KEY = 'ivac_pro_ext_ui_state_v1';
 const STORAGE_PROFILES_KEY = 'ivac_pro_profiles_v1';
 const STORAGE_PREFS_KEY = 'ivac_pro_prefs_v1';
@@ -143,6 +146,20 @@ export function getPublicOrigin(): string {
   }
   const origin = window.location.origin.replace(/\/+$/, '');
   return origin.includes('ais-dev-') ? origin.replace('ais-dev-', 'ais-pre-') : origin;
+}
+
+export function getPreferredUpdateOrigin(): string {
+  if (typeof window === 'undefined') return DEFAULT_DEV_UPDATE_ORIGIN;
+  if (isChromeExtension()) {
+    const explicit = window.__SLOT_MASTER_UPDATE_ORIGIN__ || '';
+    if (explicit) return explicit.replace(/\/+$/, '');
+    const apiBase = (window.__SLOT_MASTER_API_BASE__ || resolvedApiBase || DEFAULT_DEV_UPDATE_ORIGIN).replace(
+      /\/+$/,
+      ''
+    );
+    return apiBase;
+  }
+  return window.location.origin.replace(/\/+$/, '');
 }
 
 export function getInstalledExtensionBuildId(): string {
@@ -1102,8 +1119,55 @@ export async function readExtLivePaymentSlipEvent(): Promise<LivePaymentSlipCapt
   }
 }
 
-export function requestExtSyncLiveRules(): void {
-  sendExtMessage({type: 'SYNC_LIVE_RULES_NOW'});
+export function requestExtSyncLiveRules(preferredOrigin?: string): void {
+  sendExtMessage({type: 'SYNC_LIVE_RULES_NOW', preferredOrigin: preferredOrigin || ''});
+}
+
+export function requestExtSyncLiveRulesAsync(
+  preferredOrigin?: string
+): Promise<{ok: boolean; rulesVersion?: string; appVersion?: string}> {
+  if (!isChromeExtension() || !isExtContextValid()) {
+    return Promise.resolve({ok: false});
+  }
+  const ch = getChrome();
+  if (!ch?.runtime?.sendMessage) {
+    return Promise.resolve({ok: false});
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve({ok: false});
+      }
+    }, 10000);
+    try {
+      ch.runtime?.sendMessage?.(
+        {type: 'SYNC_LIVE_RULES_NOW', preferredOrigin: preferredOrigin || ''},
+        (resp) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          if (ch.runtime?.lastError) {
+            resolve({ok: false});
+            return;
+          }
+          const r = resp as {ok?: boolean; rules?: {rulesVersion?: string; appVersion?: string}} | undefined;
+          resolve({
+            ok: Boolean(r?.ok),
+            rulesVersion: r?.rules?.rulesVersion,
+            appVersion: r?.rules?.appVersion,
+          });
+        }
+      );
+    } catch {
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        resolve({ok: false});
+      }
+    }
+  });
 }
 
 export function openSafeExternalUrl(rawUrl: string): boolean {

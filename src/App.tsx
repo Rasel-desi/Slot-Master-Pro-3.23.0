@@ -4847,6 +4847,12 @@ export default function App() {
     let unsubSubDoc: (() => void) | null = null;
     let unsubCfgDoc: (() => void) | null = null;
     let unsubPendingReqs: (() => void) | null = null;
+    const authReadyGuardTimer =
+      typeof window !== 'undefined'
+        ? window.setTimeout(() => {
+            setAuthReady(true);
+          }, 4000)
+        : null;
     const unsubAuth = onAuthStateChanged(auth, (nextUser) => {
       if (unsubSubDoc) {
         unsubSubDoc();
@@ -4925,6 +4931,7 @@ export default function App() {
     });
 
     return () => {
+      if (authReadyGuardTimer !== null) window.clearTimeout(authReadyGuardTimer);
       unsubAuth();
       if (unsubSubDoc) unsubSubDoc();
       if (unsubCfgDoc) unsubCfgDoc();

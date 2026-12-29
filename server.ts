@@ -317,7 +317,7 @@ async function startServer() {
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Pairing-Code, Authorization');
     res.setHeader(
       'Access-Control-Expose-Headers',
-      'X-Extension-Build-Id, X-Extension-Built-At, Content-Disposition'
+      'X-Extension-Build-Id, X-Extension-Manifest-Version, X-Extension-Built-At, Content-Disposition'
     );
     if (req.method === 'OPTIONS') {
       res.status(204).end();
@@ -1874,7 +1874,13 @@ async function startServer() {
     const rawOrigin =
       typeof opts.rawOriginInput === 'string' && /^https?:\/\//i.test(opts.rawOriginInput.trim())
         ? opts.rawOriginInput.trim().replace(/\/+$/, '')
-        : relayOrigin;
+        : rawRelay;
+    const updateOrigin = rawOrigin;
+    const peerUpdateOrigin = updateOrigin.includes('ais-dev-')
+      ? updateOrigin.replace('ais-dev-', 'ais-pre-')
+      : updateOrigin.includes('ais-pre-')
+      ? updateOrigin.replace('ais-pre-', 'ais-dev-')
+      : '';
 
     const rawProfiles = (Array.isArray(opts.profilesInput)
       ? (opts.profilesInput as Record<string, unknown>[])
@@ -1956,6 +1962,7 @@ async function startServer() {
         'https://securetoken.googleapis.com/*',
         `${relayOrigin}/*`,
         `${rawOrigin}/*`,
+        ...(peerUpdateOrigin ? [`${peerUpdateOrigin}/*`] : []),
       ])
     );
 
@@ -2038,6 +2045,7 @@ async function startServer() {
       'ext-boot.js',
       `window.__SLOT_MASTER_IS_EXT__ = true;\n` +
         `window.__SLOT_MASTER_API_BASE__ = ${JSON.stringify(relayOrigin)};\n` +
+        `window.__SLOT_MASTER_UPDATE_ORIGIN__ = ${JSON.stringify(updateOrigin)};\n` +
         `window.__SLOT_MASTER_BUILD_ID__ = ${JSON.stringify(buildMeta.buildId)};\n` +
         `window.__SLOT_MASTER_MANIFEST_VERSION__ = ${JSON.stringify(buildMeta.manifestVersion)};\n` +
         `window.__SLOT_MASTER_BUILT_AT__ = ${JSON.stringify(buildMeta.builtAt)};\n` +
@@ -2108,13 +2116,14 @@ async function startServer() {
   function sendExtensionZipResponse(
     res: Response,
     zipBuffer: Buffer,
-    buildMeta: {buildId: string; builtAt: string}
+    buildMeta: {buildId: string; manifestVersion: string; builtAt: string}
   ) {
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
     res.setHeader('X-Extension-Build-Id', buildMeta.buildId);
+    res.setHeader('X-Extension-Manifest-Version', buildMeta.manifestVersion);
     res.setHeader('X-Extension-Built-At', buildMeta.builtAt);
     res.setHeader(
       'Content-Disposition',
@@ -2123,14 +2132,24 @@ async function startServer() {
     res.send(zipBuffer);
   }
 
+  function resolveRequestOrigin(req: Request): string | undefined {
+    const host = (req.get('x-forwarded-host') || req.get('host') || '').trim();
+    if (!host || /^(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?$/i.test(host)) {
+      return undefined;
+    }
+    const proto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+    return `${proto}://${host}`;
+  }
+
   // Preflight-free GET endpoint for 1-click direct folder updates & browser-tab downloads
   app.get('/api/extension/download-zip', async (req: Request, res: Response) => {
     try {
       const forceRebuild = req.query.force === '1';
+      const reqOrigin = resolveRequestOrigin(req);
       const relayOriginInput =
-        typeof req.query.relayOrigin === 'string' ? req.query.relayOrigin : undefined;
+        typeof req.query.relayOrigin === 'string' ? req.query.relayOrigin : reqOrigin;
       const rawOriginInput =
-        typeof req.query.rawOrigin === 'string' ? req.query.rawOrigin : undefined;
+        typeof req.query.rawOrigin === 'string' ? req.query.rawOrigin : reqOrigin;
       const {zipBuffer, buildMeta} = await buildExtensionZipPackage({
         forceRebuild,
         relayOriginInput,
@@ -2154,10 +2173,13 @@ async function startServer() {
           ? req.body
           : {}) as Record<string, unknown>;
         const forceRebuild = req.query.force === '1' || body.forceRebuild === true;
+        const reqOrigin = resolveRequestOrigin(req);
         const {zipBuffer, buildMeta} = await buildExtensionZipPackage({
           forceRebuild,
-          relayOriginInput: typeof body.relayOrigin === 'string' ? body.relayOrigin : undefined,
-          rawOriginInput: typeof body.rawOrigin === 'string' ? body.rawOrigin : undefined,
+          relayOriginInput:
+            typeof body.relayOrigin === 'string' ? body.relayOrigin : reqOrigin,
+          rawOriginInput:
+            typeof body.rawOrigin === 'string' ? body.rawOrigin : reqOrigin,
           profilesInput: body.profiles,
           prefsInput: body.prefs,
         });

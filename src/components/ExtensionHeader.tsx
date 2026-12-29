@@ -7,6 +7,7 @@ import {
   Moon,
   Plus,
   Power,
+  Puzzle,
   SlidersHorizontal,
   Sun,
   Smartphone,
@@ -433,7 +434,26 @@ export function ExtensionHeader({
         {/* Dedicated Second Utility Action Bar (Update · Sound · Language · Theme · Logout) */}
         <div className="border-t border-slate-100/90 dark:border-slate-800/80 bg-slate-50/90 dark:bg-[#0A1320]">
           <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between lg:justify-end gap-1.5 px-2.5 sm:px-4 md:px-6 py-1.5">
-            {/* 1. Update Button */}
+            {/* 1a. Direct Chrome Extension Button */}
+            <button
+              type="button"
+              onClick={() => onTabChange('extension')}
+              title={
+                lang === 'en'
+                  ? 'Open Chrome Extension download, setup & live updater'
+                  : 'ক্রোম এক্সটেনশন ডাউনলোড, সেটাপ ও আপডেট সেন্টার খুলুন'
+              }
+              className={`relative inline-flex h-8 flex-1 sm:flex-initial items-center justify-center gap-1 rounded-lg border px-2 sm:px-2.5 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer touch-manipulation ${
+                activeTab === 'extension'
+                  ? 'border-amber-500 bg-amber-500 text-slate-950'
+                  : 'border-amber-500/45 bg-amber-500/12 hover:bg-amber-500/22 text-amber-800 dark:text-amber-300'
+              }`}
+            >
+              <Puzzle className="h-3.5 w-3.5 shrink-0" />
+              <span>{lang === 'en' ? 'Extension' : 'এক্সটেনশন'}</span>
+            </button>
+
+            {/* 1b. Update Button */}
             {onOpenExtensionUpdater && (
               <button
                 type="button"

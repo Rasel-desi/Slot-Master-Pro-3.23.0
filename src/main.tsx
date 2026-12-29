@@ -12,6 +12,24 @@ const renderApp = () => {
   );
 };
 
+if (
+  import.meta.env.DEV &&
+  typeof window !== 'undefined' &&
+  window.location.protocol !== 'chrome-extension:' &&
+  'serviceWorker' in navigator
+) {
+  navigator.serviceWorker
+    .getRegistrations()
+    .then((regs) => {
+      for (const reg of regs) {
+        void reg.unregister();
+      }
+    })
+    .catch(() => {
+      // Ignore SW cleanup errors in sandboxed iframes
+    });
+}
+
 if (initExtensionRuntimeSync()) {
   void seedExtensionPresetsOnce().finally(renderApp);
 } else {

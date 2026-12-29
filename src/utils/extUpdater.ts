@@ -2,6 +2,8 @@ import type {Language, ProfileSettings} from '../types';
 import {
   getInstalledExtensionBuildId,
   getInstalledExtensionBuiltAt,
+  getInstalledExtensionManifestVersion,
+  getPreferredUpdateOrigin,
   getPublicOrigin,
   isChromeExtension,
 } from './extRuntime';
@@ -10,10 +12,12 @@ import {BUILD_APP_VERSION} from './appVersion';
 export interface ExtensionUpdateInfo {
   ok: boolean;
   appVersion: string;
+  manifestVersion?: string;
   currentBuildId: string;
   currentBuiltAt: string;
   latestBuildId: string;
   latestBuiltAt: string;
+  sourceOrigin?: string;
   fileCount: number;
   updateAvailable: boolean;
   checkedAt: string;
@@ -146,26 +150,78 @@ export function needsFullTabForFolderPicker(): boolean {
 }
 
 let lastWorkingUpdateOrigin = '';
+let lastOriginCheckedAtMs = 0;
+
+function parseNumericVersionTuple(raw?: string): number[] {
+  const clean = String(raw || '').trim().replace(/^v/i, '');
+  const match = clean.match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?/);
+  if (!match) return [0, 0, 0, 0];
+  return [
+    Number(match[1] || 0),
+    Number(match[2] || 0),
+    Number(match[3] || 0),
+    Number(match[4] || 0),
+  ];
+}
+
+function compareVersionTuples(a: string | undefined, b: string | undefined): number {
+  const ta = parseNumericVersionTuple(a);
+  const tb = parseNumericVersionTuple(b);
+  for (let i = 0; i < 4; i += 1) {
+    if (ta[i] !== tb[i]) return ta[i] > tb[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+function compareServerBuildFreshness(
+  a: {appVersion?: string; manifestVersion?: string; buildId?: string; builtAt?: string},
+  b: {appVersion?: string; manifestVersion?: string; buildId?: string; builtAt?: string}
+): number {
+  // 1. Compare base 3-part appVersion first (e.g. 3.26.7 > 3.26.6 > 3.26.5)
+  const appCmp = compareVersionTuples(a.appVersion || a.buildId, b.appVersion || b.buildId);
+  if (appCmp !== 0) return appCmp;
+  // 2. Compare builtAt timestamp (newer build always wins over older snapshot)
+  const aTime = a.builtAt ? Date.parse(a.builtAt) : 0;
+  const bTime = b.builtAt ? Date.parse(b.builtAt) : 0;
+  if (Number.isFinite(aTime) && Number.isFinite(bTime) && aTime !== bTime) {
+    return aTime > bTime ? 1 : -1;
+  }
+  // 3. Compare 4-part manifestVersion / buildId
+  return compareVersionTuples(a.manifestVersion || a.buildId, b.manifestVersion || b.buildId);
+}
 
 export function getCandidateUpdateOrigins(): string[] {
-  const primary = getPublicOrigin().replace(/\/+$/, '');
+  const preferred = getPreferredUpdateOrigin().replace(/\/+$/, '');
+  const publicOrigin = getPublicOrigin().replace(/\/+$/, '');
   const list: string[] = [];
   const pushUnique = (u: string) => {
     const clean = u.trim().replace(/\/+$/, '');
     if (clean && !list.includes(clean)) list.push(clean);
   };
   if (lastWorkingUpdateOrigin) pushUnique(lastWorkingUpdateOrigin);
-  pushUnique(primary);
-  if (primary.includes('ais-pre-')) {
-    pushUnique(primary.replace('ais-pre-', 'ais-dev-'));
-  } else if (primary.includes('ais-dev-')) {
-    pushUnique(primary.replace('ais-dev-', 'ais-pre-'));
+  // Always include live ais-dev- peer alongside ais-pre- so live updates are discovered even when shared snapshot is older
+  if (preferred.includes('ais-dev-')) {
+    pushUnique(preferred);
+    pushUnique(preferred.replace('ais-dev-', 'ais-pre-'));
+  } else if (preferred.includes('ais-pre-')) {
+    pushUnique(preferred.replace('ais-pre-', 'ais-dev-'));
+    pushUnique(preferred);
+  } else {
+    pushUnique(preferred);
+  }
+  if (publicOrigin) {
+    if (publicOrigin.includes('ais-pre-')) {
+      pushUnique(publicOrigin.replace('ais-pre-', 'ais-dev-'));
+    }
+    pushUnique(publicOrigin);
   }
   return list;
 }
 
 export function getActiveUpdateOrigin(): string {
-  return (lastWorkingUpdateOrigin || getPublicOrigin()).replace(/\/+$/, '');
+  if (lastWorkingUpdateOrigin) return lastWorkingUpdateOrigin.replace(/\/+$/, '');
+  const candidates = getCandidateUpdateOrigins();
+  return (candidates[0] || getPreferredUpdateOrigin()).replace(/\/+$/, '');
 }
 
 export async function hasRememberedDirPermission(): Promise<{
@@ -327,6 +383,7 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
   type VersionJson = {
     ok?: boolean;
     appVersion?: string;
+    manifestVersion?: string;
     buildId?: string;
     builtAt?: string;
     fileCount?: number;
@@ -334,12 +391,19 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
     error?: string;
   };
 
-  let data: VersionJson | null = null;
-  let authRequired = false;
-  let lastError = '';
+  type OriginProbeResult = {
+    apiBase: string;
+    data: VersionJson | null;
+    authRequired: boolean;
+    error: string;
+  };
 
-  for (const apiBase of candidateOrigins) {
+  const probeOrigin = async (apiBase: string): Promise<OriginProbeResult> => {
     const versionUrl = `${apiBase}/api/extension/version?t=${Date.now()}`;
+    let data: VersionJson | null = null;
+    let authRequired = false;
+    let lastError = '';
+
     try {
       const res = await fetch(versionUrl, {
         method: 'GET',
@@ -353,10 +417,8 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
         const parsed = (await res.json().catch(() => null)) as VersionJson | null;
         if (res.ok && parsed?.ok && parsed.buildId) {
           data = parsed;
-          if (apiBase) lastWorkingUpdateOrigin = apiBase;
           authRequired = false;
           lastError = '';
-          break;
         } else {
           lastError = parsed?.error || `HTTP ${res.status}`;
         }
@@ -381,10 +443,8 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
       );
       if (bgRes?.ok && bgRes.data?.buildId) {
         data = bgRes.data;
-        if (apiBase) lastWorkingUpdateOrigin = apiBase;
         authRequired = false;
         lastError = '';
-        break;
       } else if (bgRes?.authRequired) {
         authRequired = true;
         lastError = bgRes.error || lastError;
@@ -392,9 +452,30 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
         lastError = bgRes.error;
       }
     }
+
+    return {apiBase, data, authRequired, error: lastError};
+  };
+
+  // Probe ALL candidate origins (e.g. ais-dev- AND ais-pre-) in parallel and ALWAYS select the NEWEST build
+  const probeResults = await Promise.all(candidateOrigins.map((origin) => probeOrigin(origin)));
+
+  let best: OriginProbeResult | null = null;
+  let anyAuthRequired = false;
+  let firstError = '';
+
+  for (const res of probeResults) {
+    if (res.authRequired) anyAuthRequired = true;
+    if (!firstError && res.error) firstError = res.error;
+    if (res.data?.buildId) {
+      if (!best || !best.data) {
+        best = res;
+      } else if (compareServerBuildFreshness(res.data, best.data) > 0) {
+        best = res;
+      }
+    }
   }
 
-  if (!data || !data.buildId) {
+  if (!best || !best.data || !best.data.buildId) {
     return {
       ok: false,
       appVersion: BUILD_APP_VERSION,
@@ -405,24 +486,45 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
       fileCount: 0,
       updateAvailable: false,
       checkedAt,
-      authRequired: authRequired || (inExt && /failed to fetch/i.test(lastError)),
-      error: lastError || 'Could not reach update server.',
+      authRequired: anyAuthRequired || (inExt && /failed to fetch/i.test(firstError)),
+      error: firstError || 'Could not reach update server.',
     };
   }
 
-  const latestBuildId = data.buildId;
-  // Inside Chrome Extension: if installed buildId is missing (older ZIP before updater) or differs from server, update is available
-  const updateAvailable = inExt ? !currentBuildId || currentBuildId !== latestBuildId : false;
+  if (best.apiBase) {
+    lastWorkingUpdateOrigin = best.apiBase;
+    lastOriginCheckedAtMs = Date.now();
+  }
+
+  const data = best.data;
+  const latestBuildId = data.buildId || '';
+  const latestManifestVer = data.manifestVersion || '';
+  const installedManifestVer = getInstalledExtensionManifestVersion();
+  const isNewerThanInstalled =
+    !currentBuildId ||
+    currentBuildId !== latestBuildId ||
+    (Boolean(latestManifestVer) && latestManifestVer !== installedManifestVer);
+
+  // If the only reachable origin returned an OLDER version while the live ais-dev- origin needed auth, flag authRequired
+  const installedBaseApp = BUILD_APP_VERSION;
+  const serverIsOlderThanInstalled =
+    inExt && compareVersionTuples(data.appVersion || latestBuildId, installedBaseApp) < 0;
+
+  // Inside Chrome Extension: if installed buildId is missing (older ZIP before updater) or differs from server (and not older), update is available
+  const updateAvailable = inExt ? isNewerThanInstalled && !serverIsOlderThanInstalled : false;
 
   return {
     ok: true,
     appVersion: data.appVersion || BUILD_APP_VERSION,
+    manifestVersion: latestManifestVer || undefined,
     currentBuildId,
     currentBuiltAt,
     latestBuildId,
     latestBuiltAt: data.builtAt || '',
+    sourceOrigin: best.apiBase || (typeof window !== 'undefined' ? window.location.origin : ''),
     fileCount: Number(data.fileCount || 0),
     updateAvailable,
+    authRequired: serverIsOlderThanInstalled && anyAuthRequired,
     checkedAt,
     dateServer: data.dateServer,
   };
@@ -432,23 +534,20 @@ export async function fetchLatestExtensionZipBlob(
   profiles: ProfileSettings[],
   prefs?: Record<string, unknown>,
   lang: Language = 'bn'
-): Promise<{blob: Blob; buildId: string; fileName: string}> {
-  const relayOrigin = getPublicOrigin();
-  const rawOrigin =
-    typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)
-      ? window.location.origin.replace(/\/+$/, '')
-      : relayOrigin;
-
+): Promise<{blob: Blob; buildId: string; manifestVersion: string; sourceOrigin: string; fileName: string}> {
   const inExt = isChromeExtension();
+
+  // Always refresh the newest available update origin before downloading when inside the extension
+  if (inExt && (!lastWorkingUpdateOrigin || Date.now() - lastOriginCheckedAtMs > 15_000)) {
+    await checkExtensionUpdate().catch(() => null);
+  }
+
+  const relayOrigin = getPublicOrigin();
+  const preferredOrigin = getPreferredUpdateOrigin();
   const candidateOrigins = inExt ? getCandidateUpdateOrigins() : [''];
   const ts = Date.now();
-
-  const slimPayload = JSON.stringify({
-    profiles: sanitizeProfilesForUpdateZip(profiles),
-    prefs: prefs && typeof prefs === 'object' ? prefs : undefined,
-    relayOrigin,
-    rawOrigin,
-  });
+  const sanitizedProfiles = sanitizeProfilesForUpdateZip(profiles);
+  const safePrefs = prefs && typeof prefs === 'object' ? prefs : undefined;
 
   let sawAuthGate = false;
   let lastErrorMsg = '';
@@ -456,7 +555,7 @@ export async function fetchLatestExtensionZipBlob(
   const tryDirectFetch = async (
     url: string,
     init: RequestInit
-  ): Promise<{blob: Blob; buildId: string} | null> => {
+  ): Promise<{blob: Blob; buildId: string; manifestVersion: string} | null> => {
     try {
       const response = await fetch(url, init);
       if (isHtmlOrCookieGateResponse(response)) {
@@ -476,6 +575,7 @@ export async function fetchLatestExtensionZipBlob(
       return {
         blob: new Blob([buf], {type: 'application/zip'}),
         buildId: response.headers.get('X-Extension-Build-Id') || BUILD_APP_VERSION,
+        manifestVersion: response.headers.get('X-Extension-Manifest-Version') || '',
       };
     } catch (err) {
       lastErrorMsg = err instanceof Error ? err.message : 'Network error';
@@ -484,10 +584,23 @@ export async function fetchLatestExtensionZipBlob(
   };
 
   for (const apiBase of candidateOrigins) {
+    const resolvedRawOrigin =
+      apiBase ||
+      (typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)
+        ? window.location.origin.replace(/\/+$/, '')
+        : preferredOrigin);
+
+    const slimPayload = JSON.stringify({
+      profiles: sanitizedProfiles,
+      prefs: safePrefs,
+      relayOrigin,
+      rawOrigin: resolvedRawOrigin,
+    });
+
     const postUrl = `${apiBase}/api/extension/build-zip?t=${ts}`;
     const getUrl = `${apiBase}/api/extension/download-zip?t=${ts}&relayOrigin=${encodeURIComponent(
       relayOrigin
-    )}`;
+    )}&rawOrigin=${encodeURIComponent(resolvedRawOrigin)}`;
 
     // Tier 1: Preflight-free POST using text/plain (no OPTIONS preflight!) with slim payload + credentials
     const tier1 = await tryDirectFetch(postUrl, {
@@ -498,8 +611,11 @@ export async function fetchLatestExtensionZipBlob(
       body: slimPayload,
     });
     if (tier1) {
-      if (apiBase) lastWorkingUpdateOrigin = apiBase;
-      return {...tier1, fileName: 'Slot-Master-Pro-Extension.zip'};
+      if (apiBase) {
+        lastWorkingUpdateOrigin = apiBase;
+        lastOriginCheckedAtMs = Date.now();
+      }
+      return {...tier1, sourceOrigin: resolvedRawOrigin, fileName: 'Slot-Master-Pro-Extension.zip'};
     }
 
     // Tier 2: Preflight-free GET download endpoint (zero request body, works across strict proxies)
@@ -509,8 +625,11 @@ export async function fetchLatestExtensionZipBlob(
       credentials: inExt ? 'include' : 'same-origin',
     });
     if (tier2) {
-      if (apiBase) lastWorkingUpdateOrigin = apiBase;
-      return {...tier2, fileName: 'Slot-Master-Pro-Extension.zip'};
+      if (apiBase) {
+        lastWorkingUpdateOrigin = apiBase;
+        lastOriginCheckedAtMs = Date.now();
+      }
+      return {...tier2, sourceOrigin: resolvedRawOrigin, fileName: 'Slot-Master-Pro-Extension.zip'};
     }
 
     // Tier 3: Inside Chrome Extension, proxy through MV3 background service worker (host_permissions bypasses CORS)
@@ -536,10 +655,15 @@ export async function fetchLatestExtensionZipBlob(
           90000
         );
         if (bgRes?.ok && bgRes.base64) {
-          if (apiBase) lastWorkingUpdateOrigin = apiBase;
+          if (apiBase) {
+            lastWorkingUpdateOrigin = apiBase;
+            lastOriginCheckedAtMs = Date.now();
+          }
           return {
             blob: decodeBase64ToZipBlob(bgRes.base64),
             buildId: bgRes.buildId || BUILD_APP_VERSION,
+            manifestVersion: '',
+            sourceOrigin: resolvedRawOrigin,
             fileName: 'Slot-Master-Pro-Extension.zip',
           };
         }
@@ -575,12 +699,32 @@ function extractBuildIdFromBootJs(content: string): string {
   return match ? match[1] : '';
 }
 
+function extractManifestVersionFromJson(content: string): string {
+  try {
+    const parsed = JSON.parse(content) as {version?: string};
+    return typeof parsed?.version === 'string' ? parsed.version.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 async function readFolderBuildId(dirHandle: FileSystemDirectoryHandle): Promise<string> {
   try {
     const bootHandle = await dirHandle.getFileHandle('ext-boot.js');
     const file = await bootHandle.getFile();
     const text = await file.text();
     return extractBuildIdFromBootJs(text);
+  } catch {
+    return '';
+  }
+}
+
+async function readFolderManifestVersion(dirHandle: FileSystemDirectoryHandle): Promise<string> {
+  try {
+    const manifestHandle = await dirHandle.getFileHandle('manifest.json');
+    const file = await manifestHandle.getFile();
+    const text = await file.text();
+    return extractManifestVersionFromJson(text);
   } catch {
     return '';
   }
@@ -632,9 +776,12 @@ export async function performDirectFolderUpdate(options: {
   onProgress?: (p: DirectUpdateProgress) => void;
 }): Promise<{
   buildId: string;
+  manifestVersion: string;
+  sourceOrigin: string;
   writtenCount: number;
   folderName: string;
   previousFolderBuildId: string;
+  previousManifestVersion: string;
   folderMismatchWarning: boolean;
 }> {
   const {profiles, prefs, lang, forceRepick = false, onProgress} = options;
@@ -663,16 +810,22 @@ export async function performDirectFolderUpdate(options: {
     const saved = await loadRememberedExtensionDir();
     if (saved) {
       try {
-        const perm =
-          (await saved.queryPermission?.({mode: 'readwrite'})) ||
-          (await saved.requestPermission?.({mode: 'readwrite'}));
-        if (perm === 'granted') {
+        const currentPerm = await saved.queryPermission?.({mode: 'readwrite'});
+        if (currentPerm === 'granted') {
           dirHandle = saved;
         } else if (saved.requestPermission) {
           const requested = await saved.requestPermission({mode: 'readwrite'});
-          if (requested === 'granted') dirHandle = saved;
+          if (requested === 'granted') {
+            dirHandle = saved;
+          } else {
+            throw new DOMException('Permission denied for linked extension folder.', 'AbortError');
+          }
         }
-      } catch {
+      } catch (permErr) {
+        const name = permErr instanceof DOMException ? permErr.name : '';
+        if (name === 'SecurityError' || name === 'NotAllowedError' || name === 'AbortError') {
+          throw permErr;
+        }
         dirHandle = null;
       }
     }
@@ -688,24 +841,32 @@ export async function performDirectFolderUpdate(options: {
   await verifyValidExtensionFolder(dirHandle, lang);
   await saveRememberedExtensionDir(dirHandle);
 
-  // Inspect previous build ID in the chosen folder to detect if user selected a different folder than Chrome loaded
+  // Inspect previous build ID & manifest version in the chosen folder to detect if user selected a different folder than Chrome loaded
   const previousFolderBuildId = await readFolderBuildId(dirHandle);
+  const previousManifestVersion = await readFolderManifestVersion(dirHandle);
   const installedBuildId = getInstalledExtensionBuildId();
+  const installedManifestVersion = getInstalledExtensionManifestVersion();
   const folderMismatchWarning = Boolean(
     isChromeExtension() &&
-      installedBuildId &&
-      previousFolderBuildId &&
-      previousFolderBuildId !== installedBuildId
+      ((installedBuildId && previousFolderBuildId && previousFolderBuildId !== installedBuildId) ||
+        (installedManifestVersion &&
+          previousManifestVersion &&
+          previousManifestVersion !== installedManifestVersion))
   );
 
   onProgress?.({phase: 'downloading', written: 0, total: 0});
-  const {blob, buildId: headerBuildId} = await fetchLatestExtensionZipBlob(profiles, prefs, lang);
+  const {
+    blob,
+    buildId: headerBuildId,
+    manifestVersion: headerManifestVersion,
+    sourceOrigin,
+  } = await fetchLatestExtensionZipBlob(profiles, prefs, lang);
 
   onProgress?.({phase: 'extracting', written: 0, total: 0});
   const {default: JSZip} = await import('jszip');
   const zip = await JSZip.loadAsync(blob);
 
-  // Resolve exact buildId directly from ZIP's ext-boot.js as primary source of truth
+  // Resolve exact buildId & manifest version directly from ZIP contents as primary source of truth
   let resolvedBuildId = headerBuildId;
   const zipBootEntry = zip.file('ext-boot.js');
   if (zipBootEntry) {
@@ -714,6 +875,35 @@ export async function performDirectFolderUpdate(options: {
     if (parsedFromZip) {
       resolvedBuildId = parsedFromZip;
     }
+  }
+
+  let resolvedManifestVersion = headerManifestVersion;
+  const zipManifestEntry = zip.file('manifest.json');
+  if (zipManifestEntry) {
+    const zipManifestText = await zipManifestEntry.async('string');
+    const parsedVer = extractManifestVersionFromJson(zipManifestText);
+    if (parsedVer) {
+      resolvedManifestVersion = parsedVer;
+    }
+  }
+
+  // Anti-downgrade guard: never silently overwrite a newer installed extension with an older shared/stale snapshot
+  const installedBaseVersion = BUILD_APP_VERSION;
+  const zipBaseVersion = (resolvedManifestVersion || resolvedBuildId || '')
+    .split('.')
+    .slice(0, 3)
+    .join('.');
+  if (
+    isChromeExtension() &&
+    zipBaseVersion &&
+    compareVersionTuples(zipBaseVersion, installedBaseVersion) < 0
+  ) {
+    throw new ExtensionUpdateFetchError(
+      'PREVIEW_AUTH_REQUIRED',
+      lang === 'en'
+        ? `Update blocked to prevent downgrade: server returned older v${resolvedManifestVersion || resolvedBuildId} while you already have v${installedBaseVersion}. Click "Open Web Portal" to sign in to the live server, then retry.`
+        : `পুরোনো ভার্সনে ডাউনগ্রেড আটকে দেওয়া হয়েছে: সার্ভার থেকে পুরোনো v${resolvedManifestVersion || resolvedBuildId} এসেছে, কিন্তু আপনার কাছে ইতিমধ্যেই v${installedBaseVersion} আছে। নিচের "ওয়েব পোর্টাল খুলুন" ক্লিক করে লাইভ সার্ভার সেশন চালু করুন এবং আবার চেষ্টা করুন।`
+    );
   }
 
   const fileEntries = Object.values(zip.files).filter((f) => !f.dir);
@@ -771,13 +961,21 @@ export async function performDirectFolderUpdate(options: {
     });
   }
 
-  // Post-write verification: read back ext-boot.js from disk to confirm the new build landed properly
+  // Post-write verification: read back ext-boot.js & manifest.json from disk to confirm the new build landed properly
   const verifiedBuildId = await readFolderBuildId(dirHandle);
+  const verifiedManifestVersion = await readFolderManifestVersion(dirHandle);
   if (resolvedBuildId && resolvedBuildId !== BUILD_APP_VERSION && verifiedBuildId !== resolvedBuildId) {
     throw new Error(
       lang === 'en'
         ? `Disk write verification failed (expected ${resolvedBuildId}, found ${verifiedBuildId || 'none'}). Please pick your extension folder again.`
         : `ডিস্কে ফাইল যাচাই ব্যর্থ হয়েছে (প্রত্যাশিত ${resolvedBuildId}, পাওয়া গেছে ${verifiedBuildId || 'কিছুই না'})। অনুগ্রহ করে ফোল্ডারটি আবার বাছাই করুন।`
+    );
+  }
+  if (resolvedManifestVersion && verifiedManifestVersion && verifiedManifestVersion !== resolvedManifestVersion) {
+    throw new Error(
+      lang === 'en'
+        ? `manifest.json verification failed (expected ${resolvedManifestVersion}, found ${verifiedManifestVersion}). Please pick your extension folder again.`
+        : `manifest.json যাচাই ব্যর্থ হয়েছে (প্রত্যাশিত ${resolvedManifestVersion}, পাওয়া গেছে ${verifiedManifestVersion})। অনুগ্রহ করে ফোল্ডারটি আবার বাছাই করুন।`
     );
   }
 
@@ -794,9 +992,12 @@ export async function performDirectFolderUpdate(options: {
   onProgress?.({phase: 'done', written, total});
   return {
     buildId: resolvedBuildId,
+    manifestVersion: resolvedManifestVersion || verifiedManifestVersion || BUILD_APP_VERSION,
+    sourceOrigin,
     writtenCount: written,
     folderName: dirHandle.name,
     previousFolderBuildId,
+    previousManifestVersion,
     folderMismatchWarning,
   };
 }

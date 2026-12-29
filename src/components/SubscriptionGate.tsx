@@ -21,6 +21,7 @@ import {
   MessageCircle,
   Moon,
   PlayCircle,
+  Puzzle,
   RefreshCw,
   Send,
   ShieldAlert,
@@ -933,21 +934,31 @@ export function SubscriptionGate({
         {/* Dedicated Second Action Bar below Main Title Bar */}
         <div className="border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/90 dark:bg-[#0A1320]">
           <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between sm:justify-end gap-1.5 px-3 sm:px-4 py-1.5">
-            {isExtensionMode && (
-              <button
-                type="button"
-                onClick={() => setQuickUpdaterOpen(true)}
-                title={
-                  lang === 'en'
-                    ? 'Update Chrome Extension without removing it'
-                    : 'রিমুভ না করেই এক্সটেনশন আপডেট করুন'
-                }
-                className="inline-flex h-8 items-center gap-1 rounded-lg border border-emerald-500/50 bg-emerald-500/12 hover:bg-emerald-500/22 px-2.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
+            <button
+              type="button"
+              onClick={() => setQuickUpdaterOpen(true)}
+              title={
+                lang === 'en'
+                  ? 'Download or update Chrome Extension without removing it'
+                  : 'ক্রোম এক্সটেনশন ডাউনলোড বা রিমুভ ছাড়াই আপডেট করুন'
+              }
+              className="inline-flex h-8 items-center gap-1 rounded-lg border border-emerald-500/50 bg-emerald-500/12 hover:bg-emerald-500/22 px-2.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {isExtensionMode ? (
                 <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
-                <span>{lang === 'en' ? 'Update' : 'আপডেট'}</span>
-              </button>
-            )}
+              ) : (
+                <Puzzle className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>
+                {isExtensionMode
+                  ? lang === 'en'
+                    ? 'Update'
+                    : 'আপডেট'
+                  : lang === 'en'
+                  ? 'Extension / Update'
+                  : 'এক্সটেনশন / আপডেট'}
+              </span>
+            </button>
             <button
               type="button"
               onClick={() => onLangChange(lang === 'en' ? 'bn' : 'en')}
@@ -2567,13 +2578,11 @@ export function SubscriptionGate({
         WhatsApp: 01740610375
       </footer>
 
-      {isExtensionMode && (
-        <ExtensionQuickUpdaterModal
-          open={quickUpdaterOpen}
-          onClose={() => setQuickUpdaterOpen(false)}
-          lang={lang}
-        />
-      )}
+      <ExtensionQuickUpdaterModal
+        open={quickUpdaterOpen}
+        onClose={() => setQuickUpdaterOpen(false)}
+        lang={lang}
+      />
     </div>
   );
 }

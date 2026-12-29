@@ -9,13 +9,13 @@ export const INITIAL_APP_VERSION = '3.26.0';
  * Current compiled build version. Each code release increments the patch digit:
  * 3.26.0 -> 3.26.1 -> 3.26.2 -> 3.26.3 ...
  */
-export const BUILD_APP_VERSION = '3.26.6';
+export const BUILD_APP_VERSION = '3.26.10';
 
 export const DEFAULT_RELEASE_NOTE_EN =
-  'Version 3.26.6 update: Live logged-in panel status in the main titlebar, jitter-free 1-click Extension Updater with Chrome Side Panel full-tab handoff, automatic build version numbering on every update, plus MAIN-world IVAC Confirm modal click and Auto PDF Upload fixes.';
+  'Version 3.26.10 update: Fixed Preview dev service worker caching, added auth-load safety fallback, and made Chrome Extension & Updater 1-click accessible across both login and dashboard screens.';
 
 export const DEFAULT_RELEASE_NOTE_BN =
-  'ভার্সন 3.26.6 আপডেট: ড্যাশবোর্ডের মেইন টাইটেলবারে লগইনকৃত প্যানেল স্ট্যাটাস, নড়াচড়ামুক্ত ১-ক্লিক এক্সটেনশন আপডেটার, প্রতি আপডেটে অটো ভার্সন পরিবর্তন এবং IVAC Confirm পপআপ ও অটো PDF আপলোড ফিক্স যুক্ত হয়েছে।';
+  'ভার্সন 3.26.10 আপডেট: Preview-তে পুরোনো ক্যাশ ও লোডিং আটকে যাওয়ার সমস্যা সমাধান করা হয়েছে এবং লগইন ও ড্যাশবোর্ড দুই জায়গাতেই সরাসরি "এক্সটেনশন" বাটন যুক্ত করা হয়েছে।';
 
 export interface VersionChangelogEntry {
   version: string;
@@ -26,6 +26,51 @@ export interface VersionChangelogEntry {
 }
 
 export const VERSION_CHANGELOGS: VersionChangelogEntry[] = [
+  {
+    version: '3.26.10',
+    titleEn: 'Preview Reliability & Direct Extension Access',
+    titleBn: 'Preview স্থায়িত্ব ও সরাসরি এক্সটেনশন অ্যাক্সেস',
+    itemsEn: [
+      'Disabled dev-mode service worker caching and auto-cleared stale dev workers so Preview always loads cleanly',
+      'Added a 4-second auth safety guard so iframe Preview never hangs on the verification spinner',
+      'Added always-visible Extension & Update buttons on both the Subscription/Login header and main dashboard toolbar',
+    ],
+    itemsBn: [
+      'ডেভ Preview-তে পুরোনো সার্ভিস ওয়ার্কার ক্যাশ বন্ধ ও অটো-ক্লিয়ার করা হয়েছে যাতে Preview কখনো ফাঁকা না থাকে',
+      'অথ ভেরিফিকেশন স্পিনার আটকে না থাকার জন্য ৪ সেকেন্ডের সেফটি গার্ড যুক্ত হয়েছে',
+      'লগইন/সাবস্ক্রিপশন পেজ এবং ড্যাশবোর্ডের টপ বারে সরাসরি ১-ক্লিক "এক্সটেনশন" ও "আপডেট" বাটন দেখানো হয়েছে',
+    ],
+  },
+  {
+    version: '3.26.8',
+    titleEn: 'Direct In-Extension 1-Click Update (Zero Save-to-Folder)',
+    titleBn: 'এক্সটেনশনের ভেতরেই সরাসরি ১-ক্লিক আপডেট',
+    itemsEn: [
+      'Instant zero-folder live sync updates IVAC automation rules, date server & selectors directly inside Chrome Extension',
+      'In-place engine updates attempt direct permission inside the extension without forcing folder browsing or ZIP downloads',
+      'Dual-origin live rules sync (Live Dev + Shared) ensures the newest rules and features always apply immediately',
+    ],
+    itemsBn: [
+      'ফোল্ডার বা ডাউনলোড ছাড়াই এক্সটেনশনের ভেতরে তাৎক্ষণিক লাইভ IVAC রুলস ও ডেট-সার্ভার আপডেট',
+      'নতুন ভার্সন আলাদা ফোল্ডারে সেভ না হয়ে লিংক করা এক্সটেনশনেই ১-ক্লিকে ইন-প্লেস আপডেট ও অটো-রিলোড',
+      'Live Dev ও Shared দুই সার্ভার থেকে সর্বশেষ রুলস ও ফিচার স্বয়ংক্রিয়ভাবে সিঙ্ক হয়',
+    ],
+  },
+  {
+    version: '3.26.7',
+    titleEn: 'Guaranteed New-Feature Delivery & Anti-Downgrade Updater',
+    titleBn: 'নতুন ফিচার নিশ্চিতকারী স্মার্ট ও অ্যান্টি-ডাউনগ্রেড আপডেটার',
+    itemsEn: [
+      'Updater now checks both live Dev and Shared servers simultaneously and always downloads the newest version',
+      'Blocks accidental downgrades from stale preview snapshots and verifies manifest.json + ext-boot.js on disk',
+      'Detects Chrome unpacked folder mismatch before reloading so you never reload an untouched old folder',
+    ],
+    itemsBn: [
+      'আপডেটার এখন লাইভ Dev ও Shared দুই সার্ভার একসাথে চেক করে সবসময় সর্বশেষ নতুন ভার্সন ডাউনলোড করবে',
+      'পুরোনো স্ন্যাপশট থেকে ভুলক্রমে ডাউনগ্রেড হওয়া আটকায় এবং ডিস্কে নতুন ফাইল ও manifest.json যাচাই করে',
+      'Chrome অন্য ফোল্ডার থেকে লোড করা থাকলে রিলোডের আগেই সতর্কবার্তা দেখায় যাতে পুরোনো ফিচার না থেকে যায়',
+    ],
+  },
   {
     version: '3.26.6',
     titleEn: 'Titlebar Panel Status, Stable Updater & Auto PDF Upload',
