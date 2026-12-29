@@ -134,6 +134,40 @@ export function isNarrowExtensionPopup(): boolean {
   }
 }
 
+export function needsFullTabForFolderPicker(): boolean {
+  if (!isChromeExtension() || typeof window === 'undefined') return false;
+  try {
+    const mode = new URLSearchParams(window.location.search).get('mode') || '';
+    // Chrome MV3 Side Panel & Toolbar Popup both restrict/dismiss showDirectoryPicker & requestPermission
+    return mode !== 'tab' && mode !== 'window';
+  } catch {
+    return true;
+  }
+}
+
+let lastWorkingUpdateOrigin = '';
+
+export function getCandidateUpdateOrigins(): string[] {
+  const primary = getPublicOrigin().replace(/\/+$/, '');
+  const list: string[] = [];
+  const pushUnique = (u: string) => {
+    const clean = u.trim().replace(/\/+$/, '');
+    if (clean && !list.includes(clean)) list.push(clean);
+  };
+  if (lastWorkingUpdateOrigin) pushUnique(lastWorkingUpdateOrigin);
+  pushUnique(primary);
+  if (primary.includes('ais-pre-')) {
+    pushUnique(primary.replace('ais-pre-', 'ais-dev-'));
+  } else if (primary.includes('ais-dev-')) {
+    pushUnique(primary.replace('ais-dev-', 'ais-pre-'));
+  }
+  return list;
+}
+
+export function getActiveUpdateOrigin(): string {
+  return (lastWorkingUpdateOrigin || getPublicOrigin()).replace(/\/+$/, '');
+}
+
 export async function hasRememberedDirPermission(): Promise<{
   saved: boolean;
   granted: boolean;
@@ -288,8 +322,7 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
   const currentBuiltAt = getInstalledExtensionBuiltAt();
   const checkedAt = new Date().toISOString();
   const inExt = isChromeExtension();
-  const apiBase = inExt ? getPublicOrigin() : '';
-  const versionUrl = `${apiBase}/api/extension/version?t=${Date.now()}`;
+  const candidateOrigins = inExt ? getCandidateUpdateOrigins() : [''];
 
   type VersionJson = {
     ok?: boolean;
@@ -305,47 +338,59 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
   let authRequired = false;
   let lastError = '';
 
-  try {
-    const res = await fetch(versionUrl, {
-      method: 'GET',
-      cache: 'no-store',
-      credentials: inExt ? 'include' : 'same-origin',
-    });
-    if (isHtmlOrCookieGateResponse(res)) {
-      authRequired = true;
-      lastError = 'Preview session cookie required';
-    } else {
-      const parsed = (await res.json().catch(() => null)) as VersionJson | null;
-      if (res.ok && parsed?.ok && parsed.buildId) {
-        data = parsed;
+  for (const apiBase of candidateOrigins) {
+    const versionUrl = `${apiBase}/api/extension/version?t=${Date.now()}`;
+    try {
+      const res = await fetch(versionUrl, {
+        method: 'GET',
+        cache: 'no-store',
+        credentials: inExt ? 'include' : 'same-origin',
+      });
+      if (isHtmlOrCookieGateResponse(res)) {
+        authRequired = true;
+        lastError = 'Preview session cookie required';
       } else {
-        lastError = parsed?.error || `HTTP ${res.status}`;
+        const parsed = (await res.json().catch(() => null)) as VersionJson | null;
+        if (res.ok && parsed?.ok && parsed.buildId) {
+          data = parsed;
+          if (apiBase) lastWorkingUpdateOrigin = apiBase;
+          authRequired = false;
+          lastError = '';
+          break;
+        } else {
+          lastError = parsed?.error || `HTTP ${res.status}`;
+        }
       }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'Network error';
     }
-  } catch (err) {
-    lastError = err instanceof Error ? err.message : 'Network error';
-  }
 
-  // Fallback to MV3 background service worker (bypasses CORS inside Chrome Extension)
-  if (!data && inExt) {
-    const bgRes = await sendBgUpdaterRequest<{
-      ok?: boolean;
-      authRequired?: boolean;
-      data?: VersionJson;
-      error?: string;
-    }>({
-      type: 'BG_CHECK_EXTENSION_VERSION',
-      url: versionUrl,
-    });
-    if (bgRes?.ok && bgRes.data?.buildId) {
-      data = bgRes.data;
-      authRequired = false;
-      lastError = '';
-    } else if (bgRes?.authRequired) {
-      authRequired = true;
-      lastError = bgRes.error || lastError;
-    } else if (bgRes?.error && bgRes.error !== 'Unknown action') {
-      lastError = bgRes.error;
+    // Fallback to MV3 background service worker (bypasses CORS inside Chrome Extension)
+    if (!data && inExt) {
+      const bgRes = await sendBgUpdaterRequest<{
+        ok?: boolean;
+        authRequired?: boolean;
+        data?: VersionJson;
+        error?: string;
+      }>(
+        {
+          type: 'BG_CHECK_EXTENSION_VERSION',
+          url: versionUrl,
+        },
+        30000
+      );
+      if (bgRes?.ok && bgRes.data?.buildId) {
+        data = bgRes.data;
+        if (apiBase) lastWorkingUpdateOrigin = apiBase;
+        authRequired = false;
+        lastError = '';
+        break;
+      } else if (bgRes?.authRequired) {
+        authRequired = true;
+        lastError = bgRes.error || lastError;
+      } else if (bgRes?.error && bgRes.error !== 'Unknown action') {
+        lastError = bgRes.error;
+      }
     }
   }
 
@@ -395,12 +440,8 @@ export async function fetchLatestExtensionZipBlob(
       : relayOrigin;
 
   const inExt = isChromeExtension();
-  const apiBase = inExt ? relayOrigin : '';
+  const candidateOrigins = inExt ? getCandidateUpdateOrigins() : [''];
   const ts = Date.now();
-  const postUrl = `${apiBase}/api/extension/build-zip?t=${ts}`;
-  const getUrl = `${apiBase}/api/extension/download-zip?t=${ts}&relayOrigin=${encodeURIComponent(
-    relayOrigin
-  )}`;
 
   const slimPayload = JSON.stringify({
     profiles: sanitizeProfilesForUpdateZip(profiles),
@@ -442,58 +483,71 @@ export async function fetchLatestExtensionZipBlob(
     }
   };
 
-  // Tier 1: Preflight-free POST using text/plain (no OPTIONS preflight!) with slim payload + credentials
-  const tier1 = await tryDirectFetch(postUrl, {
-    method: 'POST',
-    cache: 'no-store',
-    credentials: inExt ? 'include' : 'same-origin',
-    headers: {'Content-Type': 'text/plain;charset=UTF-8'},
-    body: slimPayload,
-  });
-  if (tier1) {
-    return {...tier1, fileName: 'Slot-Master-Pro-Extension.zip'};
-  }
+  for (const apiBase of candidateOrigins) {
+    const postUrl = `${apiBase}/api/extension/build-zip?t=${ts}`;
+    const getUrl = `${apiBase}/api/extension/download-zip?t=${ts}&relayOrigin=${encodeURIComponent(
+      relayOrigin
+    )}`;
 
-  // Tier 2: Preflight-free GET download endpoint (zero request body, works across strict proxies)
-  const tier2 = await tryDirectFetch(getUrl, {
-    method: 'GET',
-    cache: 'no-store',
-    credentials: inExt ? 'include' : 'same-origin',
-  });
-  if (tier2) {
-    return {...tier2, fileName: 'Slot-Master-Pro-Extension.zip'};
-  }
+    // Tier 1: Preflight-free POST using text/plain (no OPTIONS preflight!) with slim payload + credentials
+    const tier1 = await tryDirectFetch(postUrl, {
+      method: 'POST',
+      cache: 'no-store',
+      credentials: inExt ? 'include' : 'same-origin',
+      headers: {'Content-Type': 'text/plain;charset=UTF-8'},
+      body: slimPayload,
+    });
+    if (tier1) {
+      if (apiBase) lastWorkingUpdateOrigin = apiBase;
+      return {...tier1, fileName: 'Slot-Master-Pro-Extension.zip'};
+    }
 
-  // Tier 3: Inside Chrome Extension, proxy through MV3 background service worker (host_permissions bypasses CORS)
-  if (inExt) {
-    const bgAttempts: Array<{url: string; method: 'POST' | 'GET'; body?: string}> = [
-      {url: postUrl, method: 'POST', body: slimPayload},
-      {url: getUrl, method: 'GET'},
-    ];
-    for (const attempt of bgAttempts) {
-      const bgRes = await sendBgUpdaterRequest<{
-        ok?: boolean;
-        authRequired?: boolean;
-        base64?: string;
-        buildId?: string;
-        error?: string;
-      }>({
-        type: 'BG_FETCH_EXTENSION_ZIP',
-        url: attempt.url,
-        method: attempt.method,
-        body: attempt.body,
-      });
-      if (bgRes?.ok && bgRes.base64) {
-        return {
-          blob: decodeBase64ToZipBlob(bgRes.base64),
-          buildId: bgRes.buildId || BUILD_APP_VERSION,
-          fileName: 'Slot-Master-Pro-Extension.zip',
-        };
-      }
-      if (bgRes?.authRequired) {
-        sawAuthGate = true;
-      } else if (bgRes?.error && bgRes.error !== 'Unknown action') {
-        lastErrorMsg = bgRes.error;
+    // Tier 2: Preflight-free GET download endpoint (zero request body, works across strict proxies)
+    const tier2 = await tryDirectFetch(getUrl, {
+      method: 'GET',
+      cache: 'no-store',
+      credentials: inExt ? 'include' : 'same-origin',
+    });
+    if (tier2) {
+      if (apiBase) lastWorkingUpdateOrigin = apiBase;
+      return {...tier2, fileName: 'Slot-Master-Pro-Extension.zip'};
+    }
+
+    // Tier 3: Inside Chrome Extension, proxy through MV3 background service worker (host_permissions bypasses CORS)
+    if (inExt) {
+      const bgAttempts: Array<{url: string; method: 'POST' | 'GET'; body?: string}> = [
+        {url: postUrl, method: 'POST', body: slimPayload},
+        {url: getUrl, method: 'GET'},
+      ];
+      for (const attempt of bgAttempts) {
+        const bgRes = await sendBgUpdaterRequest<{
+          ok?: boolean;
+          authRequired?: boolean;
+          base64?: string;
+          buildId?: string;
+          error?: string;
+        }>(
+          {
+            type: 'BG_FETCH_EXTENSION_ZIP',
+            url: attempt.url,
+            method: attempt.method,
+            body: attempt.body,
+          },
+          90000
+        );
+        if (bgRes?.ok && bgRes.base64) {
+          if (apiBase) lastWorkingUpdateOrigin = apiBase;
+          return {
+            blob: decodeBase64ToZipBlob(bgRes.base64),
+            buildId: bgRes.buildId || BUILD_APP_VERSION,
+            fileName: 'Slot-Master-Pro-Extension.zip',
+          };
+        }
+        if (bgRes?.authRequired) {
+          sawAuthGate = true;
+        } else if (bgRes?.error && bgRes.error !== 'Unknown action') {
+          lastErrorMsg = bgRes.error;
+        }
       }
     }
   }

@@ -17,10 +17,11 @@ import {
   checkExtensionUpdate,
   ExtensionUpdateFetchError,
   fetchLatestExtensionZipBlob,
+  getActiveUpdateOrigin,
   hasRememberedDirPermission,
   isDirectFolderUpdateSupported,
-  isNarrowExtensionPopup,
   loadRememberedExtensionDir,
+  needsFullTabForFolderPicker,
   openExtensionUpdaterTab,
   performDirectFolderUpdate,
   type DirectUpdateProgress,
@@ -28,7 +29,6 @@ import {
 } from '../utils/extUpdater';
 import {
   getInstalledExtensionBuildId,
-  getPublicOrigin,
   isChromeExtension,
   openChromeExtensionsPage,
   openSafeExternalUrl,
@@ -109,6 +109,34 @@ export function ExtensionQuickUpdaterModal({
     };
   }, [open, onUpdateInfoChange]);
 
+  // Automatically re-check when returning from the Web Portal tab so session cookie refresh clears instantly
+  useEffect(() => {
+    if (!open || !needsPortalSession) return;
+    let cancelled = false;
+    const onFocus = () => {
+      checkExtensionUpdate().then((info) => {
+        if (cancelled) return;
+        setUpdateInfo(info);
+        setNeedsPortalSession(Boolean(info.authRequired));
+        onUpdateInfoChange?.(info);
+        if (info.ok) {
+          setStatusMsg({
+            kind: 'success',
+            text:
+              lang === 'en'
+                ? `Connected! Latest build (${info.latestBuildId}) is ready — click Direct Update below.`
+                : `সংযোগ সফল! সর্বশেষ বিল্ড (${info.latestBuildId}) প্রস্তুত — নিচের সরাসরি আপডেট বাটনে ক্লিক করুন।`,
+          });
+        }
+      });
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [open, needsPortalSession, lang, onUpdateInfoChange]);
+
   if (!open) return null;
 
   const handleCheckNow = async () => {
@@ -154,9 +182,9 @@ export function ExtensionQuickUpdaterModal({
   };
 
   const handleDirectFolderUpdate = async (forceRepick = false) => {
-    // In a narrow Chrome Extension popup (not sidepanel/tab), showDirectoryPicker closes the popup window.
-    // Open the full extension updater tab automatically when a folder pick or permission prompt is required.
-    if (inExtension && isNarrowExtensionPopup()) {
+    // In Chrome Extension Side Panel or Toolbar Popup, showDirectoryPicker & requestPermission are blocked or dismissed.
+    // Automatically open the full extension updater tab whenever a folder pick or permission prompt is required.
+    if (inExtension && needsFullTabForFolderPicker()) {
       const permInfo = forceRepick
         ? {saved: false, granted: false, folderName: ''}
         : await hasRememberedDirPermission();
@@ -166,8 +194,8 @@ export function ExtensionQuickUpdaterModal({
             kind: 'info',
             text:
               lang === 'en'
-                ? 'Opened full extension updater tab so folder selection stays open.'
-                : 'ফোল্ডার বাছাই করার জন্য এক্সটেনশন আপডেটার ট্যাব খোলা হয়েছে।',
+                ? 'Opened full extension updater tab — click "1-Click Update" there to choose your folder and auto-reload.'
+                : 'ফোল্ডার বাছাই ও অটো-রিলোডের জন্য নতুন ট্যাবে এক্সটেনশন আপডেটার খোলা হয়েছে — ওই ট্যাবে "সরাসরি আপডেট" চাপুন।',
           });
           return;
         }
@@ -217,6 +245,18 @@ export function ExtensionQuickUpdaterModal({
       }
     } catch (err) {
       const errName = err instanceof DOMException ? err.name : '';
+      if ((errName === 'SecurityError' || errName === 'NotAllowedError') && inExtension && needsFullTabForFolderPicker()) {
+        if (openExtensionUpdaterTab()) {
+          setStatusMsg({
+            kind: 'info',
+            text:
+              lang === 'en'
+                ? 'Chrome Side Panel blocked the folder picker — opened full updater tab automatically. Click Update there.'
+                : 'Chrome Side Panel-এ ফোল্ডার বাছাই ব্লক ছিল — নতুন ট্যাবে আপডেটার খোলা হয়েছে। ওই ট্যাবে আপডেট চাপুন।',
+          });
+          return;
+        }
+      }
       if (errName === 'AbortError') {
         setStatusMsg({
           kind: 'info',
@@ -292,18 +332,18 @@ export function ExtensionQuickUpdaterModal({
   };
 
   const handleOpenWebPortalSession = () => {
-    openSafeExternalUrl(getPublicOrigin());
+    openSafeExternalUrl(getActiveUpdateOrigin());
     setStatusMsg({
       kind: 'info',
       text:
         lang === 'en'
-          ? 'Web Portal opened. Wait 2 seconds for it to load, then click "Direct Folder Update & Auto-Reload" again (or update directly from the Web Portal).'
-          : 'ওয়েব পোর্টাল খোলা হয়েছে। পেজটি ২ সেকেন্ড লোড হওয়ার পর আবার "ফোল্ডারে সরাসরি আপডেট" চাপুন (অথবা ওয়েব পোর্টাল থেকেই সরাসরি আপডেট করুন)।',
+          ? 'Web Portal opened. Wait 2 seconds for it to load, then switch back — update check will refresh automatically.'
+          : 'ওয়েব পোর্টাল খোলা হয়েছে। পেজটি ২ সেকেন্ড লোড হওয়ার পর এই ট্যাবে ফিরে আসুন — আপডেট স্বয়ংক্রিয়ভাবে চালু হয়ে যাবে।',
     });
   };
 
   const handleBrowserDirectZipDownload = () => {
-    const base = getPublicOrigin();
+    const base = getActiveUpdateOrigin();
     openSafeExternalUrl(`${base}/api/extension/download-zip?t=${Date.now()}`);
     setStatusMsg({
       kind: 'info',

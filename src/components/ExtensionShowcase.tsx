@@ -34,11 +34,15 @@ import {
   openChromeExtensionsPage,
   reloadChromeExtension,
   requestExtSyncLiveRules,
+  sendExtMessage,
 } from '../utils/extRuntime';
 import {
   clearRememberedExtensionDir,
+  hasRememberedDirPermission,
   isDirectFolderUpdateSupported,
   loadRememberedExtensionDir,
+  needsFullTabForFolderPicker,
+  openExtensionUpdaterTab,
   performDirectFolderUpdate,
   type DirectUpdateProgress,
   type ExtensionUpdateInfo,
@@ -132,6 +136,24 @@ export function ExtensionShowcase({
   };
 
   const handleDirectFolderUpdate = async (forceRepick = false) => {
+    if (inExtension && needsFullTabForFolderPicker()) {
+      const permInfo = forceRepick
+        ? {saved: false, granted: false, folderName: ''}
+        : await hasRememberedDirPermission();
+      if (!permInfo.granted) {
+        if (openExtensionUpdaterTab()) {
+          setUpdateMessage({
+            kind: 'info',
+            text:
+              lang === 'en'
+                ? 'Opened full extension updater tab — click Direct Update there to choose your folder and auto-reload.'
+                : 'ফোল্ডার বাছাই ও অটো-রিলোডের জন্য নতুন ট্যাবে এক্সটেনশন আপডেটার খোলা হয়েছে — ওই ট্যাবে আপডেট চাপুন।',
+          });
+          return;
+        }
+      }
+    }
+
     setUpdatingFolder(true);
     setUpdateMessage(null);
     setUpdateProgress({phase: 'picking', written: 0, total: 0});
@@ -151,31 +173,23 @@ export function ExtensionShowcase({
       );
 
       if (inExtension) {
-        if (result.folderMismatchWarning) {
-          setUpdateMessage({
-            kind: 'error',
-            text:
-              lang === 'en'
-                ? `Updated "${result.folderName}" to ${result.buildId}, BUT that folder had a different build (${result.previousFolderBuildId}) than this running extension (${installedBuildId}). Click "Pick Another Folder" and select the exact folder loaded in chrome://extensions, or click Reload.`
-                : `"${result.folderName}" ফোল্ডারটি ${result.buildId}-এ আপডেট হয়েছে, তবে এই ফোল্ডারে ভিন্ন বিল্ড (${result.previousFolderBuildId}) ছিল (চলমান এক্সটেনশন: ${installedBuildId})। chrome://extensions-এ লোড করা সঠিক ফোল্ডার বাছাই করতে "অন্য ফোল্ডার বাছাই" ক্লিক করুন, অথবা রিলোড দিন।`,
-          });
-        } else {
-          setUpdateProgress({
-            phase: 'reloading',
-            written: result.writtenCount,
-            total: result.writtenCount,
-          });
-          setUpdateMessage({
-            kind: 'success',
-            text:
-              lang === 'en'
-                ? `Verified ${result.buildId} (${result.writtenCount} files) in "${result.folderName}". Reloading extension...`
-                : `"${result.folderName}" ফোল্ডারে ${result.buildId} (${result.writtenCount}টি ফাইল) যাচাইসহ আপডেট সম্পন্ন! এক্সটেনশন রিলোড হচ্ছে...`,
-          });
-          window.setTimeout(() => {
-            reloadChromeExtension();
-          }, 700);
-        }
+        setUpdateProgress({
+          phase: 'reloading',
+          written: result.writtenCount,
+          total: result.writtenCount,
+        });
+        setUpdateMessage({
+          kind: 'success',
+          text:
+            lang === 'en'
+              ? `Verified ${result.buildId} (${result.writtenCount} files) in "${result.folderName}". Reloading extension & activating new features...`
+              : `"${result.folderName}" ফোল্ডারে ${result.buildId} (${result.writtenCount}টি ফাইল) আপডেট সম্পন্ন! এক্সটেনশন রিলোড হয়ে নতুন ফিচার চালু হচ্ছে...`,
+        });
+        requestExtSyncLiveRules();
+        sendExtMessage({type: 'PREPARE_EXT_RELOAD_AFTER_UPDATE', buildId: result.buildId});
+        window.setTimeout(() => {
+          reloadChromeExtension();
+        }, 700);
       } else {
         setUpdateMessage({
           kind: 'success',
@@ -186,9 +200,20 @@ export function ExtensionShowcase({
         });
       }
     } catch (err) {
-      const isAbort =
-        err instanceof DOMException && (err.name === 'AbortError' || err.name === 'NotAllowedError');
-      if (isAbort) {
+      const errName = err instanceof DOMException ? err.name : '';
+      if ((errName === 'SecurityError' || errName === 'NotAllowedError') && inExtension && needsFullTabForFolderPicker()) {
+        if (openExtensionUpdaterTab()) {
+          setUpdateMessage({
+            kind: 'info',
+            text:
+              lang === 'en'
+                ? 'Chrome Side Panel blocked folder selection — opened full updater tab automatically.'
+                : 'Chrome Side Panel-এ ফোল্ডার বাছাই ব্লক ছিল — নতুন ট্যাবে আপডেটার খোলা হয়েছে।',
+          });
+          return;
+        }
+      }
+      if (errName === 'AbortError') {
         setUpdateMessage({
           kind: 'info',
           text:

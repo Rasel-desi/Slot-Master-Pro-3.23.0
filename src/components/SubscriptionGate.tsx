@@ -177,7 +177,10 @@ export function SubscriptionGate({
   const [loginBusy, setLoginBusy] = useState(false);
   const [emailFilledFlash, setEmailFilledFlash] = useState(false);
   const [emailSuggestOpen, setEmailSuggestOpen] = useState(false);
-  const [quickUpdaterOpen, setQuickUpdaterOpen] = useState(false);
+  const [quickUpdaterOpen, setQuickUpdaterOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('autoUpdate') === '1';
+  });
   const loginEmailRef = useRef<HTMLInputElement | null>(null);
   const loginPasswordRef = useRef<HTMLInputElement | null>(null);
   const emailSuggestBoxRef = useRef<HTMLDivElement | null>(null);

@@ -6279,6 +6279,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         method,
         cache: 'no-store',
         credentials: 'include',
+        redirect: 'follow',
       };
       if (method === 'POST' && typeof msg.body === 'string') {
         fetchOpts.headers = { 'Content-Type': 'text/plain;charset=UTF-8' };
@@ -6317,7 +6318,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           error: 'Server returned non-ZIP response (session refresh required)',
         };
       }
-      const chunkSize = 0x8000;
+      const chunkSize = 0x4000;
       const parts = [];
       for (let i = 0; i < bytes.length; i += chunkSize) {
         const sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
