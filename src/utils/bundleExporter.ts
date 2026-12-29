@@ -6333,6 +6333,452 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }, sendResponse);
   }
 
+  if (msg.type === 'BG_MAIN_WORLD_CLICK') {
+    return runMessageAsync(async () => {
+      const tabId = sender?.tab?.id;
+      if (!tabId) return { ok: false, error: 'Missing sender tabId' };
+      const clickId = String(msg.clickId || '').trim();
+      if (!clickId) return { ok: false, error: 'Missing clickId' };
+      const frameId = typeof sender?.frameId === 'number' ? sender.frameId : 0;
+      const forceReact = Boolean(msg.forceReact);
+      const escalateAll = Boolean(msg.escalateAll);
+      try {
+        const results = await chrome.scripting.executeScript({
+          target: { tabId, frameIds: [frameId] },
+          world: 'MAIN',
+          args: [clickId, forceReact, escalateAll],
+          func: (cid, useReactFirst, useAllFallbacks) => {
+            const findTagged = (id) => {
+              const sel = '[data-smp-click-id="' + id + '"]';
+              const direct = document.querySelector(sel);
+              if (direct) return direct;
+              const visited = new Set();
+              const walk = (root) => {
+                if (!root || visited.has(root)) return null;
+                visited.add(root);
+                try {
+                  const found = root.querySelector(sel);
+                  if (found) return found;
+                  const all = root.querySelectorAll('*');
+                  for (let i = 0; i < all.length; i++) {
+                    if (all[i].shadowRoot) {
+                      const inner = walk(all[i].shadowRoot);
+                      if (inner) return inner;
+                    }
+                  }
+                } catch (_e) {}
+                return null;
+              };
+              return walk(document);
+            };
+
+            const el = findTagged(cid);
+            if (!el) return { ok: false, error: 'Target element not found in MAIN world' };
+            try { el.removeAttribute('data-smp-click-id'); } catch (_e) {}
+
+            try {
+              const r0 = el.getBoundingClientRect();
+              if (r0.top < 0 || r0.bottom > window.innerHeight) {
+                el.scrollIntoView({ behavior: 'instant', block: 'center' });
+              }
+            } catch (_e) {}
+
+            const getReactProps = (node) => {
+              if (!node) return null;
+              try {
+                const keys = Object.keys(node);
+                const propsKey = keys.find((k) => k.startsWith('__reactProps$'));
+                if (propsKey && node[propsKey] && typeof node[propsKey] === 'object') {
+                  return node[propsKey];
+                }
+                const fiberKey = keys.find(
+                  (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
+                );
+                if (fiberKey && node[fiberKey]) {
+                  return node[fiberKey].memoizedProps || node[fiberKey].pendingProps || null;
+                }
+              } catch (_e) {}
+              return null;
+            };
+
+            const makeReactEvent = (type, currentTarget) => {
+              let prevented = false;
+              let stopped = false;
+              const nativeEvt = {
+                type,
+                isTrusted: true,
+                bubbles: true,
+                cancelable: true,
+                button: 0,
+                buttons: type.includes('down') ? 1 : 0,
+                target: el,
+                currentTarget,
+                view: window,
+                preventDefault: () => { prevented = true; },
+                stopPropagation: () => { stopped = true; },
+                stopImmediatePropagation: () => { stopped = true; },
+              };
+              return {
+                type,
+                bubbles: true,
+                cancelable: true,
+                defaultPrevented: false,
+                isTrusted: true,
+                button: 0,
+                buttons: type.includes('down') ? 1 : 0,
+                target: el,
+                currentTarget,
+                nativeEvent: nativeEvt,
+                preventDefault: () => { prevented = true; },
+                stopPropagation: () => { stopped = true; },
+                persist: () => {},
+                isDefaultPrevented: () => prevented,
+                isPropagationStopped: () => stopped,
+              };
+            };
+
+            const invokeReactClick = () => {
+              let cur = el;
+              let depth = 0;
+              while (cur && cur !== document.body && cur !== document.documentElement && depth < 6) {
+                const props = getReactProps(cur);
+                if (props && typeof props.onClick === 'function') {
+                  try {
+                    props.onClick(makeReactEvent('click', cur));
+                    return true;
+                  } catch (_e) {}
+                }
+                if (props && typeof props.onClickCapture === 'function') {
+                  try {
+                    props.onClickCapture(makeReactEvent('click', cur));
+                    return true;
+                  } catch (_e) {}
+                }
+                if (cur.tagName === 'FORM') break;
+                cur = cur.parentElement;
+                depth += 1;
+              }
+              return false;
+            };
+
+            const dispatchFullMainMouse = () => {
+              const r = el.getBoundingClientRect();
+              const cx = r.left + r.width / 2;
+              const cy = r.top + r.height / 2;
+              const base = {
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+                view: window,
+                clientX: cx,
+                clientY: cy,
+                button: 0,
+              };
+              try { el.dispatchEvent(new PointerEvent('pointerdown', { ...base, isPrimary: true, buttons: 1 })); } catch (_e) {}
+              try { el.dispatchEvent(new MouseEvent('mousedown', { ...base, buttons: 1 })); } catch (_e) {}
+              try { el.dispatchEvent(new PointerEvent('pointerup', { ...base, isPrimary: true, buttons: 0 })); } catch (_e) {}
+              try { el.dispatchEvent(new MouseEvent('mouseup', { ...base, buttons: 0 })); } catch (_e) {}
+            };
+
+            const tryFormSubmit = () => {
+              try {
+                const btnType = String(el.getAttribute?.('type') || el.type || '').toLowerCase();
+                const form = el.form || el.closest?.('form');
+                if (!form) return false;
+                if (btnType === 'submit' || (el.tagName === 'BUTTON' && btnType !== 'button' && btnType !== 'reset')) {
+                  if (typeof form.requestSubmit === 'function') {
+                    form.requestSubmit(el.tagName === 'BUTTON' || el.tagName === 'INPUT' ? el : undefined);
+                    return true;
+                  }
+                  const formProps = getReactProps(form);
+                  if (formProps && typeof formProps.onSubmit === 'function') {
+                    formProps.onSubmit(makeReactEvent('submit', form));
+                    return true;
+                  }
+                }
+              } catch (_e) {}
+              return false;
+            };
+
+            let reactClicked = false;
+            let nativeClicked = false;
+            let formSubmitted = false;
+
+            if (useReactFirst) {
+              dispatchFullMainMouse();
+              reactClicked = invokeReactClick();
+              if (!reactClicked || useAllFallbacks) {
+                try {
+                  el.click();
+                  nativeClicked = true;
+                } catch (_e) {}
+              }
+              if ((!reactClicked && !nativeClicked) || useAllFallbacks) {
+                formSubmitted = tryFormSubmit();
+              }
+              // Delayed safety fallback if modal/button is still mounted & visible after 110ms
+              setTimeout(() => {
+                try {
+                  if (!el.isConnected || el.disabled || el.getAttribute?.('aria-disabled') === 'true') return;
+                  const rect = el.getBoundingClientRect();
+                  const st = window.getComputedStyle(el);
+                  if (rect.width <= 0 || rect.height <= 0 || st.display === 'none' || st.visibility === 'hidden') return;
+                  if (!nativeClicked) {
+                    try { el.click(); } catch (_e) {}
+                  } else if (!reactClicked) {
+                    invokeReactClick();
+                  }
+                  if (!formSubmitted) tryFormSubmit();
+                } catch (_e) {}
+              }, 110);
+            } else {
+              dispatchFullMainMouse();
+              try {
+                el.click();
+                nativeClicked = true;
+              } catch (_e) {}
+              setTimeout(() => {
+                try {
+                  if (!el.isConnected || el.disabled || el.getAttribute?.('aria-disabled') === 'true') return;
+                  const rect = el.getBoundingClientRect();
+                  const st = window.getComputedStyle(el);
+                  if (rect.width <= 0 || rect.height <= 0 || st.display === 'none' || st.visibility === 'hidden') return;
+                  if (!invokeReactClick()) tryFormSubmit();
+                } catch (_e) {}
+              }, 110);
+            }
+
+            return { ok: true, reactClicked, nativeClicked, formSubmitted };
+          },
+        });
+        const first = Array.isArray(results) && results[0] ? results[0].result : null;
+        return first || { ok: false, error: 'No MAIN world click result' };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'MAIN world click execution failed' };
+      }
+    }, sendResponse);
+  }
+
+  if (msg.type === 'BG_MAIN_WORLD_ATTACH_PDF') {
+    return runMessageAsync(async () => {
+      const tabId = sender?.tab?.id;
+      if (!tabId) return { ok: false, error: 'Missing sender tabId' };
+      const targetId = String(msg.targetId || '').trim();
+      const fileSpecs = Array.isArray(msg.files) ? msg.files.filter((f) => f && f.base64) : [];
+      if (!targetId || fileSpecs.length === 0) {
+        return { ok: false, error: 'Missing targetId or PDF payload' };
+      }
+      const frameId = typeof sender?.frameId === 'number' ? sender.frameId : 0;
+      const isDropzone = Boolean(msg.isDropzone);
+      const forceReact = Boolean(msg.forceReact);
+      try {
+        const results = await chrome.scripting.executeScript({
+          target: { tabId, frameIds: [frameId] },
+          world: 'MAIN',
+          args: [targetId, isDropzone, forceReact, fileSpecs],
+          func: (tid, dropMode, useReactDirect, specs) => {
+            const findTagged = (id) => {
+              const sel = '[data-smp-pdf-target="' + id + '"]';
+              const direct = document.querySelector(sel);
+              if (direct) return direct;
+              const visited = new Set();
+              const walk = (root) => {
+                if (!root || visited.has(root)) return null;
+                visited.add(root);
+                try {
+                  const found = root.querySelector(sel);
+                  if (found) return found;
+                  const all = root.querySelectorAll('*');
+                  for (let i = 0; i < all.length; i++) {
+                    if (all[i].shadowRoot) {
+                      const inner = walk(all[i].shadowRoot);
+                      if (inner) return inner;
+                    }
+                  }
+                } catch (_e) {}
+                return null;
+              };
+              return walk(document);
+            };
+
+            const target = findTagged(tid);
+            if (!target) return { ok: false, error: 'PDF target not found in MAIN world' };
+            try { target.removeAttribute('data-smp-pdf-target'); } catch (_e) {}
+
+            const getReactProps = (node) => {
+              if (!node) return null;
+              try {
+                const keys = Object.keys(node);
+                const propsKey = keys.find((k) => k.startsWith('__reactProps$'));
+                if (propsKey && node[propsKey] && typeof node[propsKey] === 'object') {
+                  return node[propsKey];
+                }
+                const fiberKey = keys.find(
+                  (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
+                );
+                if (fiberKey && node[fiberKey]) {
+                  return node[fiberKey].memoizedProps || node[fiberKey].pendingProps || null;
+                }
+              } catch (_e) {}
+              return null;
+            };
+
+            const mainFiles = [];
+            for (let i = 0; i < specs.length; i++) {
+              const item = specs[i];
+              const clean = String(item.base64 || '').replace(/^data:[^;]+;base64,/, '');
+              const bin = atob(clean);
+              const bytes = new Uint8Array(bin.length);
+              for (let j = 0; j < bin.length; j++) bytes[j] = bin.charCodeAt(j);
+              const rawName = String(item.fileName || 'webfile.pdf').trim();
+              const safeName = rawName.toLowerCase().endsWith('.pdf') ? rawName : rawName + '.pdf';
+              mainFiles.push(new window.File([bytes], safeName, { type: 'application/pdf', lastModified: Date.now() }));
+            }
+
+            const dt = new window.DataTransfer();
+            for (let i = 0; i < mainFiles.length; i++) dt.items.add(mainFiles[i]);
+
+            const highlightEl = (node) => {
+              try {
+                const rect = node.getBoundingClientRect();
+                const vis = rect.width > 0 && rect.height > 0
+                  ? node
+                  : node.closest?.('label, [class*="upload" i], [class*="drop" i], [role="button"], form') || node;
+                vis.style.outline = '2px solid #10b981';
+                setTimeout(() => { try { vis.style.outline = ''; } catch (_e) {} }, 2800);
+              } catch (_e) {}
+            };
+
+            const attachToInput = (inputEl) => {
+              try { inputEl.value = ''; } catch (_e) {}
+              try {
+                const tracker = inputEl._valueTracker;
+                if (tracker && typeof tracker.setValue === 'function') tracker.setValue('');
+              } catch (_e) {}
+              try {
+                const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'files');
+                if (desc && desc.set) desc.set.call(inputEl, dt.files);
+                else inputEl.files = dt.files;
+              } catch (_e) {
+                inputEl.files = dt.files;
+              }
+              inputEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+              inputEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+
+              let reactOnChangeCalled = false;
+              if (useReactDirect) {
+                const props = getReactProps(inputEl);
+                if (props && typeof props.onChange === 'function') {
+                  try {
+                    const fakeNative = {
+                      type: 'change',
+                      isTrusted: true,
+                      target: inputEl,
+                      currentTarget: inputEl,
+                      preventDefault: () => {},
+                      stopPropagation: () => {},
+                    };
+                    props.onChange({
+                      type: 'change',
+                      bubbles: true,
+                      isTrusted: true,
+                      target: inputEl,
+                      currentTarget: inputEl,
+                      nativeEvent: fakeNative,
+                      preventDefault: () => {},
+                      stopPropagation: () => {},
+                      persist: () => {},
+                    });
+                    reactOnChangeCalled = true;
+                  } catch (_e) {}
+                }
+              }
+              highlightEl(inputEl);
+              return { ok: true, mode: 'input', count: mainFiles.length, reactOnChangeCalled };
+            };
+
+            const attachToDropzone = (dzEl) => {
+              const innerInput = dzEl.querySelector?.('input[type="file"]');
+              if (!dropMode && innerInput) {
+                return attachToInput(innerInput);
+              }
+              for (const evtType of ['dragenter', 'dragover', 'drop']) {
+                let evt;
+                try {
+                  evt = new DragEvent(evtType, {
+                    bubbles: true,
+                    cancelable: true,
+                    composed: true,
+                    dataTransfer: dt,
+                  });
+                } catch (_e) {
+                  evt = new Event(evtType, { bubbles: true, cancelable: true, composed: true });
+                }
+                try {
+                  if (!evt.dataTransfer || evt.dataTransfer.files.length === 0) {
+                    Object.defineProperty(evt, 'dataTransfer', { value: dt, configurable: true });
+                  }
+                } catch (_e2) {}
+                dzEl.dispatchEvent(evt);
+              }
+              let reactOnDropCalled = false;
+              let cur = dzEl;
+              let depth = 0;
+              while (cur && cur !== document.body && depth < 5) {
+                const props = getReactProps(cur);
+                if (props && typeof props.onDrop === 'function') {
+                  try {
+                    const dropEvt = {
+                      type: 'drop',
+                      bubbles: true,
+                      cancelable: true,
+                      isTrusted: true,
+                      target: dzEl,
+                      currentTarget: cur,
+                      dataTransfer: dt,
+                      nativeEvent: {
+                        type: 'drop',
+                        isTrusted: true,
+                        dataTransfer: dt,
+                        target: dzEl,
+                        currentTarget: cur,
+                        preventDefault: () => {},
+                        stopPropagation: () => {},
+                      },
+                      preventDefault: () => {},
+                      stopPropagation: () => {},
+                      persist: () => {},
+                    };
+                    props.onDrop(dropEvt);
+                    reactOnDropCalled = true;
+                    break;
+                  } catch (_e) {}
+                }
+                cur = cur.parentElement;
+                depth += 1;
+              }
+              // If dropzone also has a hidden <input type="file"> and React onDrop wasn't found, trigger the input too
+              if (!reactOnDropCalled && innerInput) {
+                attachToInput(innerInput);
+              }
+              highlightEl(dzEl);
+              return { ok: true, mode: 'dropzone', count: mainFiles.length, reactOnDropCalled };
+            };
+
+            if (!dropMode && target.tagName === 'INPUT' && target.type === 'file') {
+              return attachToInput(target);
+            }
+            return attachToDropzone(target);
+          },
+        });
+        const first = Array.isArray(results) && results[0] ? results[0].result : null;
+        return first || { ok: false, error: 'No MAIN world PDF attach result' };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'MAIN world PDF attach failed' };
+      }
+    }, sendResponse);
+  }
+
   safeReply(sendResponse, { ok: false, error: 'Unknown action' });
   return false;
 });
@@ -6409,6 +6855,8 @@ export function getExtensionContentJs(): string {
   let lastPdfAttachedAt = 0;
   let lastModalDismissAt = 0;
   let lastConfirmModalAt = 0;
+  let confirmModalRetryCount = 0;
+  let mainWorldActionSeq = 0;
   let lastConfirmDetailsClickAt = 0;
   let autoSignInAttemptedAt = 0;
   let autoSignInClickCount = 0;
@@ -6667,11 +7115,11 @@ export function getExtensionContentJs(): string {
       const r = el.getBoundingClientRect();
       const cx = r.left + r.width / 2;
       const cy = r.top + r.height / 2;
-      const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy };
-      el.dispatchEvent(new PointerEvent('pointerdown', { ...opts, isPrimary: true, button: 0 }));
-      el.dispatchEvent(new MouseEvent('mousedown', { ...opts, button: 0 }));
-      el.dispatchEvent(new PointerEvent('pointerup', { ...opts, isPrimary: true, button: 0 }));
-      el.dispatchEvent(new MouseEvent('mouseup', { ...opts, button: 0 }));
+      const opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy };
+      el.dispatchEvent(new PointerEvent('pointerdown', { ...opts, isPrimary: true, button: 0, buttons: 1 }));
+      el.dispatchEvent(new MouseEvent('mousedown', { ...opts, button: 0, buttons: 1 }));
+      el.dispatchEvent(new PointerEvent('pointerup', { ...opts, isPrimary: true, button: 0, buttons: 0 }));
+      el.dispatchEvent(new MouseEvent('mouseup', { ...opts, button: 0, buttons: 0 }));
       el.click();
       return true;
     } catch (_e) {
@@ -6682,6 +7130,89 @@ export function getExtensionContentJs(): string {
         return false;
       }
     }
+  }
+
+  function triggerMainWorldClick(el, opts) {
+    if (!el) return false;
+    const forceReact = Boolean(opts && opts.forceReact);
+    const escalateAll = Boolean(opts && opts.escalateAll);
+    const clickId = \`smpc-\${Date.now()}-\${++mainWorldActionSeq}\`;
+    try {
+      el.setAttribute('data-smp-click-id', clickId);
+    } catch (_e) {
+      return smartClickElement(el);
+    }
+    const sent = safeSendMessage(
+      {
+        type: 'BG_MAIN_WORLD_CLICK',
+        clickId,
+        forceReact,
+        escalateAll,
+      },
+      (resp) => {
+        try {
+          if (el.getAttribute && el.getAttribute('data-smp-click-id') === clickId) {
+            el.removeAttribute('data-smp-click-id');
+          }
+        } catch (_e) {}
+        if (!resp || !resp.ok) {
+          smartClickElement(el);
+        }
+      }
+    );
+    if (!sent) {
+      try { el.removeAttribute('data-smp-click-id'); } catch (_e) {}
+      return smartClickElement(el);
+    }
+    return true;
+  }
+
+  function attachFilesViaMainWorld(target, pdfSpecs, isDropzone, forceReact) {
+    return new Promise((resolve) => {
+      if (!target || !Array.isArray(pdfSpecs) || pdfSpecs.length === 0) {
+        resolve({ ok: false, error: 'Missing target or files' });
+        return;
+      }
+      const targetId = \`smpp-\${Date.now()}-\${++mainWorldActionSeq}\`;
+      try {
+        target.setAttribute('data-smp-pdf-target', targetId);
+      } catch (_e) {
+        resolve({ ok: false, error: 'Could not tag PDF target' });
+        return;
+      }
+      let settled = false;
+      const done = (res) => {
+        if (settled) return;
+        settled = true;
+        try {
+          if (target.getAttribute && target.getAttribute('data-smp-pdf-target') === targetId) {
+            target.removeAttribute('data-smp-pdf-target');
+          }
+        } catch (_e) {}
+        resolve(res || { ok: false });
+      };
+      const timer = setTimeout(() => done({ ok: false, error: 'MAIN world PDF attach timeout' }), 3500);
+      const sent = safeSendMessage(
+        {
+          type: 'BG_MAIN_WORLD_ATTACH_PDF',
+          targetId,
+          isDropzone: Boolean(isDropzone),
+          forceReact: Boolean(forceReact),
+          files: pdfSpecs.map((item) => ({
+            fileName: item.fileName || 'webfile.pdf',
+            base64: item.base64 || '',
+          })),
+        },
+        (resp) => {
+          clearTimeout(timer);
+          done(resp && resp.ok ? resp : { ok: false, error: resp?.error || 'MAIN world PDF attach failed' });
+        }
+      );
+      if (!sent) {
+        clearTimeout(timer);
+        done({ ok: false, error: 'Messaging unavailable' });
+      }
+    });
   }
 
   function normalizeBdPhone11(raw) {
@@ -8519,19 +9050,42 @@ export function getExtensionContentJs(): string {
   }
 
   function isElementInsideInactiveTabOrHiddenPanel(el) {
+    const isFileInput = Boolean(el && el.tagName === 'INPUT' && el.type === 'file');
     let cur = el?.parentElement || null;
     let depth = 0;
     while (cur && cur !== document.body && cur !== document.documentElement && depth < 14) {
-      if (cur.hasAttribute?.('hidden') || cur.getAttribute?.('aria-hidden') === 'true') {
+      const role = String(cur.getAttribute?.('role') || '').toLowerCase();
+      const dataState = String(cur.getAttribute?.('data-state') || '').toLowerCase();
+      if (dataState === 'inactive' || dataState === 'closed') {
         return true;
       }
-      if (cur.getAttribute?.('data-state') === 'inactive') {
-        return true;
-      }
+      const isHiddenAttr = cur.hasAttribute?.('hidden');
+      const isAriaHidden = cur.getAttribute?.('aria-hidden') === 'true';
+      let isCssHidden = false;
       try {
         const st = window.getComputedStyle(cur);
-        if (st.display === 'none' || st.visibility === 'hidden') return true;
+        isCssHidden = st.display === 'none' || st.visibility === 'hidden';
       } catch (_e) {}
+
+      if (isFileInput) {
+        // Never reject a file input merely because react-dropzone/Tailwind wraps it in a tiny hidden/sr-only <div> or <label>
+        if ((role === 'tabpanel' || role === 'dialog' || cur.tagName === 'DIALOG' || cur.getAttribute?.('aria-modal') === 'true') && (isHiddenAttr || isAriaHidden || isCssHidden)) {
+          return true;
+        }
+        // If a modal backdrop set aria-hidden="true" on the whole page container (#__next / main / body child), skip until modal closes
+        if (isAriaHidden && (cur.parentElement === document.body || cur.id === '__next' || cur.tagName === 'MAIN')) {
+          return true;
+        }
+        // Reject only if a large ancestor panel (not an immediate small file-input wrapper) is display:none / hidden
+        const isSmallWrapper = depth <= 2 && cur.children.length <= 3;
+        if (!isSmallWrapper && (isHiddenAttr || isCssHidden)) {
+          return true;
+        }
+      } else {
+        if (isHiddenAttr || isAriaHidden || isCssHidden) {
+          return true;
+        }
+      }
       cur = cur.parentElement;
       depth += 1;
     }
@@ -8916,21 +9470,31 @@ export function getExtensionContentJs(): string {
     }
 
     const clickTarget = targetBtn.closest?.('button, [role="button"], [role="tab"], a') || targetBtn;
-    lastConfirmModalAt = Date.now();
-    lastAdvanceAt = Date.now();
+    const nowTs = Date.now();
+    if (nowTs - lastConfirmModalAt > 12000) {
+      confirmModalRetryCount = 0;
+    }
+    confirmModalRetryCount += 1;
+    lastConfirmModalAt = nowTs;
+    lastAdvanceAt = nowTs;
     lastAdvanceSig = '';
     try {
-      smartClickElement(clickTarget);
-      if (clickTarget !== targetBtn) {
-        try { targetBtn.click(); } catch (_e2) {}
+      // Execute in MAIN world so React 18/Next.js __reactProps$ onClick receives isTrusted:true & closes the modal cleanly
+      triggerMainWorldClick(clickTarget, {
+        forceReact: true,
+        escalateAll: confirmModalRetryCount >= 2,
+      });
+      if (confirmModalRetryCount >= 2) {
+        if (clickTarget !== targetBtn) {
+          triggerMainWorldClick(targetBtn, { forceReact: true, escalateAll: true });
+        }
+        try {
+          clickTarget.focus?.();
+          clickTarget.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true, composed: true }));
+          clickTarget.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true, composed: true }));
+        } catch (_e3) {}
       }
-      // Keyboard Enter fallback for React/Radix tabs & confirmation dialogs that ignore synthetic click
-      try {
-        clickTarget.focus?.();
-        clickTarget.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-        clickTarget.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-      } catch (_e3) {}
-      flashHud('CONFIRMED');
+      flashHud(confirmModalRetryCount > 1 ? \`CONFIRM #\${confirmModalRetryCount}\` : 'CONFIRMED');
       setHudHint(\`Auto-clicked "\${chosenLabel || 'Confirm to continue'}"\`);
       reportLiveStep(
         'confirm_modal',
@@ -8938,8 +9502,8 @@ export function getExtensionContentJs(): string {
         \`"\${chosenLabel || 'Confirm to continue'}" বাটনে স্বয়ংক্রিয়ভাবে ক্লিক করা হয়েছে।\`,
         'success'
       );
-      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 220);
-      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 650);
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 260);
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 720);
       return true;
     } catch (_e) {
       return false;
@@ -9009,12 +9573,7 @@ export function getExtensionContentJs(): string {
     lastAdvanceAt = Date.now();
     lastAdvanceSig = '';
     try {
-      smartClickElement(btn);
-      try {
-        btn.focus?.();
-        btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-        btn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-      } catch (_e2) {}
+      triggerMainWorldClick(btn, { forceReact: true });
       if (btn.getAttribute?.('type') === 'submit' && btn.form && typeof btn.form.requestSubmit === 'function') {
         try {
           setTimeout(() => {
@@ -9067,15 +9626,27 @@ export function getExtensionContentJs(): string {
 
   function findPdfDropzoneTargets() {
     const candidates = queryAllDeep('label, [role="button"], button, div, section').filter((el) => {
-      if (!isVisible(el) || el.closest?.('#slot-master-pro-hud')) return false;
+      if (!isVisible(el) || el.closest?.('#slot-master-pro-hud') || el.closest?.('#slot-master-pro-login-bar')) return false;
       const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-      if (!txt || txt.length > 180) return false;
+      if (!txt || txt.length > 220) return false;
       return (
         txt.includes('upload primary applicant') ||
+        txt.includes('upload family member') ||
         txt.includes('upload webfile') ||
         txt.includes('upload web file') ||
         txt.includes('upload applicant') ||
-        (txt.includes('webfile') && txt.includes('upload'))
+        txt.includes('upload pdf') ||
+        txt.includes('drag and drop') ||
+        txt.includes('drag & drop') ||
+        txt.includes('click to upload') ||
+        txt.includes('choose pdf') ||
+        txt.includes('select pdf') ||
+        txt.includes('drop your file') ||
+        txt.includes('drop pdf') ||
+        txt.includes('browse file') ||
+        txt.includes('add webfile') ||
+        (txt.includes('webfile') && (txt.includes('upload') || txt.includes('drop') || txt.includes('browse'))) ||
+        (txt.includes('pdf') && (txt.includes('upload') || txt.includes('drop') || txt.includes('choose') || txt.includes('browse')))
       );
     });
     // Keep innermost matching upload card(s)
@@ -9085,20 +9656,28 @@ export function getExtensionContentJs(): string {
   function attachPdfToFileInput(slotIndex, fileName, base64) {
     try {
       const file = base64ToPdfFile(fileName, base64);
+      const spec = [{ fileName, base64 }];
       const pool = findPdfFileInputs();
       if (pool.length > 0) {
         const target = pool[Number(slotIndex)] || pool[0];
-        assignFilesToInput(target, [file]);
+        attachFilesViaMainWorld(target, spec, false, true).then((res) => {
+          if (!res || !res.ok) assignFilesToInput(target, [file]);
+        }).catch(() => {
+          assignFilesToInput(target, [file]);
+        });
         lastPdfAttachedAt = Date.now();
         return { ok: true };
       }
       const dropzones = findPdfDropzoneTargets();
       if (dropzones.length > 0) {
         const dz = dropzones[Number(slotIndex)] || dropzones[0];
-        if (dispatchDropFilesToElement(dz, [file])) {
-          lastPdfAttachedAt = Date.now();
-          return { ok: true };
-        }
+        attachFilesViaMainWorld(dz, spec, true, true).then((res) => {
+          if (!res || !res.ok) dispatchDropFilesToElement(dz, [file]);
+        }).catch(() => {
+          dispatchDropFilesToElement(dz, [file]);
+        });
+        lastPdfAttachedAt = Date.now();
+        return { ok: true };
       }
       return { ok: false, error: 'No PDF file upload input found on this page' };
     } catch (err) {
@@ -9173,9 +9752,18 @@ export function getExtensionContentJs(): string {
       return { attached: 0, hasInputs: false, incomplete: false };
     }
 
-    const pool = findPdfFileInputs();
+    let pool = findPdfFileInputs();
     const dropzones = findPdfDropzoneTargets();
     const applicantCount = getDisplayedApplicantCount();
+    if (pool.length === 0 && (dropzones.length > 0 || applicantCount !== null)) {
+      // Broad fallback: grab any non-image file input inside the active upload screen
+      pool = queryAllDeep('input[type="file"]').filter((el) => {
+        if (el.disabled || el.closest?.('#slot-master-pro-hud')) return false;
+        const accept = String(el.accept || '').toLowerCase();
+        if (accept && accept.includes('image') && !accept.includes('pdf') && !accept.includes('*')) return false;
+        return true;
+      });
+    }
     if (pool.length === 0 && dropzones.length === 0 && applicantCount === null) {
       activePdfExpectedCount = 0;
       activePdfConfirmedCount = 0;
@@ -9265,7 +9853,7 @@ export function getExtensionContentJs(): string {
       const addBtn = findAddApplicantSlotButton();
       if (addBtn) {
         lastAddMemberClickAt = Date.now();
-        smartClickElement(addBtn);
+        triggerMainWorldClick(addBtn, { forceReact: true });
         setHudHint(\`Adding slot for PDF \${confirmedCount + 1}/\${pdfItems.length}...\`);
         setTimeout(() => runAutoAssistPass(true).catch(() => {}), 350);
         return { attached: 0, hasInputs: true, incomplete: true, confirmedCount, expectedCount: pdfItems.length };
@@ -9278,7 +9866,7 @@ export function getExtensionContentJs(): string {
     let attached = 0;
     let retriedAny = false;
 
-    const uploadOneItem = (pdfItem, slotIdxHint) => {
+    const uploadOneItem = async (pdfItem, slotIdxHint) => {
       const itemKey = \`\${pathKey}|\${pid}|\${pdfItem.fileId || pdfItem.slotIndex || 0}|\${pdfItem.fileName || 'pdf'}\`;
       const prevSt = pdfUploadItemStates.get(itemKey) || { attempts: 0, lastAt: 0 };
       if (!forceManual && prevSt.attempts > 0 && now - prevSt.lastAt < retryWaitMs) {
@@ -9291,16 +9879,29 @@ export function getExtensionContentJs(): string {
       const useDrop =
         (pool.length === 0 && dropzones.length > 0) ||
         (nextAttempt > 1 && nextAttempt % 2 === 0 && dropzones.length > 0);
+      const spec = [{ fileName: pdfItem.fileName, base64: pdfItem.base64 }];
       try {
-        const file = base64ToPdfFile(pdfItem.fileName, pdfItem.base64);
         let ok = false;
         if (useDrop) {
           const dz = dropzones[Math.min(slotIdxHint, dropzones.length - 1)] || dropzones[0];
-          ok = dispatchDropFilesToElement(dz, [file]);
+          const mainRes = await attachFilesViaMainWorld(dz, spec, true, nextAttempt >= 2);
+          if (mainRes && mainRes.ok) {
+            ok = true;
+          } else {
+            const file = base64ToPdfFile(pdfItem.fileName, pdfItem.base64);
+            ok = dispatchDropFilesToElement(dz, [file]);
+          }
         } else if (pool.length > 0) {
           const target = pool[Math.min(slotIdxHint, pool.length - 1)] || pool[0];
-          assignFilesToInput(target, [file]);
-          ok = true;
+          // Attach in MAIN world first so Next.js/Zod/React Hook Form receives genuine window.File & _valueTracker reset
+          const mainRes = await attachFilesViaMainWorld(target, spec, false, nextAttempt >= 2);
+          if (mainRes && mainRes.ok) {
+            ok = true;
+          } else {
+            const file = base64ToPdfFile(pdfItem.fileName, pdfItem.base64);
+            assignFilesToInput(target, [file]);
+            ok = true;
+          }
         }
         if (ok) {
           pdfUploadItemStates.set(itemKey, { attempts: nextAttempt, lastAt: Date.now() });
@@ -9322,10 +9923,14 @@ export function getExtensionContentJs(): string {
       const prevSt = pdfUploadItemStates.get(batchKey) || { attempts: 0, lastAt: 0 };
       if (forceManual || prevSt.attempts === 0 || (now - prevSt.lastAt >= retryWaitMs && prevSt.attempts < 15)) {
         try {
-          const files = missingItems.map((item) => base64ToPdfFile(item.fileName, item.base64));
-          assignFilesToInput(pool[0], files);
+          const specs = missingItems.map((item) => ({ fileName: item.fileName, base64: item.base64 }));
+          const mainRes = await attachFilesViaMainWorld(pool[0], specs, false, prevSt.attempts >= 1);
+          if (!mainRes || !mainRes.ok) {
+            const files = missingItems.map((item) => base64ToPdfFile(item.fileName, item.base64));
+            assignFilesToInput(pool[0], files);
+          }
           pdfUploadItemStates.set(batchKey, { attempts: prevSt.attempts + 1, lastAt: Date.now() });
-          attached = files.length;
+          attached = specs.length;
           if (prevSt.attempts > 0) {
             retriedAny = true;
             webfileRetryCount += 1;
@@ -9336,13 +9941,13 @@ export function getExtensionContentJs(): string {
       // Dedicated input slot per PDF: upload EVERY missing PDF into its own slot!
       for (const item of missingItems) {
         const idx = Math.max(0, pdfItems.indexOf(item));
-        if (uploadOneItem(item, idx)) attached += 1;
+        if (await uploadOneItem(item, idx)) attached += 1;
       }
     } else if (missingItems.length > 0) {
       // Single non-multiple input or fewer inputs than PDFs: strictly upload the NEXT missing PDF one-by-one until ALL are confirmed!
       const nextItem = missingItems[0];
       const slotIdx = Math.min(Math.max(0, pdfItems.indexOf(nextItem)), Math.max(0, pool.length - 1));
-      if (uploadOneItem(nextItem, slotIdx)) attached += 1;
+      if (await uploadOneItem(nextItem, slotIdx)) attached += 1;
     }
 
     if (attached > 0) {
@@ -11028,12 +11633,7 @@ export function getExtensionContentJs(): string {
     const lbl = normalizeModalBtnText(target) || 'confirm';
     lastAdvanceAt = Date.now();
     activeDateContinueClickedAt = Date.now();
-    smartClickElement(target);
-    try {
-      target.focus?.();
-      target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-      target.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-    } catch (_e2) {}
+    triggerMainWorldClick(target, { forceReact: true });
     flashHud('CONFIRMED!');
     setHudHint(\`Auto-clicked modal "\${lbl}"\`);
     reportLiveStep(
@@ -11177,13 +11777,7 @@ export function getExtensionContentJs(): string {
     lastAdvanceAt = Date.now();
     activeDateContinueClickedAt = Date.now();
     activeDateContinueClickCount += 1;
-    smartClickElement(bookingBtn.btn);
-    // Enter key & form submit fallback for React/Radix/Next buttons
-    try {
-      bookingBtn.btn.focus?.();
-      bookingBtn.btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-      bookingBtn.btn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-    } catch (_e2) {}
+    triggerMainWorldClick(bookingBtn.btn, { forceReact: true, escalateAll: activeDateContinueClickCount >= 2 });
     if (bookingBtn.btn.getAttribute?.('type') === 'submit' && bookingBtn.btn.form && typeof bookingBtn.btn.form.requestSubmit === 'function') {
       const targetBtn = bookingBtn.btn;
       setTimeout(() => {
@@ -11255,7 +11849,7 @@ export function getExtensionContentJs(): string {
         const prevOutline = el.style.outline;
         el.dataset.smpOutline = '1';
         el.style.outline = '3px solid #10b981';
-        smartClickElement(el);
+        triggerMainWorldClick(el, { forceReact: false });
         setTimeout(() => {
           try {
             if (el.dataset) delete el.dataset.smpOutline;
@@ -12733,7 +13327,7 @@ export function getExtensionContentJs(): string {
       }
       recordNoSlotIfMatched();
       lastUnknownModalHealAt = Date.now();
-      smartClickElement(chosen);
+      triggerMainWorldClick(chosen, { forceReact: true });
       flashHud(isNoSlotModal ? 'SKIP DATE' : 'AUTO RESOLVED');
       setHudHint(isNoSlotModal ? 'No slot popup closed — jumping to next date...' : \`Resolved new server popup → "\${lbl}"\`);
       if (!isNoSlotModal) {

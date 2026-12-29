@@ -335,7 +335,8 @@ async function buildProfilePdfBundle(profile: ProfileSettings): Promise<SyncedEx
 
 export async function syncExtProfilePdfs(
   profile: ProfileSettings,
-  allProfiles?: ProfileSettings[]
+  allProfiles?: ProfileSettings[],
+  force = false
 ): Promise<void> {
   if (!isChromeExtension() || !isExtContextValid()) return;
   const targets =
@@ -352,7 +353,7 @@ export async function syncExtProfilePdfs(
     )
     .join('||');
   const fullSig = `${profile.id}##${combinedSig}`;
-  if (fullSig === lastSyncedPdfSignature) return;
+  if (!force && fullSig === lastSyncedPdfSignature) return;
 
   const seq = ++pdfSyncSequence;
   const activeBundle = await buildProfilePdfBundle(profile);

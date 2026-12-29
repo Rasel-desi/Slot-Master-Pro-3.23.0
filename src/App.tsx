@@ -239,6 +239,7 @@ import {
   sendExtMessage,
   subscribeExtStorageEvents,
   syncExtActiveProfile,
+  syncExtProfilePdfs,
   syncExtensionAudioPrefs,
   type ExtLiveCaptchaAlert,
   type ExtLiveDateServerStatus,
@@ -2623,6 +2624,7 @@ export default function App() {
       const currentStatus = profileStatesRef.current[target.id]?.status;
       if (currentStatus === 'running') {
         if (isChromeExtension()) {
+          void syncExtProfilePdfs(target, profilesRef.current, true);
           sendExtMessage({
             type: 'START_ASSISTANT',
             profileId: target.id,
@@ -2711,6 +2713,7 @@ export default function App() {
       setProfileStates(profileStatesRef.current);
 
       if (!isDemoProfile && isChromeExtension()) {
+        void syncExtProfilePdfs(effectiveTarget, profilesRef.current, true);
         sendExtMessage({
           type: 'START_ASSISTANT',
           profileId: effectiveTarget.id,
@@ -2779,6 +2782,7 @@ export default function App() {
       if (status === 'paused') {
         updateProfileState(target.id, (prev) => ({...prev, status: 'running'}));
         if (!isDemoTarget && isChromeExtension()) {
+          void syncExtProfilePdfs(target, profilesRef.current, true);
           sendExtMessage({
             type: 'START_ASSISTANT',
             profileId: target.id,
@@ -2824,6 +2828,7 @@ export default function App() {
         unlockAudioContext();
         updateProfileState(target.id, (prev) => ({...prev, status: 'running'}));
         if (!target.isDemo && target.id !== DEMO_PROFILE_ID && isChromeExtension()) {
+          void syncExtProfilePdfs(target, profilesRef.current, true);
           sendExtMessage({
             type: 'START_ASSISTANT',
             profileId: target.id,
@@ -2896,6 +2901,7 @@ export default function App() {
       if (status === 'paused') {
         updateProfileState(p.id, (prev) => ({...prev, status: 'running'}));
         if (!p.isDemo && p.id !== DEMO_PROFILE_ID && isChromeExtension()) {
+          void syncExtProfilePdfs(p, profilesRef.current, true);
           sendExtMessage({
             type: 'START_ASSISTANT',
             profileId: p.id,
