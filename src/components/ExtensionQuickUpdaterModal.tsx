@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {
   AlertCircle,
   ArrowUpCircle,
@@ -78,6 +78,8 @@ export function ExtensionQuickUpdaterModal({
   const inExtension = isChromeExtension();
   const directSupported = isDirectFolderUpdateSupported();
   const installedBuildId = getInstalledExtensionBuildId() || BUILD_APP_VERSION;
+  const onUpdateInfoChangeRef = useRef(onUpdateInfoChange);
+  onUpdateInfoChangeRef.current = onUpdateInfoChange;
 
   useEffect(() => {
     if (initialUpdateInfo) {
@@ -99,7 +101,7 @@ export function ExtensionQuickUpdaterModal({
         if (!active) return;
         setUpdateInfo(info);
         setNeedsPortalSession(Boolean(info.authRequired));
-        onUpdateInfoChange?.(info);
+        onUpdateInfoChangeRef.current?.(info);
       })
       .finally(() => {
         if (active) setChecking(false);
@@ -107,7 +109,7 @@ export function ExtensionQuickUpdaterModal({
     return () => {
       active = false;
     };
-  }, [open, onUpdateInfoChange]);
+  }, [open]);
 
   // Automatically re-check when returning from the Web Portal tab so session cookie refresh clears instantly
   useEffect(() => {
@@ -118,7 +120,7 @@ export function ExtensionQuickUpdaterModal({
         if (cancelled) return;
         setUpdateInfo(info);
         setNeedsPortalSession(Boolean(info.authRequired));
-        onUpdateInfoChange?.(info);
+        onUpdateInfoChangeRef.current?.(info);
         if (info.ok) {
           setStatusMsg({
             kind: 'success',
@@ -135,7 +137,7 @@ export function ExtensionQuickUpdaterModal({
       cancelled = true;
       window.removeEventListener('focus', onFocus);
     };
-  }, [open, needsPortalSession, lang, onUpdateInfoChange]);
+  }, [open, needsPortalSession, lang]);
 
   if (!open) return null;
 
@@ -372,7 +374,7 @@ export function ExtensionQuickUpdaterModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-3 sm:p-4"
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-950/65 px-3 pt-8 pb-6 sm:px-4 sm:pt-14"
       role="dialog"
       aria-modal="true"
       aria-label={lang === 'en' ? 'Update Extension Without Removing' : 'রিমুভ ছাড়াই এক্সটেনশন আপডেট'}
@@ -407,33 +409,41 @@ export function ExtensionQuickUpdaterModal({
           </button>
         </div>
 
-        {/* Body */}
+        {/* Body — Action buttons stay anchored in fixed position above feedback slot so clicking Update never shifts layout */}
         <div className="p-4 space-y-3">
           {/* Build Status Strip */}
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#08101C] p-3 flex items-center justify-between gap-2 text-[11px]">
             <div className="space-y-0.5 min-w-0">
               <div className="text-slate-500 dark:text-slate-400">
                 {lang === 'en' ? 'Installed Build:' : 'বর্তমান বিল্ড:'}{' '}
-                <span className="font-mono font-bold text-slate-800 dark:text-slate-200">
+                <span className="font-mono font-bold text-slate-800 dark:text-slate-200 tabular-nums">
                   {installedBuildId}
                 </span>
               </div>
               <div className="text-slate-500 dark:text-slate-400">
                 {lang === 'en' ? 'Latest Server:' : 'সর্বশেষ সার্ভার:'}{' '}
-                <span className="font-mono font-bold text-emerald-700 dark:text-emerald-300">
-                  {checking
+                <span className="font-mono font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                  {updateInfo?.latestBuildId
+                    ? updateInfo.latestBuildId
+                    : checking
                     ? lang === 'en'
                       ? 'Checking...'
                       : 'চেক হচ্ছে...'
-                    : updateInfo?.latestBuildId || `v${BUILD_APP_VERSION}`}
+                    : `v${BUILD_APP_VERSION}`}
                 </span>
               </div>
-              {rememberedFolder && (
-                <div className="text-[10px] text-cyan-700 dark:text-cyan-300 truncate">
-                  {lang === 'en' ? 'Saved Folder:' : 'সেভ করা ফোল্ডার:'}{' '}
-                  <span className="font-mono font-semibold">{rememberedFolder}</span>
-                </div>
-              )}
+              <div className="text-[10px] text-cyan-700 dark:text-cyan-300 truncate min-h-[14px]">
+                {rememberedFolder ? (
+                  <>
+                    {lang === 'en' ? 'Saved Folder:' : 'সেভ করা ফোল্ডার:'}{' '}
+                    <span className="font-mono font-semibold">{rememberedFolder}</span>
+                  </>
+                ) : (
+                  <span className="text-slate-400 dark:text-slate-500">
+                    {lang === 'en' ? 'Folder: Not linked yet' : 'ফোল্ডার: এখনো বাছাই করা হয়নি'}
+                  </span>
+                )}
+              </div>
             </div>
             <button
               type="button"
@@ -446,7 +456,66 @@ export function ExtensionQuickUpdaterModal({
             </button>
           </div>
 
-          {/* Progress Bar */}
+          {/* Primary In-Place Update Actions — Fixed position above progress/status so clicks never bounce */}
+          <div className="space-y-2">
+            {directSupported && (
+              <button
+                type="button"
+                disabled={updatingFolder || downloadingZip}
+                onClick={() => void handleDirectFolderUpdate(false)}
+                className="w-full h-10 inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 px-4 text-xs font-bold text-white shadow-sm cursor-pointer transition-colors"
+              >
+                {updatingFolder ? (
+                  <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                ) : (
+                  <FolderSync className="h-4 w-4 shrink-0" />
+                )}
+                <span className="truncate">
+                  {rememberedFolder
+                    ? lang === 'en'
+                      ? `1-Click Update "${rememberedFolder}" & Reload`
+                      : `১-ক্লিক আপডেট ও রিলোড (${rememberedFolder})`
+                    : lang === 'en'
+                    ? 'Direct Folder Update & Auto-Reload (No Removal)'
+                    : 'ফোল্ডারে সরাসরি আপডেট ও অটো-রিলোড (রিমুভ ছাড়াই)'}
+                </span>
+              </button>
+            )}
+
+            <div className="grid grid-cols-2 gap-2">
+              {directSupported && rememberedFolder && (
+                <button
+                  type="button"
+                  disabled={updatingFolder || downloadingZip}
+                  onClick={() => void handleDirectFolderUpdate(true)}
+                  className="h-9 inline-flex items-center justify-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 px-3 text-[11px] font-semibold text-cyan-800 dark:text-cyan-300 cursor-pointer disabled:opacity-50"
+                >
+                  <FolderSync className="h-3.5 w-3.5 shrink-0" />
+                  <span>{lang === 'en' ? 'Change Folder' : 'ফোল্ডার বদলান'}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={updatingFolder || downloadingZip}
+                onClick={() => void handleDownloadZip()}
+                className={`${
+                  directSupported && rememberedFolder ? '' : 'col-span-2'
+                } h-9 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50`}
+              >
+                {downloadingZip ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                ) : (
+                  <Download className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span>
+                  {lang === 'en' ? 'Download Update ZIP' : 'আপডেট ZIP ডাউনলোড'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* Stable Feedback Area BELOW Buttons (Progress Bar / Status / Session Recovery) */}
           {updatingFolder && progress && (
             <div className="rounded-xl border border-cyan-500/40 bg-cyan-500/10 p-3 space-y-1.5">
               <div className="flex items-center justify-between gap-2 text-xs text-cyan-900 dark:text-cyan-200">
@@ -471,7 +540,7 @@ export function ExtensionQuickUpdaterModal({
                   </span>
                 </span>
                 {progress.total > 0 && (
-                  <span className="font-mono text-[11px] font-bold tabular-nums">
+                  <span className="font-mono text-[11px] font-bold tabular-nums shrink-0">
                     {Math.round((progress.written / progress.total) * 100)}%
                   </span>
                 )}
@@ -487,7 +556,6 @@ export function ExtensionQuickUpdaterModal({
             </div>
           )}
 
-          {/* Status Feedback */}
           {statusMsg && (
             <div
               className={`rounded-xl border px-3 py-2.5 text-xs flex items-start gap-2 ${
@@ -501,13 +569,12 @@ export function ExtensionQuickUpdaterModal({
               {statusMsg.kind === 'success' ? (
                 <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-500" />
               ) : (
-                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 shrink-0" />
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
               )}
               <span className="leading-relaxed">{statusMsg.text}</span>
             </div>
           )}
 
-          {/* 1-Click Session Refresh & Direct Browser Fallback (when preview proxy requires session cookie) */}
           {needsPortalSession && (
             <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 space-y-2">
               <div className="text-[11px] font-semibold text-amber-900 dark:text-amber-200">
@@ -535,61 +602,6 @@ export function ExtensionQuickUpdaterModal({
               </div>
             </div>
           )}
-
-          {/* Primary In-Place Update Action */}
-          <div className="space-y-2">
-            {directSupported && (
-              <button
-                type="button"
-                disabled={updatingFolder || downloadingZip}
-                onClick={() => void handleDirectFolderUpdate(false)}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2.5 text-xs font-bold text-white shadow-sm cursor-pointer transition-colors"
-              >
-                <FolderSync className="h-4 w-4 shrink-0" />
-                <span>
-                  {rememberedFolder
-                    ? lang === 'en'
-                      ? `1-Click Update "${rememberedFolder}" & Reload`
-                      : `১-ক্লিক আপডেট ও রিলোড (${rememberedFolder})`
-                    : lang === 'en'
-                    ? 'Direct Folder Update & Auto-Reload (No Removal)'
-                    : 'ফোল্ডারে সরাসরি আপডেট ও অটো-রিলোড (রিমুভ ছাড়াই)'}
-                </span>
-              </button>
-            )}
-
-            <div className="grid grid-cols-2 gap-2">
-              {directSupported && rememberedFolder && (
-                <button
-                  type="button"
-                  disabled={updatingFolder || downloadingZip}
-                  onClick={() => void handleDirectFolderUpdate(true)}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 px-3 py-2 text-[11px] font-semibold text-cyan-800 dark:text-cyan-300 cursor-pointer disabled:opacity-50"
-                >
-                  <FolderSync className="h-3.5 w-3.5 shrink-0" />
-                  <span>{lang === 'en' ? 'Change Folder' : 'ফোল্ডার বদলান'}</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                disabled={updatingFolder || downloadingZip}
-                onClick={() => void handleDownloadZip()}
-                className={`${
-                  directSupported && rememberedFolder ? '' : 'col-span-2'
-                } inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#08101C] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-2 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50`}
-              >
-                {downloadingZip ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
-                ) : (
-                  <Download className="h-3.5 w-3.5 shrink-0" />
-                )}
-                <span>
-                  {lang === 'en' ? 'Download Update ZIP' : 'আপডেট ZIP ডাউনলোড'}
-                </span>
-              </button>
-            </div>
-          </div>
 
           {/* Extension Quick Tools */}
           {inExtension && (

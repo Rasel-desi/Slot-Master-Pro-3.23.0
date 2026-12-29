@@ -9,13 +9,13 @@ export const INITIAL_APP_VERSION = '3.26.0';
  * Current compiled build version. Each code release increments the patch digit:
  * 3.26.0 -> 3.26.1 -> 3.26.2 -> 3.26.3 ...
  */
-export const BUILD_APP_VERSION = '3.26.5';
+export const BUILD_APP_VERSION = '3.26.6';
 
 export const DEFAULT_RELEASE_NOTE_EN =
-  'Version 3.26.5 update: End-to-End Passphrase-Encrypted Multi-PC Cloud Vault Sync, per-profile live Cloud Sync badges & delete/sync controls, Local Booking History with 1-click Printable Client Receipts & CSV export, plus Run Console quick sound mute and Alt+T / Alt+M / Alt+N keyboard shortcuts.';
+  'Version 3.26.6 update: Live logged-in panel status in the main titlebar, jitter-free 1-click Extension Updater with Chrome Side Panel full-tab handoff, automatic build version numbering on every update, plus MAIN-world IVAC Confirm modal click and Auto PDF Upload fixes.';
 
 export const DEFAULT_RELEASE_NOTE_BN =
-  'ভার্সন 3.26.5 আপডেট: মাস্টার পাসওয়ার্ড দিয়ে এনক্রিপ্টেড মাল্টি-পিসি ক্লাউড ভল্ট সিঙ্ক, প্রতিটি প্রোফাইলে লাইভ ক্লাউড সিঙ্ক ব্যাজ ও কন্ট্রোল, লোকাল বুকিং হিস্ট্রি ও ১-ক্লিক প্রিন্ট রিসিট এবং রান কনসোলে দ্রুত সাউন্ড মিউট ও নতুন কীবোর্ড শর্টকাট (Alt+T / Alt+M / Alt+N) যুক্ত হয়েছে।';
+  'ভার্সন 3.26.6 আপডেট: ড্যাশবোর্ডের মেইন টাইটেলবারে লগইনকৃত প্যানেল স্ট্যাটাস, নড়াচড়ামুক্ত ১-ক্লিক এক্সটেনশন আপডেটার, প্রতি আপডেটে অটো ভার্সন পরিবর্তন এবং IVAC Confirm পপআপ ও অটো PDF আপলোড ফিক্স যুক্ত হয়েছে।';
 
 export interface VersionChangelogEntry {
   version: string;
@@ -26,6 +26,23 @@ export interface VersionChangelogEntry {
 }
 
 export const VERSION_CHANGELOGS: VersionChangelogEntry[] = [
+  {
+    version: '3.26.6',
+    titleEn: 'Titlebar Panel Status, Stable Updater & Auto PDF Upload',
+    titleBn: 'টাইটেলবার প্যানেল স্ট্যাটাস, স্থির আপডেটার ও অটো PDF আপলোড',
+    itemsEn: [
+      'Live logged-in panel & account status badge directly in the main dashboard titlebar',
+      'Zero-jitter Extension Updater modal with Chrome Side Panel full-tab handoff & dual-origin fallback',
+      'Automatic 4-part version number bump on every update across titlebar and Chrome Extensions',
+      'MAIN-world IVAC "Confirm to continue" modal click and native Auto PDF Upload support',
+    ],
+    itemsBn: [
+      'ড্যাশবোর্ডের মেইন টাইটেলবারে লগইনকৃত অ্যাডমিন/ইউজার প্যানেল ও অ্যাকাউন্ট স্ট্যাটাস প্রদর্শন',
+      'নড়াচড়ামুক্ত এক্সটেনশন আপডেটার ও Chrome Side Panel থেকে অটো ফুল-ট্যাব আপডেট সুবিধা',
+      'প্রতিবার আপডেট হলেই টাইটেলবার ও Chrome এক্সটেনশনে স্বয়ংক্রিয় নতুন ভার্সন নম্বর',
+      'IVAC Confirm to continue পপআপ ও অটো PDF আপলোড সমস্যার স্থায়ী সমাধান',
+    ],
+  },
   {
     version: '3.26.5',
     titleEn: 'Encrypted Cloud Vault, Receipts & Speed Controls',

@@ -493,6 +493,112 @@ export function ExtensionShowcase({
           </div>
         </div>
 
+        {/* Action Buttons — kept above status/progress banners so clicking Update never shifts the buttons */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          {directFolderSupported && (
+            <button
+              type="button"
+              disabled={updatingFolder}
+              onClick={() => handleDirectFolderUpdate(false)}
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-4 text-xs font-bold transition-colors cursor-pointer disabled:opacity-60 ${
+                extUpdateInfo?.updateAvailable
+                  ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-xs shadow-amber-500/20'
+                  : 'bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 text-white dark:text-slate-950'
+              }`}
+            >
+              {updatingFolder ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+              ) : (
+                <FolderSync className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>
+                {updatingFolder
+                  ? lang === 'en'
+                    ? 'Updating Extension...'
+                    : 'এক্সটেনশন আপডেট হচ্ছে...'
+                  : inToolbarPopup
+                  ? lang === 'en'
+                    ? 'Open Updater Window'
+                    : 'আপডেটার উইন্ডো খুলুন'
+                  : inExtension
+                  ? lang === 'en'
+                    ? 'Direct Folder Update & Reload'
+                    : 'ফোল্ডারে সরাসরি আপডেট ও রিলোড'
+                  : lang === 'en'
+                  ? 'Update Extension Folder Directly'
+                  : 'এক্সটেনশন ফোল্ডারে সরাসরি আপডেট'}
+              </span>
+            </button>
+          )}
+
+          {directFolderSupported && rememberedFolder && !inToolbarPopup && (
+            <button
+              type="button"
+              disabled={updatingFolder}
+              onClick={() => handleDirectFolderUpdate(true)}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 px-3 text-xs font-semibold text-cyan-800 dark:text-cyan-300 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <FolderSync className="h-3.5 w-3.5" />
+              <span>{lang === 'en' ? 'Pick Another Folder' : 'অন্য ফোল্ডার বাছাই'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={updatingFolder}
+            onClick={onExportExtension}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>{t.downloadExtZip}</span>
+          </button>
+
+          {inExtension && (
+            <>
+              <button
+                type="button"
+                disabled={updatingFolder}
+                onClick={() => {
+                  requestExtSyncLiveRules();
+                  onLog(
+                    'success',
+                    'Synced latest live IVAC auto-adaptation rules from server.',
+                    'সার্ভার থেকে সর্বশেষ লাইভ IVAC অটো-অ্যাডাপ্টেশন রুলস সিঙ্ক করা হয়েছে।'
+                  );
+                  setUpdateMessage({
+                    kind: 'success',
+                    text:
+                      lang === 'en'
+                        ? 'Live IVAC auto-adaptation rules synced! Any server page changes will be resolved automatically.'
+                        : 'লাইভ IVAC অটো-অ্যাডাপ্টেশন রুলস সিঙ্ক হয়েছে! সার্ভারে নতুন আপডেট এলে এক্সটেনশন স্বয়ংক্রিয়ভাবে সমাধান করবে।',
+                  });
+                }}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 px-3 text-xs font-semibold text-cyan-800 dark:text-cyan-300 transition-colors cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>{lang === 'en' ? 'Sync Live Rules' : 'লাইভ রুলস সিঙ্ক'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={updatingFolder}
+                onClick={() => reloadChromeExtension()}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+                <span>{lang === 'en' ? 'Reload Extension' : 'এক্সটেনশন রিলোড'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openChromeExtensionsPage()}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>chrome://extensions</span>
+              </button>
+            </>
+          )}
+        </div>
+
         {/* Live Progress Indicator */}
         {updatingFolder && updateProgress && (
           <div className="rounded-lg border border-cyan-500/35 bg-cyan-500/10 px-3.5 py-2.5 text-xs text-cyan-900 dark:text-cyan-200 flex items-center justify-between gap-3">
@@ -543,104 +649,6 @@ export function ExtensionShowcase({
             <span className="leading-relaxed">{updateMessage.text}</span>
           </div>
         )}
-
-        {/* Action Buttons */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          {directFolderSupported && (
-            <button
-              type="button"
-              disabled={updatingFolder}
-              onClick={() => handleDirectFolderUpdate(false)}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 ${
-                extUpdateInfo?.updateAvailable
-                  ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-xs shadow-amber-500/20'
-                  : 'bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 text-white dark:text-slate-950'
-              }`}
-            >
-              <FolderSync className="h-3.5 w-3.5" />
-              <span>
-                {inToolbarPopup
-                  ? lang === 'en'
-                    ? 'Open Updater Window'
-                    : 'আপডেটার উইন্ডো খুলুন'
-                  : inExtension
-                  ? lang === 'en'
-                    ? 'Direct Folder Update & Reload'
-                    : 'ফোল্ডারে সরাসরি আপডেট ও রিলোড'
-                  : lang === 'en'
-                  ? 'Update Extension Folder Directly'
-                  : 'এক্সটেনশন ফোল্ডারে সরাসরি আপডেট'}
-              </span>
-            </button>
-          )}
-
-          {directFolderSupported && rememberedFolder && !inToolbarPopup && (
-            <button
-              type="button"
-              disabled={updatingFolder}
-              onClick={() => handleDirectFolderUpdate(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 px-3 py-2 text-xs font-semibold text-cyan-800 dark:text-cyan-300 transition-colors cursor-pointer disabled:opacity-50"
-            >
-              <FolderSync className="h-3.5 w-3.5" />
-              <span>{lang === 'en' ? 'Pick Another Folder' : 'অন্য ফোল্ডার বাছাই'}</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            disabled={updatingFolder}
-            onClick={onExportExtension}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3.5 py-2 text-xs font-semibold text-emerald-800 dark:text-emerald-300 transition-colors cursor-pointer disabled:opacity-50"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>{t.downloadExtZip}</span>
-          </button>
-
-          {inExtension && (
-            <>
-              <button
-                type="button"
-                disabled={updatingFolder}
-                onClick={() => {
-                  requestExtSyncLiveRules();
-                  onLog(
-                    'success',
-                    'Synced latest live IVAC auto-adaptation rules from server.',
-                    'সার্ভার থেকে সর্বশেষ লাইভ IVAC অটো-অ্যাডাপ্টেশন রুলস সিঙ্ক করা হয়েছে।'
-                  );
-                  setUpdateMessage({
-                    kind: 'success',
-                    text:
-                      lang === 'en'
-                        ? 'Live IVAC auto-adaptation rules synced! Any server page changes will be resolved automatically.'
-                        : 'লাইভ IVAC অটো-অ্যাডাপ্টেশন রুলস সিঙ্ক হয়েছে! সার্ভারে নতুন আপডেট এলে এক্সটেনশন স্বয়ংক্রিয়ভাবে সমাধান করবে।',
-                  });
-                }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 px-3 py-2 text-xs font-semibold text-cyan-800 dark:text-cyan-300 transition-colors cursor-pointer"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>{lang === 'en' ? 'Sync Live Rules' : 'লাইভ রুলস সিঙ্ক'}</span>
-              </button>
-              <button
-                type="button"
-                disabled={updatingFolder}
-                onClick={() => reloadChromeExtension()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
-              >
-                <RotateCw className="h-3.5 w-3.5" />
-                <span>{lang === 'en' ? 'Reload Extension' : 'এক্সটেনশন রিলোড'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => openChromeExtensionsPage()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#08101C] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                <span>chrome://extensions</span>
-              </button>
-            </>
-          )}
-        </div>
 
         {/* Zero-Removal In-Place Update Callout */}
         <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/[0.06] dark:bg-emerald-950/25 px-3.5 py-2.5 text-xs text-slate-700 dark:text-slate-300 space-y-1">

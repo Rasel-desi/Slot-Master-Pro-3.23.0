@@ -28,6 +28,7 @@ import {useEffect, useRef, useState} from 'react';
 import extensionIconUrl from '../assets/images/ivac_extension_icon_1797159605518.jpg';
 import {APP_BASE_NAME, BUILD_APP_VERSION, formatBrandTitle, sanitizeSemver} from '../utils/appVersion';
 import {playOtpSound, unlockAudioContext} from '../utils/audio';
+import {getInstalledExtensionManifestVersion} from '../utils/extRuntime';
 import {AdminBrandLogo} from './AdminBrandLogo';
 
 interface ExtensionHeaderProps {
@@ -49,6 +50,11 @@ interface ExtensionHeaderProps {
   isExtensionMode?: boolean;
   pendingRequestCount?: number;
   userEmail?: string;
+  panelStatusLabelEn?: string;
+  panelStatusLabelBn?: string;
+  panelStatusDetailEn?: string;
+  panelStatusDetailBn?: string;
+  panelStatusTone?: 'admin' | 'active' | 'pending' | 'expired' | 'demo';
   onSignOut?: () => void;
   audio?: AudioConfig;
   onAudioChange?: (next: AudioConfig) => void;
@@ -84,6 +90,11 @@ export function ExtensionHeader({
   isExtensionMode = false,
   pendingRequestCount = 0,
   userEmail = '',
+  panelStatusLabelEn,
+  panelStatusLabelBn,
+  panelStatusDetailEn,
+  panelStatusDetailBn,
+  panelStatusTone,
   onSignOut,
   audio,
   onAudioChange,
@@ -91,7 +102,18 @@ export function ExtensionHeader({
 }: ExtensionHeaderProps) {
   const t = COPY[lang];
   const cleanVersion = sanitizeSemver(appVersion, BUILD_APP_VERSION);
+  const installedExtVersion = isExtensionMode ? getInstalledExtensionManifestVersion() : '';
+  const displayVersion = installedExtVersion || cleanVersion;
   const liveBrand = formatBrandTitle(cleanVersion);
+  const resolvedPanelTone = panelStatusTone || (isAdmin ? 'admin' : 'active');
+  const resolvedPanelLabel =
+    lang === 'en'
+      ? panelStatusLabelEn || (isAdmin ? 'Admin Panel' : 'User Panel')
+      : panelStatusLabelBn || (isAdmin ? 'অ্যাডমিন প্যানেল' : 'ইউজার প্যানেল');
+  const resolvedPanelDetail =
+    lang === 'en'
+      ? panelStatusDetailEn || (isAdmin ? 'Active' : 'Logged In')
+      : panelStatusDetailBn || (isAdmin ? 'সক্রিয়' : 'লগইন চালু');
   const prefersReducedMotion = useReducedMotion();
   const {isInstallable, isInstalled, isIOS, install} = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
@@ -250,8 +272,8 @@ export function ExtensionHeader({
             <span className="text-sm sm:text-base md:text-lg font-bold tracking-tight text-slate-900 dark:text-slate-50 truncate">
               {APP_BASE_NAME}
             </span>
-            <span className="inline-flex items-center rounded-md border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] sm:text-[11px] font-mono font-bold text-emerald-700 dark:text-emerald-300 tabular-nums leading-none shrink-0">
-              v{cleanVersion}
+            <span className="inline-flex items-center rounded-md border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] sm:text-[11px] font-mono font-bold text-emerald-700 dark:text-emerald-300 tabular-nums leading-none shrink-0">
+              v{displayVersion}
             </span>
           </button>
 
@@ -319,8 +341,45 @@ export function ExtensionHeader({
             })}
           </nav>
 
-          {/* Zone 3 (Title Bar Right): Clean Master Power Switch only */}
+          {/* Zone 3 (Title Bar Right): Logged-in Panel Status + Master Power Switch */}
           <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => onTabChange('subscription')}
+              title={`${resolvedPanelLabel} · ${resolvedPanelDetail}${userEmail ? ` (${userEmail})` : ''}`}
+              aria-label={`${resolvedPanelLabel}: ${resolvedPanelDetail}`}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2 sm:px-2.5 text-[10.5px] sm:text-[11px] font-bold whitespace-nowrap transition-colors cursor-pointer shrink-0 max-w-[148px] sm:max-w-[230px] touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
+                resolvedPanelTone === 'admin'
+                  ? 'border-amber-500/50 bg-amber-500/12 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20'
+                  : resolvedPanelTone === 'pending'
+                  ? 'border-sky-500/45 bg-sky-500/12 text-sky-800 dark:text-sky-300 hover:bg-sky-500/20'
+                  : resolvedPanelTone === 'expired'
+                  ? 'border-rose-500/45 bg-rose-500/12 text-rose-800 dark:text-rose-300 hover:bg-rose-500/20'
+                  : resolvedPanelTone === 'demo'
+                  ? 'border-violet-500/45 bg-violet-500/12 text-violet-800 dark:text-violet-300 hover:bg-violet-500/20'
+                  : 'border-emerald-500/45 bg-emerald-500/12 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full shrink-0 ${
+                  resolvedPanelTone === 'admin'
+                    ? 'bg-amber-500'
+                    : resolvedPanelTone === 'pending'
+                    ? 'bg-sky-500'
+                    : resolvedPanelTone === 'expired'
+                    ? 'bg-rose-500'
+                    : resolvedPanelTone === 'demo'
+                    ? 'bg-violet-500'
+                    : 'bg-emerald-500'
+                }`}
+                aria-hidden="true"
+              />
+              <span className="truncate leading-none">{resolvedPanelLabel}</span>
+              <span className="hidden sm:inline text-[10px] font-semibold opacity-80 truncate">
+                · {resolvedPanelDetail}
+              </span>
+            </button>
+
             <button
               type="button"
               role="switch"

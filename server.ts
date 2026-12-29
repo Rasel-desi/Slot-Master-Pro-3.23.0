@@ -1624,6 +1624,7 @@ async function startServer() {
 
   function computeExtensionBuildMeta(distExtDir: string): {
     buildId: string;
+    manifestVersion: string;
     builtAt: string;
     fileCount: number;
     entryScript: string;
@@ -1658,6 +1659,9 @@ async function startServer() {
     hash.update(getExtensionContentJs());
     hash.update(getExtensionBackgroundJs('default'));
     const digest = hash.digest('hex').slice(0, 8);
+    // Deterministic 4-digit Chrome MV3 4th-octet build revision (1000..59999) so manifest.json version changes on EVERY update
+    const buildRev = 1000 + (parseInt(digest.slice(0, 4), 16) % 59000);
+    const manifestVersion = `${SERVER_APP_VERSION}.${buildRev}`;
 
     let entryScript = '';
     try {
@@ -1669,7 +1673,8 @@ async function startServer() {
     }
 
     return {
-      buildId: `${SERVER_APP_VERSION}-${digest}`,
+      buildId: `${manifestVersion}-${digest.slice(0, 4)}`,
+      manifestVersion,
       builtAt: new Date(latestMtime || Date.now()).toISOString(),
       fileCount,
       entryScript,
@@ -1689,6 +1694,7 @@ async function startServer() {
         ok: true,
         appName: SERVER_APP_BRAND,
         appVersion: SERVER_APP_VERSION,
+        manifestVersion: meta.manifestVersion,
         buildId: meta.buildId,
         builtAt: meta.builtAt,
         fileCount: meta.fileCount,
@@ -1956,7 +1962,7 @@ async function startServer() {
     const manifest = {
       manifest_version: 3,
       name: SERVER_APP_BRAND,
-      version: SERVER_APP_VERSION,
+      version: buildMeta.manifestVersion,
       version_name: buildMeta.buildId,
       author: 'মোঃ মনিরুজ্জামান রাসেল (017rasel@gmail.com | WhatsApp: 01740610375)',
       description: `${SERVER_APP_BRAND} — Exact 1:1 Indian Visa appointment assistant, analytics dashboard, multi-profile webfile PDF uploader, encrypted payment vault, payment slip generator, and Android OTP bridge.`,
@@ -2033,6 +2039,7 @@ async function startServer() {
       `window.__SLOT_MASTER_IS_EXT__ = true;\n` +
         `window.__SLOT_MASTER_API_BASE__ = ${JSON.stringify(relayOrigin)};\n` +
         `window.__SLOT_MASTER_BUILD_ID__ = ${JSON.stringify(buildMeta.buildId)};\n` +
+        `window.__SLOT_MASTER_MANIFEST_VERSION__ = ${JSON.stringify(buildMeta.manifestVersion)};\n` +
         `window.__SLOT_MASTER_BUILT_AT__ = ${JSON.stringify(buildMeta.builtAt)};\n` +
         `(function(){try{document.documentElement.classList.add('ext-mode');var p=new URLSearchParams(location.search).get('mode');` +
         `if(p!=='window'&&p!=='tab'&&p!=='sidepanel'){document.documentElement.classList.add('ext-popup-mode');}` +

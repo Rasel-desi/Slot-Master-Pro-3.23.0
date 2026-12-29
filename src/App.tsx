@@ -5954,6 +5954,66 @@ export default function App() {
         isExtensionMode={isExtMode}
         pendingRequestCount={adminPendingRequestCount}
         userEmail={activeIdentityEmail}
+        {...(() => {
+          if (isAdminUser) {
+            return {
+              panelStatusTone: 'admin' as const,
+              panelStatusLabelEn: 'Admin Panel',
+              panelStatusLabelBn: 'অ্যাডমিন প্যানেল',
+              panelStatusDetailEn: 'Active',
+              panelStatusDetailBn: 'সক্রিয়',
+            };
+          }
+          const expMs = Number(userSubscription?.expiresAtMs || extPassInfo?.expiresAtMs || 0);
+          const daysLeft = expMs > accessClockMs ? Math.ceil((expMs - accessClockMs) / 86_400_000) : 0;
+          if (hasValidExtPass && !hasVerifiedAuthUser) {
+            return {
+              panelStatusTone: 'active' as const,
+              panelStatusLabelEn: 'Ext Pass Panel',
+              panelStatusLabelBn: 'এক্সটেনশন পাস',
+              panelStatusDetailEn: daysLeft > 0 ? `Active (${daysLeft}d)` : 'Active',
+              panelStatusDetailBn: daysLeft > 0 ? `সক্রিয় (${daysLeft} দিন)` : 'সক্রিয়',
+            };
+          }
+          if (
+            userSubscription?.status === 'suspended' ||
+            userSubscription?.status === 'expired' ||
+            (expMs > 0 && expMs <= accessClockMs)
+          ) {
+            return {
+              panelStatusTone: 'expired' as const,
+              panelStatusLabelEn: 'User Panel',
+              panelStatusLabelBn: 'ইউজার প্যানেল',
+              panelStatusDetailEn: userSubscription?.status === 'suspended' ? 'Suspended' : 'Expired',
+              panelStatusDetailBn: userSubscription?.status === 'suspended' ? 'স্থগিত' : 'মেয়াদ শেষ',
+            };
+          }
+          if (hasVerifiedAuthUser && !hasSubscriptionAccess) {
+            return {
+              panelStatusTone: 'pending' as const,
+              panelStatusLabelEn: 'User Panel',
+              panelStatusLabelBn: 'ইউজার প্যানেল',
+              panelStatusDetailEn: 'Pending',
+              panelStatusDetailBn: 'অনুমোদনের অপেক্ষায়',
+            };
+          }
+          if (hasSubscriptionAccess) {
+            return {
+              panelStatusTone: 'active' as const,
+              panelStatusLabelEn: 'User Panel',
+              panelStatusLabelBn: 'ইউজার প্যানেল',
+              panelStatusDetailEn: daysLeft > 0 ? `Active (${daysLeft}d)` : 'Active',
+              panelStatusDetailBn: daysLeft > 0 ? `সক্রিয় (${daysLeft} দিন)` : 'সক্রিয়',
+            };
+          }
+          return {
+            panelStatusTone: 'demo' as const,
+            panelStatusLabelEn: 'Demo Panel',
+            panelStatusLabelBn: 'ডেমো প্যানেল',
+            panelStatusDetailEn: 'Active',
+            panelStatusDetailBn: 'চালু',
+          };
+        })()}
         onSignOut={handleGlobalSignOut}
         audio={audio}
         onAudioChange={setAudio}
@@ -6941,8 +7001,8 @@ export default function App() {
         profiles={profiles}
         prefs={{lang, theme, audio, webhook, schedule, appEnabled}}
         initialUpdateInfo={extUpdateInfo}
-        onUpdateInfoChange={(info) => setExtUpdateInfo(info)}
-        onLog={(level, en, bn) => addLog(level, en, bn)}
+        onUpdateInfoChange={setExtUpdateInfo}
+        onLog={addLog}
       />
     </div>
   );

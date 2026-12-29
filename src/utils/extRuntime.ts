@@ -99,6 +99,7 @@ declare global {
     __SLOT_MASTER_IS_EXT__?: boolean;
     __SLOT_MASTER_API_BASE__?: string;
     __SLOT_MASTER_BUILD_ID__?: string;
+    __SLOT_MASTER_MANIFEST_VERSION__?: string;
     __SLOT_MASTER_BUILT_AT__?: string;
   }
 }
@@ -147,6 +148,18 @@ export function getPublicOrigin(): string {
 export function getInstalledExtensionBuildId(): string {
   if (typeof window === 'undefined') return '';
   return window.__SLOT_MASTER_BUILD_ID__ || '';
+}
+
+export function getInstalledExtensionManifestVersion(): string {
+  if (typeof window === 'undefined') return '';
+  if (window.__SLOT_MASTER_MANIFEST_VERSION__) return window.__SLOT_MASTER_MANIFEST_VERSION__;
+  try {
+    const manifestVer = getChrome()?.runtime?.getManifest?.()?.version;
+    if (manifestVer) return manifestVer;
+  } catch {
+    // Ignore
+  }
+  return '';
 }
 
 export function getInstalledExtensionBuiltAt(): string {
