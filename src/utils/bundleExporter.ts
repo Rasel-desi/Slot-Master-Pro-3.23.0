@@ -5484,6 +5484,122 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     );
   }
 
+  async function capturePaymentSessionSnapshotBg(meta) {
+    try {
+      if (!chrome.cookies || typeof chrome.cookies.getAll !== 'function') return null;
+      const now = Date.now();
+      const s = await chrome.storage.local.get(['slotLockConfig', 'livePaymentRecoverySnapshot', 'livePaymentRecoveryCookieVault']);
+      const cfg = s.slotLockConfig || {};
+      if (cfg.preserveSessionCookieOnLock === false) return null;
+
+      const gathered = [];
+      const seen = new Set();
+      const pushCookies = (arr) => {
+        for (const c of Array.isArray(arr) ? arr : []) {
+          if (!c || !c.name || !c.domain) continue;
+          const k = \`\${String(c.domain).toLowerCase()}|\${c.path || '/'}|\${c.name}\`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          gathered.push({
+            name: c.name,
+            value: String(c.value ?? ''),
+            domain: c.domain,
+            path: c.path || '/',
+            secure: c.secure !== false,
+            httpOnly: Boolean(c.httpOnly),
+            ...(c.sameSite ? { sameSite: c.sameSite } : {}),
+            ...(typeof c.expirationDate === 'number' ? { expirationDate: c.expirationDate } : {}),
+          });
+        }
+      };
+
+      const ivacCookies = await chrome.cookies.getAll({ domain: 'ivacbd.com' }).catch(() => []);
+      pushCookies(ivacCookies);
+
+      const safePayUrl = isSafeHttpsUrlBg(meta.paymentUrl || '');
+      if (safePayUrl) {
+        try {
+          const parsedHost = new URL(safePayUrl).hostname;
+          if (parsedHost && !parsedHost.includes('ivacbd.com')) {
+            const payCookies = await chrome.cookies.getAll({ url: safePayUrl }).catch(() => []);
+            pushCookies(payCookies);
+          }
+        } catch (_e) {}
+      }
+
+      // Preserve previously vaulted cookies if current tab returned 0 (e.g., error page cleared host)
+      const prevVault = Array.isArray(s.livePaymentRecoveryCookieVault) ? s.livePaymentRecoveryCookieVault : [];
+      const finalCookies = gathered.length > 0 ? gathered : prevVault;
+      const domains = Array.from(new Set(finalCookies.map((c) => String(c.domain || '').replace(/^\\./, '')).filter(Boolean))).slice(0, 8);
+      const holdSec = Math.max(60, Math.min(900, Number(meta.holdDurationSec || cfg.holdDurationSec) || 300));
+      const prevSnap = s.livePaymentRecoverySnapshot || {};
+      const snapshot = {
+        id: \`payrec-\${now}-\${Math.random().toString(36).slice(2, 6)}\`,
+        profileId: String(meta.profileId || prevSnap.profileId || ''),
+        profileLabel: String(meta.profileLabel || prevSnap.profileLabel || 'Active Profile'),
+        date: String(meta.date || prevSnap.date || ''),
+        timeSlot: String(meta.timeSlot || prevSnap.timeSlot || 'Locked Slot'),
+        provider: String(meta.provider || prevSnap.provider || 'IVAC'),
+        paymentUrl: safePayUrl || String(prevSnap.paymentUrl || 'https://payment.ivacbd.com/'),
+        tabId: Number(meta.tabId || prevSnap.tabId || 0) || undefined,
+        cookieCount: finalCookies.length,
+        domains,
+        retryCount: 0,
+        maxRetries: 5,
+        lastErrorCode: '',
+        status: 'ready',
+        capturedAt: now,
+        expiresAt: now + holdSec * 1000,
+      };
+      await chrome.storage.local.set({
+        livePaymentRecoveryCookieVault: finalCookies,
+        livePaymentRecoverySnapshot: snapshot,
+      }).catch(() => {});
+      return snapshot;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  async function restorePaymentSessionCookiesBg() {
+    if (!chrome.cookies || typeof chrome.cookies.set !== 'function') {
+      return { restored: 0, total: 0 };
+    }
+    const s = await chrome.storage.local.get(['livePaymentRecoveryCookieVault']);
+    const vault = Array.isArray(s.livePaymentRecoveryCookieVault) ? s.livePaymentRecoveryCookieVault : [];
+    let restored = 0;
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const c of vault) {
+      if (!c || !c.name || !c.domain) continue;
+      const cleanDomain = String(c.domain).replace(/^\\./, '');
+      const proto = c.secure === false ? 'http' : 'https';
+      const url = \`\${proto}://\${cleanDomain}\${c.path || '/'}\`;
+      const details = {
+        url,
+        name: c.name,
+        value: String(c.value ?? ''),
+        path: c.path || '/',
+        secure: c.secure !== false,
+        httpOnly: Boolean(c.httpOnly),
+        expirationDate:
+          typeof c.expirationDate === 'number' && c.expirationDate > nowSec + 60
+            ? c.expirationDate
+            : nowSec + 3600 * 12,
+      };
+      if (String(c.domain).startsWith('.')) {
+        details.domain = c.domain;
+      }
+      if (c.sameSite && ['no_restriction', 'lax', 'strict', 'unspecified'].includes(String(c.sameSite))) {
+        details.sameSite = c.sameSite;
+      }
+      try {
+        await chrome.cookies.set(details);
+        restored += 1;
+      } catch (_e) {}
+    }
+    return { restored, total: vault.length };
+  }
+
   if (msg.type === 'SLOT_LOCK_SET_CONFIG' && msg.config) {
     return runMessageAsync(async () => {
       const cfg = {
@@ -5493,10 +5609,96 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           : 'earliest',
         collisionGuard: msg.config.collisionGuard !== false,
         autoFocusPaymentTab: msg.config.autoFocusPaymentTab !== false,
+        preserveSessionCookieOnLock: msg.config.preserveSessionCookieOnLock !== false,
+        autoRetryPaymentLoad: msg.config.autoRetryPaymentLoad !== false,
         holdDurationSec: Math.max(60, Math.min(900, Number(msg.config.holdDurationSec) || 300)),
       };
       await chrome.storage.local.set({ slotLockConfig: cfg });
       return { ok: true, config: cfg };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'RESTORE_PAYMENT_SESSION_AND_RETRY') {
+    return runMessageAsync(async () => {
+      const now = Date.now();
+      const s = await chrome.storage.local.get(['livePaymentRecoverySnapshot', 'slotLockConfig']);
+      const snap = s.livePaymentRecoverySnapshot || null;
+      const isManual = Boolean(msg.manual);
+      const errCode = String(msg.errorCode || 'LOAD_ERR').slice(0, 24);
+      if (!snap || !snap.paymentUrl) {
+        return { ok: false, error: 'no_recovery_snapshot' };
+      }
+      const maxRetries = Math.max(1, Number(snap.maxRetries) || 5);
+      if (!isManual && (snap.retryCount || 0) >= maxRetries) {
+        return { ok: false, error: 'max_retries_reached', snapshot: snap };
+      }
+      const cookieRes = await restorePaymentSessionCookiesBg();
+      const nextRetry = isManual ? (snap.retryCount || 0) + 1 : Math.min(maxRetries, (snap.retryCount || 0) + 1);
+      const targetUrl = isSafeHttpsUrlBg(msg.url || '') || isSafeHttpsUrlBg(snap.paymentUrl) || 'https://payment.ivacbd.com/';
+      const updatedSnap = {
+        ...snap,
+        retryCount: nextRetry,
+        lastErrorCode: errCode,
+        status: 'retrying',
+        lastRetryAt: now,
+      };
+      await chrome.storage.local.set({ livePaymentRecoverySnapshot: updatedSnap }).catch(() => {});
+
+      const targetTabId = Number(msg.tabId || sender?.tab?.id || snap.tabId || 0);
+      let navigated = false;
+      if (targetTabId > 0) {
+        try {
+          const tab = await new Promise((resolve) => {
+            chrome.tabs.get(targetTabId, (t) => {
+              void chrome.runtime.lastError;
+              resolve(t || null);
+            });
+          });
+          if (tab) {
+            await chrome.tabs.update(targetTabId, { url: targetUrl, active: true }).catch(() => {});
+            if (typeof tab.windowId === 'number') {
+              chrome.windows.update(tab.windowId, { focused: true }, () => { void chrome.runtime.lastError; });
+            }
+            navigated = true;
+          }
+        } catch (_e) {}
+      }
+      if (!navigated) {
+        const created = await chrome.tabs.create({ url: targetUrl, active: true }).catch(() => null);
+        if (created?.id) {
+          updatedSnap.tabId = created.id;
+          await chrome.storage.local.set({ livePaymentRecoverySnapshot: updatedSnap }).catch(() => {});
+        }
+      }
+      await appendBgLog(
+        \`PAYMENT RECOVERY #\${nextRetry}: Restored \${cookieRes.restored}/\${cookieRes.total} session cookie(s) and retried locked payment page (\${errCode}).\`
+      );
+      return { ok: true, restored: cookieRes.restored, total: cookieRes.total, snapshot: updatedSnap };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'GET_PAYMENT_RECOVERY_COOKIES') {
+    return runMessageAsync(async () => {
+      const s = await chrome.storage.local.get(['livePaymentRecoveryCookieVault', 'livePaymentRecoverySnapshot']);
+      const vault = Array.isArray(s.livePaymentRecoveryCookieVault) ? s.livePaymentRecoveryCookieVault : [];
+      if (vault.length === 0) {
+        return { ok: false, count: 0, json: '', header: '', paymentUrl: s.livePaymentRecoverySnapshot?.paymentUrl || '' };
+      }
+      const header = vault.filter((c) => c && c.name).map((c) => \`\${c.name}=\${c.value}\`).join('; ');
+      return {
+        ok: true,
+        count: vault.length,
+        json: JSON.stringify(vault, null, 2),
+        header,
+        paymentUrl: s.livePaymentRecoverySnapshot?.paymentUrl || '',
+      };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'CLEAR_PAYMENT_RECOVERY_SNAPSHOT') {
+    return runMessageAsync(async () => {
+      await chrome.storage.local.remove(['livePaymentRecoverySnapshot', 'livePaymentRecoveryCookieVault', 'liveSlotLockHold']).catch(() => {});
+      return { ok: true };
     }, sendResponse);
   }
 
@@ -5591,6 +5793,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           date: String(msg.date || 'Available'),
           ts,
         },
+      });
+      await capturePaymentSessionSnapshotBg({
+        profileId: String(msg.profileId || s.activeProfile?.id || ''),
+        profileLabel: String(msg.profileLabel || s.activeProfile?.label || 'Active Profile'),
+        date: dateOnly || String(msg.date || ''),
+        timeSlot: openSlots[0] || 'Locked Slot',
+        provider: String(s.activeProfile?.paymentProvider || 'IVAC').toUpperCase(),
+        paymentUrl: sender?.tab?.url || 'https://payment.ivacbd.com/',
+        tabId: Number(sender?.tab?.id || 0) || undefined,
       });
       await safeNotify(
         'Appointment Slot Detected — Locking!',
@@ -5829,6 +6040,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         stageLabel: \`Locked → Payment (\${provider})\`,
       }).catch(() => {});
 
+      // Snapshot IVAC + payment gateway session cookies immediately for zero-loss load retry
+      await capturePaymentSessionSnapshotBg({
+        profileId: String(msg.profileId || prof.id || ''),
+        profileLabel,
+        date: holdObj.date,
+        timeSlot: provider,
+        provider,
+        paymentUrl: safeUrl,
+        tabId: tabId || undefined,
+        holdDurationSec: Number(lockCfg.holdDurationSec) || 300,
+      });
+
       // Express handoff: bring the winning payment checkout tab & browser window straight to front
       if (lockCfg.autoFocusPaymentTab !== false && tabId > 0) {
         try {
@@ -5985,7 +6208,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       };
 
       updateBadge('paid');
-      await chrome.storage.local.set({ livePaymentSlipEvent: slipEvt }).catch(() => {});
+      const curRec = await chrome.storage.local.get(['livePaymentRecoverySnapshot']);
+      const completedSnap = curRec.livePaymentRecoverySnapshot
+        ? { ...curRec.livePaymentRecoverySnapshot, status: 'completed' }
+        : null;
+      await chrome.storage.local.set({
+        livePaymentSlipEvent: slipEvt,
+        liveSlotLockHold: null,
+        ...(completedSnap ? { livePaymentRecoverySnapshot: completedSnap } : {}),
+      }).catch(() => {});
       await safeNotify(
         '✅ Payment Completed & Slip Saved!',
         \`\${applicantName} (\${refId}) — Slip downloaded & ready on Profile (Download / Print / Share).\`,
@@ -6154,7 +6385,7 @@ export function getExtensionContentJs(): string {
   let autoFillOnLoad = true;
   let autoAdvanceSteps = true;
   let turboMode = false;
-  let slotLockConfig = { enabled: true, preferredTimeWindow: 'earliest', collisionGuard: true, autoFocusPaymentTab: true, holdDurationSec: 300 };
+  let slotLockConfig = { enabled: true, preferredTimeWindow: 'earliest', collisionGuard: true, autoFocusPaymentTab: true, preserveSessionCookieOnLock: true, autoRetryPaymentLoad: true, holdDurationSec: 300 };
   let slotLockClaimsCache = {};
   let currentState = 'idle';
   let activeProfile = null;
@@ -6165,6 +6396,7 @@ export function getExtensionContentJs(): string {
   let lastPdfAttachedAt = 0;
   let lastModalDismissAt = 0;
   let lastConfirmModalAt = 0;
+  let lastConfirmDetailsClickAt = 0;
   let autoSignInAttemptedAt = 0;
   let autoSignInClickCount = 0;
   let lastWebfileRetryAt = 0;
@@ -7075,30 +7307,26 @@ export function getExtensionContentJs(): string {
       'sample',
       'template',
     ];
-    const candidates = Array.from(
-      document.querySelectorAll(
-        'button, input[type="submit"], input[type="button"], a[href], a.btn, a[role="button"], [role="button"]'
-      )
+    const candidates = queryAllDeep(
+      'button, input[type="submit"], input[type="button"], a[href], a.btn, a[role="button"], [role="button"]'
     ).filter((el) => {
       if (!isVisible(el)) return false;
-      if (el.closest('#slot-master-pro-hud') || el.closest('#slot-master-pro-login-bar')) return false;
-      if (el.hasAttribute('download')) return false;
-      if (el.querySelector('input[type="file"]')) return false;
-      const href = String(el.getAttribute('href') || '').toLowerCase();
+      if (el.disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
+      if (el.closest?.('#slot-master-pro-hud') || el.closest?.('#slot-master-pro-login-bar')) return false;
+      if (el.hasAttribute?.('download')) return false;
+      if (el.querySelector?.('input[type="file"]')) return false;
+      const href = String(el.getAttribute?.('href') || '').toLowerCase();
       if (href.includes('.pdf') || href.includes('download')) return false;
       const st = window.getComputedStyle(el);
       if (st.pointerEvents === 'none' || st.cursor === 'not-allowed') return false;
-      if (parseFloat(st.opacity || '1') < 0.58) return false;
+      if (parseFloat(st.opacity || '1') < 0.55) return false;
       if (isElementBlockedByOverlay(el)) return false;
       return true;
     });
 
     for (const kw of positiveKeywords) {
       for (const btn of candidates) {
-        const txt = String(btn.innerText || btn.textContent || btn.value || btn.getAttribute('aria-label') || '')
-          .replace(/\\s+/g, ' ')
-          .trim()
-          .toLowerCase();
+        const txt = normalizeModalBtnText(btn);
         if (!txt || txt.length > 65) continue;
         if (negativeKeywords.some((neg) => txt.includes(neg))) continue;
         if (txt === kw || txt.includes(kw)) return { btn, label: txt };
@@ -8277,17 +8505,68 @@ export function getExtensionContentJs(): string {
     return null;
   }
 
+  function isElementInsideInactiveTabOrHiddenPanel(el) {
+    let cur = el?.parentElement || null;
+    let depth = 0;
+    while (cur && cur !== document.body && cur !== document.documentElement && depth < 14) {
+      if (cur.hasAttribute?.('hidden') || cur.getAttribute?.('aria-hidden') === 'true') {
+        return true;
+      }
+      if (cur.getAttribute?.('data-state') === 'inactive') {
+        return true;
+      }
+      try {
+        const st = window.getComputedStyle(cur);
+        if (st.display === 'none' || st.visibility === 'hidden') return true;
+      } catch (_e) {}
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return false;
+  }
+
+  function isConfirmDetailsScreenPresent() {
+    if (!isIvacSite) return false;
+    const bodyLower = String(document.body?.innerText || '')
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    const hasDetailsHeading =
+      bodyLower.includes('please confirm your details') ||
+      bodyLower.includes('confirm your details') ||
+      bodyLower.includes('review your details') ||
+      bodyLower.includes('review applicant details') ||
+      bodyLower.includes('verify your details');
+    const hasSaveAndContinueBtn = queryAllDeep('button, [role="button"], input[type="submit"], input[type="button"], a').some((el) => {
+      if (!isVisible(el) || el.disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
+      if (el.closest?.('#slot-master-pro-hud') || el.closest?.('#slot-master-pro-login-bar')) return false;
+      const t = normalizeModalBtnText(el);
+      return (
+        t === 'save and continue' ||
+        t === 'save & continue' ||
+        t === 'save and next' ||
+        t === 'save & next' ||
+        t.includes('save and continue') ||
+        t.includes('save & continue')
+      );
+    });
+    if (!hasDetailsHeading && !hasSaveAndContinueBtn) return false;
+    // If active visible dropzone or visible upload prompt is still open on screen, not yet on details confirmation
+    if (findPdfDropzoneTargets().length > 0) return false;
+    return true;
+  }
+
   function isPdfUploadScreenPresent() {
     if (!isIvacSite) return false;
+    if (isConfirmDetailsScreenPresent()) return false;
     if (findPdfFileInputs().length > 0 || findPdfDropzoneTargets().length > 0) return true;
     const count = getDisplayedApplicantCount();
     if (count !== null) return true;
     const lower = String(document.body?.innerText || '').slice(0, 4000).toLowerCase();
     return (
-      lower.includes('upload webfile') ||
-      lower.includes('upload web file') ||
       lower.includes('upload primary applicant') ||
       lower.includes('upload family member') ||
+      lower.includes('drag and drop') ||
       lower.includes('total number of applicants')
     );
   }
@@ -8307,6 +8586,7 @@ export function getExtensionContentJs(): string {
 
   function isWebfileUploadIncomplete() {
     if (!isIvacSite) return false;
+    if (isConfirmDetailsScreenPresent()) return false;
     if (!isPdfUploadScreenPresent()) return false;
     const count = getDisplayedApplicantCount();
     if (count === 0) return true;
@@ -8367,6 +8647,13 @@ export function getExtensionContentJs(): string {
   function isConfirmModalActionButton(el) {
     if (!el || el.closest?.('#slot-master-pro-hud') || el.closest?.('#slot-master-pro-login-bar')) return false;
     if (!isVisible(el) || el.disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
+    // Never re-click an already-active wizard tab header!
+    if (
+      el.getAttribute?.('role') === 'tab' &&
+      (el.getAttribute?.('aria-selected') === 'true' || el.getAttribute?.('data-state') === 'active')
+    ) {
+      return false;
+    }
     const t = normalizeModalBtnText(el);
     if (!t || t.length > 52) return false;
     // Never click cancel/close/back/download/delete/remove or raw file picker buttons
@@ -8403,6 +8690,10 @@ export function getExtensionContentJs(): string {
       t === 'confirm and upload' ||
       t === 'proceed to upload' ||
       t === 'continue to upload' ||
+      t === 'save and continue' ||
+      t === 'save & continue' ||
+      t === 'save and next' ||
+      t === 'save & next' ||
       t === 'yes, confirm' ||
       t === 'yes confirm' ||
       t === 'i confirm' ||
@@ -8419,7 +8710,7 @@ export function getExtensionContentJs(): string {
     ) {
       return true;
     }
-    return /^(?:confirm|proceed|continue|কনফার্ম|নিশ্চিত)\\b/.test(t) && t.length <= 36;
+    return /^(?:confirm|proceed|continue|save\\s+(?:and|&)\\s+continue|কনফার্ম|নিশ্চিত)\\b/.test(t) && t.length <= 36;
   }
 
   function handleIvacConfirmContinueModal() {
@@ -8438,7 +8729,6 @@ export function getExtensionContentJs(): string {
       txt.includes('ready to upload') ||
       txt.includes('before uploading') ||
       txt.includes('confirm to proceed') ||
-      txt.includes('confirm your details') ||
       txt.includes('click confirm') ||
       (txt.includes('uploading your web') && txt.includes('confirm'));
 
@@ -8447,24 +8737,31 @@ export function getExtensionContentJs(): string {
       .trim()
       .toLowerCase();
     const hasConfirmTab = queryAllDeep('[role="tab"]').some((tab) => {
-      if (!isVisible(tab) || tab.getAttribute('aria-disabled') === 'true') return false;
+      if (
+        !isVisible(tab) ||
+        tab.getAttribute('aria-disabled') === 'true' ||
+        tab.getAttribute('aria-selected') === 'true' ||
+        tab.getAttribute('data-state') === 'active'
+      ) {
+        return false;
+      }
       const tt = normalizeModalBtnText(tab);
       return tt.includes('confirm to continue') || tt.includes('confirm & continue') || tt.includes('confirm and continue');
     });
-    if (!matchModalText(bodyTextLower) && !hasConfirmTab) return false;
-
-    // Gate: If file upload inputs are visibly active AND we still have missing PDFs on this account,
-    // NEVER click a post-upload "Confirm to continue" submit button early!
-    // (Only click "Confirm to continue" tabs/modals that appear BEFORE the PDF upload form OR after ALL PDFs are confirmed.)
-    const hasVisibleUploadForm = isPdfUploadScreenPresent();
-    if (hasVisibleUploadForm && isWebfileUploadIncomplete()) {
-      const preUploadModal =
-        bodyTextLower.includes('proceed to uploading your web') ||
-        bodyTextLower.includes('proceed to upload');
-      if (!preUploadModal) {
-        return false;
-      }
-    }
+    const hasDirectConfirmContinueBtn = queryAllDeep(
+      'button, [role="button"], input[type="submit"], input[type="button"], a'
+    ).some((b) => {
+      if (!isConfirmModalActionButton(b)) return false;
+      const tt = normalizeModalBtnText(b);
+      return (
+        tt === 'confirm to continue' ||
+        tt === 'confirm & continue' ||
+        tt === 'confirm and continue' ||
+        tt === 'proceed to upload' ||
+        tt === 'continue to upload'
+      );
+    });
+    if (!matchModalText(bodyTextLower) && !hasConfirmTab && !hasDirectConfirmContinueBtn) return false;
 
     const clickableSelector =
       'button, [role="button"], [role="tab"], a, input[type="submit"], input[type="button"], div[class*="cursor-pointer"], div[class*="bg-orange"], div[class*="bg-emerald"], div[class*="bg-green"], div[class*="bg-primary"], div[class*="bg-blue"], span[class*="cursor-pointer"]';
@@ -8475,8 +8772,16 @@ export function getExtensionContentJs(): string {
       const bg = String(st.backgroundColor || '');
       const hasVividBg = bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'rgb(255, 255, 255)';
       return (
-        (t === 'confirm' ? 24 : t === 'confirm to continue' ? 22 : t.startsWith('confirm') ? 16 : 6) +
-        (btn.tagName === 'BUTTON' ? 10 : btn.getAttribute?.('role') === 'tab' ? 9 : 0) +
+        (t === 'confirm to continue' || t === 'confirm & continue' || t === 'confirm and continue'
+          ? 30
+          : t === 'confirm'
+          ? 24
+          : t === 'proceed to upload' || t === 'continue to upload'
+          ? 26
+          : t.startsWith('confirm')
+          ? 16
+          : 6) +
+        (btn.tagName === 'BUTTON' ? 10 : btn.getAttribute?.('role') === 'tab' ? 8 : 0) +
         (hasVividBg ? 6 : 0)
       );
     };
@@ -8512,6 +8817,7 @@ export function getExtensionContentJs(): string {
 
     // Tier 1: Find the innermost high-z modal card (or inline tab/panel card) containing modal text
     let targetBtn = null;
+    let targetInsideModal = false;
     const modalCandidates = [];
     const containers = queryAllDeep(
       '[role="dialog"], [aria-modal="true"], [role="tabpanel"], dialog[open], .modal, [class*="modal" i], [class*="dialog" i], [class*="popup" i], [class*="card" i], div[class*="fixed"], div[class*="z-50"], div[class*="z-40"], div[class*="rounded"], section, form'
@@ -8519,19 +8825,24 @@ export function getExtensionContentJs(): string {
     for (const el of containers) {
       if (!isVisible(el) || el.closest?.('#slot-master-pro-hud') || el.closest?.('#slot-master-pro-login-bar')) continue;
       const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-      if (!txt || txt.length > 1600 || !matchModalText(txt)) continue;
+      if (!txt || txt.length > 1800 || !matchModalText(txt)) continue;
       // Check any unchecked checkbox inside this modal FIRST (often enables the Confirm button!)
       if (checkUncheckedConsentBoxesInside(el) > 0) {
         lastConfirmModalAt = Date.now();
-        setTimeout(() => runAutoAssistPass(true).catch(() => {}), 180);
+        setTimeout(() => runAutoAssistPass(true).catch(() => {}), 150);
         return true;
       }
       const btn = findBestBtnInScope(el);
       if (!btn) continue;
       const rect = el.getBoundingClientRect();
+      const isDialogLike = Boolean(
+        el.matches?.('[role="dialog"], [aria-modal="true"], dialog[open], .modal, [class*="modal" i], [class*="dialog" i], [class*="popup" i]') ||
+          getEffectiveZIndex(el) >= 20
+      );
       modalCandidates.push({
         el,
         btn,
+        isDialogLike,
         z: getEffectiveZIndex(el),
         area: Math.max(1, rect.width * rect.height),
       });
@@ -8542,10 +8853,12 @@ export function getExtensionContentJs(): string {
         (c) => !modalCandidates.some((o) => o !== c && c.el.contains(o.el))
       );
       deduped.sort((a, b) => {
+        if (a.isDialogLike !== b.isDialogLike) return a.isDialogLike ? -1 : 1;
         if (b.z !== a.z) return b.z - a.z;
         return a.area - b.area;
       });
       targetBtn = deduped[0].btn;
+      targetInsideModal = deduped[0].isDialogLike;
     }
 
     // Tier 2: Direct button/tab-first fallback across document & Shadow Roots
@@ -8559,12 +8872,12 @@ export function getExtensionContentJs(): string {
       });
       if (allBtns.length > 0) {
         allBtns.sort((a, b) => {
-          const zb = getEffectiveZIndex(b);
-          const za = getEffectiveZIndex(a);
-          if (zb !== za) return zb - za;
           const sb = scoreBtn(b);
           const sa = scoreBtn(a);
           if (sb !== sa) return sb - sa;
+          const zb = getEffectiveZIndex(b);
+          const za = getEffectiveZIndex(a);
+          if (zb !== za) return zb - za;
           const pos = a.compareDocumentPosition(b);
           return pos & Node.DOCUMENT_POSITION_FOLLOWING ? 1 : -1;
         });
@@ -8573,6 +8886,22 @@ export function getExtensionContentJs(): string {
     }
 
     if (!targetBtn) return false;
+    const chosenLabel = normalizeModalBtnText(targetBtn);
+    const isExplicitPreUploadConfirm =
+      targetInsideModal ||
+      chosenLabel === 'confirm to continue' ||
+      chosenLabel === 'confirm & continue' ||
+      chosenLabel === 'confirm and continue' ||
+      chosenLabel === 'proceed to upload' ||
+      chosenLabel === 'continue to upload' ||
+      bodyTextLower.includes('proceed to uploading your web') ||
+      bodyTextLower.includes('proceed to upload');
+
+    // Only gate non-modal generic "confirm/continue/next" buttons when PDF upload form is actively incomplete
+    if (!isExplicitPreUploadConfirm && isPdfUploadScreenPresent() && isWebfileUploadIncomplete()) {
+      return false;
+    }
+
     const clickTarget = targetBtn.closest?.('button, [role="button"], [role="tab"], a') || targetBtn;
     lastConfirmModalAt = Date.now();
     lastAdvanceAt = Date.now();
@@ -8589,11 +8918,11 @@ export function getExtensionContentJs(): string {
         clickTarget.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
       } catch (_e3) {}
       flashHud('CONFIRMED');
-      setHudHint('Auto-clicked "Confirm to continue"');
+      setHudHint(\`Auto-clicked "\${chosenLabel || 'Confirm to continue'}"\`);
       reportLiveStep(
         'confirm_modal',
-        'Auto-clicked "Confirm" on "Confirm to continue" tab/modal.',
-        '"Confirm to continue" ট্যাব/পপআপে স্বয়ংক্রিয়ভাবে Confirm ক্লিক করা হয়েছে।',
+        \`Auto-clicked "\${chosenLabel || 'Confirm to continue'}" on IVAC portal.\`,
+        \`"\${chosenLabel || 'Confirm to continue'}" বাটনে স্বয়ংক্রিয়ভাবে ক্লিক করা হয়েছে।\`,
         'success'
       );
       setTimeout(() => runAutoAssistPass(true).catch(() => {}), 220);
@@ -8604,9 +8933,104 @@ export function getExtensionContentJs(): string {
     }
   }
 
+  function handleConfirmDetailsSaveAndContinue() {
+    if (!isIvacSite || !isTopFrame || !appEnabled) return false;
+    if (!(autoAdvanceSteps || autoFillOnLoad || currentState === 'running')) return false;
+    if (isSignInScreen() || hasEmptyOtpField() || hasUnsolvedCaptcha()) return false;
+    if (Date.now() - lastConfirmDetailsClickAt < 1100) return false;
+    if (!isConfirmDetailsScreenPresent()) return false;
+
+    // 1. Auto-check any unchecked confirmation checkboxes on the "Please confirm your details" tab first
+    const activePanel =
+      queryAllDeep('[role="tabpanel"][data-state="active"], [role="tabpanel"]:not([hidden])').find((p) =>
+        isVisible(p)
+      ) || document;
+    const checkedBoxes =
+      checkUncheckedConsentBoxesInside(activePanel) ||
+      (activePanel !== document ? checkUncheckedConsentBoxesInside(document) : 0);
+    if (checkedBoxes > 0) {
+      lastConfirmDetailsClickAt = Date.now() - 800;
+      setHudHint('Checked details confirmation box...');
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 180);
+      return true;
+    }
+
+    // 2. Locate the visible enabled "Save and Continue" / "Save & Continue" button
+    const saveKeywords = [
+      'save and continue',
+      'save & continue',
+      'save and next',
+      'save & next',
+      'confirm and continue',
+      'confirm & continue',
+      'confirm to continue',
+    ];
+    const candidates = queryAllDeep(
+      'button, [role="button"], input[type="submit"], input[type="button"], a[role="button"], a.btn'
+    ).filter((el) => {
+      if (!isVisible(el) || el.disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
+      if (el.closest?.('#slot-master-pro-hud') || el.closest?.('#slot-master-pro-login-bar')) return false;
+      const st = window.getComputedStyle(el);
+      if (st.pointerEvents === 'none' || st.cursor === 'not-allowed' || parseFloat(st.opacity || '1') < 0.5) {
+        return false;
+      }
+      const t = normalizeModalBtnText(el);
+      if (!t || t.length > 56) return false;
+      if (/cancel|back|previous|edit|delete|remove|close|download|print|upload/.test(t)) return false;
+      return saveKeywords.some((kw) => t === kw || t.includes(kw));
+    });
+
+    if (candidates.length === 0) return false;
+    candidates.sort((a, b) => {
+      const ta = normalizeModalBtnText(a);
+      const tb = normalizeModalBtnText(b);
+      const sa = ta.includes('save') ? 20 : 10;
+      const sb = tb.includes('save') ? 20 : 10;
+      if (sb !== sa) return sb - sa;
+      return getEffectiveZIndex(b) - getEffectiveZIndex(a);
+    });
+
+    const btn = candidates[0];
+    const lbl = normalizeModalBtnText(btn) || 'save and continue';
+    lastConfirmDetailsClickAt = Date.now();
+    lastAdvanceAt = Date.now();
+    lastAdvanceSig = '';
+    try {
+      smartClickElement(btn);
+      try {
+        btn.focus?.();
+        btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+        btn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+      } catch (_e2) {}
+      if (btn.getAttribute?.('type') === 'submit' && btn.form && typeof btn.form.requestSubmit === 'function') {
+        try {
+          setTimeout(() => {
+            if (document.contains(btn) && isVisible(btn) && !btn.disabled && isConfirmDetailsScreenPresent()) {
+              try { btn.form.requestSubmit(btn); } catch (_e3) {}
+            }
+          }, 260);
+        } catch (_e4) {}
+      }
+      flashHud('SAVED & NEXT');
+      setHudHint(\`Auto-clicked "\${lbl}"\`);
+      reportLiveStep(
+        'confirm_details_save',
+        \`Auto-clicked "\${lbl}" on "Please confirm your details" tab.\`,
+        \`"Please confirm your details" ট্যাবে স্বয়ংক্রিয়ভাবে "\${lbl}" ক্লিক করা হয়েছে।\`,
+        'success'
+      );
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 300);
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 850);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
   function findPdfFileInputs() {
     const allInputs = queryAllDeep('input[type="file"]').filter((el) => {
       if (el.disabled || el.closest?.('#slot-master-pro-hud')) return false;
+      if (isElementInsideInactiveTabOrHiddenPanel(el)) return false;
       const accept = String(el.accept || '').toLowerCase();
       // Skip image-only photo/avatar upload inputs
       if (accept && accept.includes('image') && !accept.includes('pdf') && !accept.includes('*')) return false;
@@ -9002,7 +9426,7 @@ export function getExtensionContentJs(): string {
   }
 
   function checkAndRecoverServerError() {
-    if (!isIvacSite || !isTopFrame || !appEnabled) return false;
+    if ((!isIvacSite && !isPaymentGatewaySite) || !isTopFrame || !appEnabled) return false;
     const code = detectServerErrorCode();
     if (!code) {
       serverErrorActiveCode = '';
@@ -9032,21 +9456,40 @@ export function getExtensionContentJs(): string {
     }
 
     const nextRetries = retries + 1;
+    const hostPathLower = \`\${location.hostname}\${location.pathname}\`.toLowerCase();
+    const isPaymentContext =
+      isPaymentGatewaySite ||
+      /pay|payment|checkout|gateway|bkash|nagad|sslcommerz|shurjopay/.test(hostPathLower);
+    const shouldRestoreCookiesFirst =
+      isPaymentContext &&
+      slotLockConfig?.preserveSessionCookieOnLock !== false &&
+      slotLockConfig?.autoRetryPaymentLoad !== false;
+
     const baseDelayMs = code === 'CF-WAIT'
       ? 12000
+      : shouldRestoreCookiesFirst
+      ? Math.min(4200, 1200 + retries * 650)
       : Math.min(5500, 1800 + retries * 650);
     // Apply ±22% jitter so multiple open IVAC tabs never reload in lockstep
     const delayMs = code === 'CF-WAIT'
       ? Math.round(baseDelayMs + Math.random() * 3200)
-      : Math.max(1200, Math.round(baseDelayMs * (0.78 + Math.random() * 0.44)));
+      : Math.max(1100, Math.round(baseDelayMs * (0.78 + Math.random() * 0.44)));
     const delaySec = (delayMs / 1000).toFixed(1);
-    flashHud(\`ERR \${code}\`);
-    setHudHint(\`Error \${code} detected — jitter reload in \${delaySec}s (#\${nextRetries}/18)\`);
+    flashHud(shouldRestoreCookiesFirst ? \`PAY ERR \${code}\` : \`ERR \${code}\`);
+    setHudHint(
+      shouldRestoreCookiesFirst
+        ? \`Payment load error \${code} — restoring session cookies & retrying in \${delaySec}s (#\${nextRetries})\`
+        : \`Error \${code} detected — jitter reload in \${delaySec}s (#\${nextRetries}/18)\`
+    );
     reportLiveTabStage('error_recovery', code, nextRetries);
     reportLiveStep(
       'error_recovery',
-      \`IVAC server returned \${code} — jittered auto-reload in \${delaySec}s (retry #\${nextRetries}/18).\`,
-      \`IVAC সার্ভারে \${code} এরর এসেছে — \${delaySec} সেকেন্ডে জিটার অটো রিলোড হচ্ছে (চেষ্টা #\${nextRetries}/১৮)।\`,
+      shouldRestoreCookiesFirst
+        ? \`Payment page returned \${code} — restoring preserved session cookies & retrying in \${delaySec}s (#\${nextRetries}).\`
+        : \`IVAC server returned \${code} — jittered auto-reload in \${delaySec}s (retry #\${nextRetries}/18).\`,
+      shouldRestoreCookiesFirst
+        ? \`পেমেন্ট পেজ লোডে \${code} ত্রুটি — কপি রাখা সেশন কুকি রিস্টোর করে \${delaySec} সেকেন্ডে পুনরায় ট্রাই হচ্ছে (#\${nextRetries})।\`
+        : \`IVAC সার্ভারে \${code} এরর এসেছে — \${delaySec} সেকেন্ডে জিটার অটো রিলোড হচ্ছে (চেষ্টা #\${nextRetries}/১৮)।\`,
       'warn'
     );
     serverErrorReloadTimer = setTimeout(() => {
@@ -9054,6 +9497,24 @@ export function getExtensionContentJs(): string {
       try {
         sessionStorage.setItem('smp_err_retry_count', String(nextRetries));
       } catch (_e) {}
+      if (shouldRestoreCookiesFirst && isContextValid()) {
+        try {
+          chrome.runtime.sendMessage(
+            {
+              type: 'RESTORE_PAYMENT_SESSION_AND_RETRY',
+              errorCode: code,
+              url: location.href,
+            },
+            (resp) => {
+              void chrome.runtime.lastError;
+              if (!resp || !resp.ok) {
+                location.reload();
+              }
+            }
+          );
+          return;
+        } catch (_e) {}
+      }
       location.reload();
     }, delayMs);
     return true;
@@ -11770,11 +12231,22 @@ export function getExtensionContentJs(): string {
       return false;
     }
 
+    // Auto-check any visible unchecked declaration/consent checkbox BEFORE checking required fields
+    if (checkUncheckedConsentBoxesInside(document) > 0) {
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 180);
+      return true;
+    }
+
     if (hasUnfilledRequiredFields()) {
       return false;
     }
 
-    const sig = \`\${location.pathname}|\${location.search}|\${document.querySelectorAll('input,select').length}|\${getDisplayedApplicantCount() ?? ''}\`;
+    const activeTabTxt =
+      queryAllDeep('[role="tab"][aria-selected="true"], [role="tab"][data-state="active"]')
+        .map((t) => normalizeModalBtnText(t))
+        .filter(Boolean)
+        .join(',') || '';
+    const sig = \`\${location.pathname}|\${location.search}|\${activeTabTxt}|\${document.querySelectorAll('input,select').length}|\${getDisplayedApplicantCount() ?? ''}\`;
     if (sig === lastAdvanceSig && Date.now() - lastAdvanceAt < 4500) {
       return false;
     }
@@ -11801,6 +12273,7 @@ export function getExtensionContentJs(): string {
       'confirm appointment',
       'confirm date',
       'confirm slot',
+      'confirm to continue',
       'confirm & proceed',
       'confirm and proceed',
       'confirm & pay',
@@ -11962,8 +12435,15 @@ export function getExtensionContentJs(): string {
       });
       const chosen = btns[0];
       const lbl = normalizeModalBtnText(chosen);
-      // Do not click a modal button that skips incomplete PDF uploads
-      if (isWebfileUploadIncomplete() && /confirm|proceed|continue|next|done/.test(lbl) && !modalTextLower.includes('proceed to upload')) {
+      // Do not click a modal button that skips incomplete PDF uploads, unless it is an explicit pre-upload Confirm to Continue / Proceed to Upload modal
+      const isPreUploadConfirmModal =
+        lbl.includes('confirm to continue') ||
+        lbl.includes('confirm & continue') ||
+        lbl.includes('confirm and continue') ||
+        lbl.includes('proceed to upload') ||
+        modalTextLower.includes('confirm to continue') ||
+        modalTextLower.includes('proceed to upload');
+      if (isWebfileUploadIncomplete() && /confirm|proceed|continue|next|done/.test(lbl) && !isPreUploadConfirmModal) {
         return false;
       }
       recordNoSlotIfMatched();
@@ -12568,8 +13048,13 @@ export function getExtensionContentJs(): string {
         return;
       }
 
-      // 1.6 Auto-click "Confirm" on "Confirm to continue" tab/modal (proceed to uploading web files OR post-upload confirmation)
+      // 1.6 Auto-click "Confirm to continue" tab/modal (pre-upload confirmation)
       if (handleIvacConfirmContinueModal()) {
+        return;
+      }
+
+      // 1.62 Auto-click "Save and Continue" on post-upload "Please confirm your details" tab
+      if (handleConfirmDetailsSaveAndContinue()) {
         return;
       }
 
@@ -13298,6 +13783,12 @@ export function getExtensionContentJs(): string {
       autoSignInAttemptedAt = 0;
       autoSignInClickCount = 0;
       lastConfirmModalAt = 0;
+      lastConfirmDetailsClickAt = 0;
+      lastAdvanceAt = 0;
+      lastAdvanceSig = '';
+      lastAdaptiveFallbackAt = 0;
+      lastAdaptiveFallbackSig = '';
+      lastUnknownModalHealAt = 0;
       const prof = await ensureActiveProfileLoaded();
       safeStorageSet({ autoAdvanceSteps: true, autoFillOnLoad: true, ivacState: 'running', appEnabled: true });
       if (!safeSendMessage({ type: 'START_ASSISTANT', profile: prof })) {
@@ -13768,6 +14259,12 @@ export function getExtensionContentJs(): string {
             autoSignInAttemptedAt = 0;
             autoSignInClickCount = 0;
             lastConfirmModalAt = 0;
+            lastConfirmDetailsClickAt = 0;
+            lastAdvanceAt = 0;
+            lastAdvanceSig = '';
+            lastAdaptiveFallbackAt = 0;
+            lastAdaptiveFallbackSig = '';
+            lastUnknownModalHealAt = 0;
             startLoop();
             if (activeProfile && msg.forceAutoSignIn && isSignInScreen()) {
               executeAutoSignInOnStart(activeProfile, true);

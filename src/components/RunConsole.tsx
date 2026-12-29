@@ -64,8 +64,15 @@ import {ProfileOtpTimerBar} from './ProfileOtpTimerBar';
 import {ProfileStatusMatrix} from './ProfileStatusMatrix';
 import {ScheduleTimerBar} from './ScheduleTimerBar';
 import {SlotDropHistoryChart} from './SlotDropHistoryChart';
+import {SlotLockControlBar} from './SlotLockControlBar';
 import {SmartRetryBar} from './SmartRetryBar';
 import {FailoverRecoveryBadge} from './FailoverRecoveryBadge';
+import {
+  DEFAULT_SLOT_LOCK_CONFIG,
+  type PaymentSessionRecoverySnapshot,
+  type SlotLockClaim,
+  type SlotLockConfig,
+} from '../utils/slotLock';
 import {SplitConsoleDock} from './SplitConsoleDock';
 import {OtpQueueStrip} from './OtpQueueStrip';
 import {SessionExpiryWarningBar} from './SessionExpiryWarningBar';
@@ -124,7 +131,7 @@ interface RunConsoleProps {
   onToggleSelectProfile: (id: string) => void;
   onSelectAllProfiles: () => void;
   onClearSelectedProfiles: () => void;
-  onStartSelected: () => void;
+  onStartSelected: (bypassReadiness?: boolean) => void;
   onPauseSelected: () => void;
   onStopSelected: () => void;
   onPauseAllRunning: () => void;
@@ -227,6 +234,15 @@ interface RunConsoleProps {
   onRemoveOperator?: (name: string) => void;
   failoverHistory?: FailoverRotationEvent[];
   onRotateFailoverNow?: () => void;
+  slotLockConfig?: SlotLockConfig;
+  liveSlotLockHold?: SlotLockClaim | null;
+  paymentRecoverySnapshot?: PaymentSessionRecoverySnapshot | null;
+  restoringPaymentSession?: boolean;
+  onSlotLockConfigChange?: (next: SlotLockConfig) => void;
+  onFocusLockedPaymentTab?: (tabId: number, paymentUrl?: string) => void;
+  onRestoreAndRetryPayment?: () => void;
+  onCopyPaymentSessionCookies?: () => Promise<boolean> | boolean | void;
+  onClearPaymentRecoverySnapshot?: () => void;
   onLog: (level: LogEntry['level'], en: string, bn: string) => void;
 }
 
@@ -466,6 +482,15 @@ export function RunConsole({
   onRemoveOperator,
   failoverHistory = [],
   onRotateFailoverNow,
+  slotLockConfig = DEFAULT_SLOT_LOCK_CONFIG,
+  liveSlotLockHold = null,
+  paymentRecoverySnapshot = null,
+  restoringPaymentSession = false,
+  onSlotLockConfigChange,
+  onFocusLockedPaymentTab,
+  onRestoreAndRetryPayment,
+  onCopyPaymentSessionCookies,
+  onClearPaymentRecoverySnapshot,
   onLog,
 }: RunConsoleProps) {
   const t = COPY[lang];
@@ -591,9 +616,11 @@ export function RunConsole({
   };
 
   const handleStartSelectedChecked = () => {
+    const effectiveIds =
+      selectedProfileIds.length > 0 ? selectedProfileIds : activeProfile?.id ? [activeProfile.id] : [];
     const check = evaluateProfilesReadiness(
       profiles,
-      selectedProfileIds,
+      effectiveIds,
       vaultCredentials,
       vaultUnlocked,
       lang,
@@ -602,10 +629,17 @@ export function RunConsole({
     if (check.criticalIssueCount > 0 && !preStartWarningActive) {
       setReadinessExpanded(true);
       setPreStartWarningActive(true);
+      window.setTimeout(() => {
+        document.getElementById('pre-drop-readiness-anchor')?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'center',
+        });
+      }, 60);
       return;
     }
+    const shouldBypass = preStartWarningActive;
     setPreStartWarningActive(false);
-    onStartSelected();
+    onStartSelected(shouldBypass);
   };
 
   const handleCopyPaymentQuick = async (field: string, val: string) => {
@@ -877,14 +911,14 @@ export function RunConsole({
             <button
               type="button"
               onClick={handleStartSelectedChecked}
-              disabled={selectedProfileIds.length === 0}
+              disabled={selectedProfileIds.length === 0 && !activeProfile?.id}
               className="ctrl-btn-spin ctrl-btn-start inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-500 dark:from-emerald-500 dark:via-emerald-400 dark:to-teal-400 px-3.5 py-1.5 text-xs font-bold text-white dark:text-slate-950 shadow-sm shadow-emerald-600/25 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
             >
               <Play className="h-3.5 w-3.5 fill-current" />
               <span>
                 {lang === 'en'
-                  ? `Start (${selectedProfileIds.length})`
-                  : `স্টার্ট (${selectedProfileIds.length})`}
+                  ? `Start (${selectedProfileIds.length || 1})`
+                  : `স্টার্ট (${selectedProfileIds.length || 1})`}
               </span>
             </button>
             <button
@@ -1271,6 +1305,30 @@ export function RunConsole({
           />
         )}
 
+        {/* Express Slot-Lock, Collision Guard & Payment Session Cookie Recovery Bar */}
+        {(!dropFocusMode ||
+          Boolean(liveSlotLockHold && liveSlotLockHold.expiresAt > otpTimerNow) ||
+          Boolean(
+            paymentRecoverySnapshot &&
+              paymentRecoverySnapshot.status !== 'completed' &&
+              paymentRecoverySnapshot.expiresAt > otpTimerNow
+          )) &&
+          onSlotLockConfigChange && (
+            <SlotLockControlBar
+              lang={lang}
+              config={slotLockConfig}
+              activeHold={liveSlotLockHold}
+              recoverySnapshot={paymentRecoverySnapshot}
+              nowMs={otpTimerNow}
+              restoringPayment={restoringPaymentSession}
+              onChange={onSlotLockConfigChange}
+              onFocusPaymentTab={onFocusLockedPaymentTab}
+              onRestoreAndRetryPayment={onRestoreAndRetryPayment}
+              onCopySessionCookies={onCopyPaymentSessionCookies}
+              onClearRecoverySnapshot={onClearPaymentRecoverySnapshot}
+            />
+          )}
+
         {/* Turbo Quick-Switch Profile Queue Strip (1-Click Multi-Profile Switching during Peak Drops) */}
         {profiles.length > 1 && (
           <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0A1320] px-3 py-2 flex flex-wrap items-center justify-between gap-2">
@@ -1336,6 +1394,7 @@ export function RunConsole({
 
         {/* Pre-Drop Readiness Check & Cookie Expiry Warning */}
         {(!dropFocusMode || preStartWarningActive) && (
+          <div id="pre-drop-readiness-anchor">
           <PreDropReadinessBar
             lang={lang}
             profiles={profiles}
@@ -1354,13 +1413,14 @@ export function RunConsole({
             onStartAnyway={() => {
               setPreStartWarningActive(false);
               setReadinessExpanded(false);
-              onStartSelected();
+              onStartSelected(true);
             }}
             onDismissPreStart={() => setPreStartWarningActive(false)}
             onEditProfile={onEditProfile}
             onOpenVault={onOpenVault}
             onOpenCookiesSettings={onOpenCookiesSettings}
           />
+          </div>
         )}
 
         {/* Pre-Drop Session Logout Auto-Warning Banner */}

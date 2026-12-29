@@ -1,5 +1,5 @@
 import {Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Copy, CreditCard, ExternalLink, Power, Puzzle, Settings, ShieldCheck, Smartphone, X} from 'lucide-react';
+import {Copy, CreditCard, ExternalLink, Power, Puzzle, RotateCcw, Settings, ShieldCheck, Smartphone, X} from 'lucide-react';
 import {onAuthStateChanged, type User} from 'firebase/auth';
 import {AdminBrandLogo} from './components/AdminBrandLogo';
 import {ExtensionHeader} from './components/ExtensionHeader';
@@ -191,13 +191,22 @@ import {
   sanitizeWatchdogConfig,
   WATCHDOG_CONFIG_STORAGE_KEY,
 } from './utils/tabHealth';
+import {
+  DEFAULT_SLOT_LOCK_CONFIG,
+  sanitizeSlotLockConfig,
+  type PaymentSessionRecoverySnapshot,
+  type SlotLockClaim,
+  type SlotLockConfig,
+} from './utils/slotLock';
 import {downloadPaymentSlipPng, printPaymentSlip, sharePaymentSlip} from './utils/paymentSlip';
 import {
   buildExtProfilePayload,
   clearExtCaptchaAlert,
   clearExtPaymentLinkAlert,
+  clearExtPaymentRecoverySnapshot,
   clearExtSessionLogoutAlert,
   focusExtTab,
+  getExtPaymentRecoveryCookies,
   getInstalledExtensionBuildId,
   hitLiveSignIn,
   hitMultiLiveSignIn,
@@ -214,12 +223,15 @@ import {
   readExtLivePaymentLinkAlert,
   readExtLivePaymentSlipEvent,
   readExtLiveSessionLogoutAlert,
+  readExtSlotLockState,
   readExtTabWatchdogData,
   reloadExtTab,
   readExtLiveTabStages,
   requestExtLiveDateServerCheck,
   requestExtPollOtpNow,
+  restoreExtPaymentSessionAndRetry,
   runExtTabWatchdogNow,
+  setExtSlotLockConfig,
   setExtTabWatchdogConfig,
   clearExtTabWatchdogEvents,
   resendLiveOtp,
@@ -242,6 +254,7 @@ const STORAGE_DELETED_PROFILE_IDS_KEY = 'smp_deleted_profile_ids_v1';
 const STORAGE_PREFS_KEY = 'ivac_pro_prefs_v1';
 const STORAGE_BOOKING_HISTORY_KEY = 'smp_local_booking_history_v1';
 const STORAGE_SLOT_DROP_HISTORY_KEY = 'smp_slot_drop_history_v1';
+const STORAGE_SLOT_LOCK_CONFIG_KEY = 'smp_slot_lock_config_v1';
 
 function loadDeletedProfileIds(): Set<string> {
   try {
@@ -679,6 +692,21 @@ export default function App() {
   });
   const [tabWatchdogState, setTabWatchdogState] = useState<TabWatchdogState | null>(null);
   const [tabWatchdogEvents, setTabWatchdogEvents] = useState<TabWatchdogEvent[]>([]);
+  const [slotLockConfig, setSlotLockConfig] = useState<SlotLockConfig>(() => {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_SLOT_LOCK_CONFIG_KEY);
+      if (raw) return sanitizeSlotLockConfig(JSON.parse(raw));
+    } catch {
+      // ignore storage errors
+    }
+    return {...DEFAULT_SLOT_LOCK_CONFIG};
+  });
+  const slotLockConfigRef = useRef(slotLockConfig);
+  slotLockConfigRef.current = slotLockConfig;
+  const [liveSlotLockHold, setLiveSlotLockHold] = useState<SlotLockClaim | null>(null);
+  const [paymentRecoverySnapshot, setPaymentRecoverySnapshot] =
+    useState<PaymentSessionRecoverySnapshot | null>(null);
+  const [restoringPaymentSession, setRestoringPaymentSession] = useState(false);
   const [copiedPayLink, setCopiedPayLink] = useState(false);
   const [copiedPayRef, setCopiedPayRef] = useState(false);
   const [dropFocusMode, setDropFocusMode] = useState(false);
@@ -2566,9 +2594,11 @@ export default function App() {
     [addLog]
   );
 
+  const identityWarnedProfileRef = useRef<{id: string; at: number}>({id: '', at: 0});
+
   // Start a specific profile independently
   const startProfile = useCallback(
-    (target: ProfileSettings) => {
+    (target: ProfileSettings, options?: {bypassIdentityGuard?: boolean}) => {
       if (!appEnabledRef.current) {
         addLog(
           'warn',
@@ -2580,59 +2610,123 @@ export default function App() {
       }
       unlockAudioContext();
       const currentStatus = profileStatesRef.current[target.id]?.status;
-      if (currentStatus === 'running') return false;
+      if (currentStatus === 'running') {
+        if (isChromeExtension()) {
+          sendExtMessage({
+            type: 'START_ASSISTANT',
+            profileId: target.id,
+            profile: buildExtProfilePayload(target),
+            pairingCode: target.androidPairingCode,
+          });
+        }
+        return true;
+      }
 
       const isDemoProfile = Boolean(target.isDemo || target.id === DEMO_PROFILE_ID);
+      let effectiveTarget = target;
       if (!isDemoProfile) {
-        const idCheck = evaluateStrictPreUploadIdentity(target);
+        let idCheck = evaluateStrictPreUploadIdentity(effectiveTarget);
+        if (!idCheck.passed && idCheck.blockers.some((b) => b.canAutoSyncFromPdf)) {
+          const slot1Applicant =
+            effectiveTarget.webfiles?.[0]?.extractedApplicant ||
+            effectiveTarget.extractedApplicant;
+          if (slot1Applicant) {
+            const nextDob =
+              slot1Applicant.dateOfBirth?.trim() || effectiveTarget.dateOfBirth || '';
+            const synced: ProfileSettings = {
+              ...effectiveTarget,
+              dateOfBirth: nextDob,
+              extractedApplicant: {
+                ...(effectiveTarget.extractedApplicant || slot1Applicant),
+                ...slot1Applicant,
+                passportNo:
+                  slot1Applicant.passportNo ||
+                  effectiveTarget.extractedApplicant?.passportNo ||
+                  '',
+                dateOfBirth:
+                  slot1Applicant.dateOfBirth ||
+                  effectiveTarget.extractedApplicant?.dateOfBirth ||
+                  '',
+              },
+            };
+            effectiveTarget = synced;
+            updateProfile(synced);
+            idCheck = evaluateStrictPreUploadIdentity(effectiveTarget);
+            if (idCheck.passed) {
+              addLog(
+                'info',
+                `Auto-synced DOB/Passport from PDF #1 for ${effectiveTarget.label} before starting.`,
+                `স্টার্ট করার আগে ${effectiveTarget.label}-এর জন্মতারিখ/পাসপোর্ট PDF #1 থেকে অটো-সিঙ্ক করা হয়েছে।`,
+                effectiveTarget
+              );
+            }
+          }
+        }
         if (!idCheck.passed) {
+          if (!options?.bypassIdentityGuard) {
+            addLog(
+              'warn',
+              `Identity check warning for ${effectiveTarget.label}: ${idCheck.blockers.map((b) => b.reasonEn).join(' | ')} — click Start again to override.`,
+              `${effectiveTarget.label}-এর পাসপোর্ট/জন্মতারিখ সতর্কতা: ${idCheck.blockers.map((b) => b.reasonBn).join(' | ')} — তবুও চালাতে আবার স্টার্ট ক্লিক করুন।`,
+              effectiveTarget
+            );
+            return false;
+          }
           addLog(
-            'error',
-            `Start blocked for ${target.label} — Passport/DOB verification failed: ${idCheck.blockers.map((b) => b.reasonEn).join(' | ')}`,
-            `${target.label} চালু করা হয়নি — পাসপোর্ট/জন্মতারিখ যাচাই ব্যর্থ: ${idCheck.blockers.map((b) => b.reasonBn).join(' | ')}`,
-            target
+            'warn',
+            `Starting ${effectiveTarget.label} with override despite identity warning: ${idCheck.blockers.map((b) => b.reasonEn).join(' | ')}`,
+            `সতর্কতা উপেক্ষা করে ${effectiveTarget.label} চালু করা হলো: ${idCheck.blockers.map((b) => b.reasonBn).join(' | ')}`,
+            effectiveTarget
           );
-          return false;
         }
       }
-      const safeRetry = Math.max(1, Math.min(60, Number(target.retryIntervalSec) || 2));
+      const safeRetry = Math.max(1, Math.min(60, Number(effectiveTarget.retryIntervalSec) || 2));
       const mission =
-        IVAC_MISSIONS.find((m) => m.id === target.missionId) || IVAC_MISSIONS[0];
-      dateIdxMapRef.current[target.id] = 0;
+        IVAC_MISSIONS.find((m) => m.id === effectiveTarget.missionId) || IVAC_MISSIONS[0];
+      dateIdxMapRef.current[effectiveTarget.id] = 0;
 
       const nextState: RoundRobinState = {
         ...createInitialRoundRobin(lastSeenVersionRef.current, safeRetry),
         status: 'running',
         stage: isDemoProfile ? 'login' : 'slot',
         nextInSec: safeRetry,
-        currentDate: target.preferredDates[0] || null,
+        currentDate: effectiveTarget.preferredDates[0] || null,
         sessionTokenPreview: isDemoProfile
           ? `demo_${Math.random().toString(36).slice(2, 10)}`
           : 'Live IVAC Tab',
-        autoHealedCount: profileStatesRef.current[target.id]?.autoHealedCount || 0,
+        autoHealedCount: profileStatesRef.current[effectiveTarget.id]?.autoHealedCount || 0,
       };
-      profileStatesRef.current = {...profileStatesRef.current, [target.id]: nextState};
+      profileStatesRef.current = {...profileStatesRef.current, [effectiveTarget.id]: nextState};
       setProfileStates(profileStatesRef.current);
+
+      if (!isDemoProfile && isChromeExtension()) {
+        sendExtMessage({
+          type: 'START_ASSISTANT',
+          profileId: effectiveTarget.id,
+          profile: buildExtProfilePayload(effectiveTarget),
+          pairingCode: effectiveTarget.androidPairingCode,
+        });
+      }
 
       if (isDemoProfile) {
         addLog(
           'info',
-          `Started Demo Hit simulation for ${target.label} (${mission.nameEn}, interval ${safeRetry}s).`,
-          `${target.label} (${mission.nameBn}, রিট্রাই ${safeRetry}সে.) এর জন্য ডেমো হিট চালু হয়েছে।`,
-          target
+          `Started Demo Hit simulation for ${effectiveTarget.label} (${mission.nameEn}, interval ${safeRetry}s).`,
+          `${effectiveTarget.label} (${mission.nameBn}, রিট্রাই ${safeRetry}সে.) এর জন্য ডেমো হিট চালু হয়েছে।`,
+          effectiveTarget
         );
-        runPdfUploadQueue(target.id, false);
+        runPdfUploadQueue(effectiveTarget.id, false);
       } else {
         addLog(
           'info',
-          `Live Date Hit started for ${target.label} (${mission.nameEn}, interval ${safeRetry}s) — demo booking disabled; waiting for real live IVAC slot.`,
-          `${target.label} (${mission.nameBn}, রিট্রাই ${safeRetry}সে.) এর জন্য লাইভ ডেট হিট চালু হয়েছে — অরজিনাল ফাইলে ডেমো বুকিং বন্ধ, আসল লাইভ স্লটের জন্য চেক চলছে।`,
-          target
+          `Live Date Hit started for ${effectiveTarget.label} (${mission.nameEn}, interval ${safeRetry}s) — demo booking disabled; waiting for real live IVAC slot.`,
+          `${effectiveTarget.label} (${mission.nameBn}, রিট্রাই ${safeRetry}সে.) এর জন্য লাইভ ডেট হিট চালু হয়েছে — অরজিনাল ফাইলে ডেমো বুকিং বন্ধ, আসল লাইভ স্লটের জন্য চেক চলছে।`,
+          effectiveTarget
         );
       }
       return true;
     },
-    [addLog, runPdfUploadQueue]
+    [addLog, runPdfUploadQueue, updateProfile]
   );
 
   // Per-profile direct controls (usable directly from every parallel profile card)
@@ -2673,9 +2767,26 @@ export default function App() {
       const status = profileStatesRef.current[target.id]?.status;
       if (status === 'paused') {
         updateProfileState(target.id, (prev) => ({...prev, status: 'running'}));
+        if (!isDemoTarget && isChromeExtension()) {
+          sendExtMessage({
+            type: 'START_ASSISTANT',
+            profileId: target.id,
+            profile: buildExtProfilePayload(target),
+            pairingCode: target.androidPairingCode,
+          });
+        }
         addLog('info', `Resumed ${target.label}.`, `${target.label} পুনরায় চালু হয়েছে।`, target);
       } else {
-        startProfile(target);
+        const now = Date.now();
+        const isSecondClick =
+          identityWarnedProfileRef.current.id === target.id &&
+          now - identityWarnedProfileRef.current.at < 20_000;
+        const ok = startProfile(target, {bypassIdentityGuard: isSecondClick});
+        if (!ok) {
+          identityWarnedProfileRef.current = {id: target.id, at: now};
+        } else {
+          identityWarnedProfileRef.current = {id: '', at: 0};
+        }
       }
     },
     [addLog, startProfile, updateProfileState]
@@ -2701,6 +2812,14 @@ export default function App() {
         }
         unlockAudioContext();
         updateProfileState(target.id, (prev) => ({...prev, status: 'running'}));
+        if (!target.isDemo && target.id !== DEMO_PROFILE_ID && isChromeExtension()) {
+          sendExtMessage({
+            type: 'START_ASSISTANT',
+            profileId: target.id,
+            profile: buildExtProfilePayload(target),
+            pairingCode: target.androidPairingCode,
+          });
+        }
         addLog('info', `Resumed ${target.label}.`, `${target.label} পুনরায় চালু হয়েছে।`, target);
       }
     },
@@ -2723,7 +2842,7 @@ export default function App() {
   );
 
   // Parallel Multi-Profile Batch Controls
-  const handleStartSelected = useCallback((overrideIds?: string[]) => {
+  const handleStartSelected = useCallback((overrideIds?: string[], bypassIdentityGuard = false) => {
     if (!appEnabledRef.current) {
       addLog(
         'warn',
@@ -2734,7 +2853,13 @@ export default function App() {
       return;
     }
     unlockAudioContext();
-    const ids = overrideIds && overrideIds.length > 0 ? overrideIds : selectedIdsRef.current;
+    const rawIds = overrideIds && overrideIds.length > 0 ? overrideIds : selectedIdsRef.current;
+    const ids =
+      rawIds.length > 0
+        ? rawIds
+        : activeProfileRef.current?.id
+        ? [activeProfileRef.current.id]
+        : [];
     if (ids.length === 0) return;
 
     clearBatchStartTimers();
@@ -2759,16 +2884,25 @@ export default function App() {
       const status = profileStatesRef.current[p.id]?.status;
       if (status === 'paused') {
         updateProfileState(p.id, (prev) => ({...prev, status: 'running'}));
+        if (!p.isDemo && p.id !== DEMO_PROFILE_ID && isChromeExtension()) {
+          sendExtMessage({
+            type: 'START_ASSISTANT',
+            profileId: p.id,
+            profile: buildExtProfilePayload(p),
+            pairingCode: p.androidPairingCode,
+          });
+        }
         started += 1;
         addLog('info', `Resumed ${p.label} in parallel batch.`, `${p.label} একসঙ্গে পুনরায় চালু হলো।`, p);
-      } else if (status !== 'running') {
+      } else {
         if (idx === 0) {
-          if (startProfile(p)) started += 1;
+          if (startProfile(p, {bypassIdentityGuard})) started += 1;
         } else {
           const tId = window.setTimeout(() => {
             if (!appEnabledRef.current) return;
-            if (profilesRef.current.some((cur) => cur.id === p.id)) {
-              startProfile(p);
+            const cur = profilesRef.current.find((item) => item.id === p.id);
+            if (cur) {
+              startProfile(cur, {bypassIdentityGuard});
             }
           }, idx * 120);
           batchStartTimersRef.current.push(tId);
@@ -4102,6 +4236,15 @@ export default function App() {
         handleCapturedLivePaymentSlip(evt);
       }
     });
+    void readExtSlotLockState().then((sl) => {
+      if (sl.config) {
+        setSlotLockConfig(sanitizeSlotLockConfig(sl.config));
+      } else {
+        setExtSlotLockConfig(slotLockConfigRef.current);
+      }
+      if (sl.hold) setLiveSlotLockHold(sl.hold);
+      if (sl.recovery) setPaymentRecoverySnapshot(sl.recovery);
+    });
     return subscribeExtStorageEvents({
       onOtpReceived: (otpRec) => {
         if (!otpRec.otpCode) return;
@@ -4223,6 +4366,26 @@ export default function App() {
           return;
         }
         setLivePaymentLinkAlert(alert);
+        setLiveSlotLockHold((prev) => {
+          if (prev && prev.paymentUrl === alert.url && prev.expiresAt > Date.now()) {
+            return prev;
+          }
+          const now = Date.now();
+          const holdMs =
+            Math.max(60, Math.min(900, slotLockConfigRef.current.holdDurationSec || 300)) * 1000;
+          return {
+            slotKey: `PAY|${alert.profileId || alert.tabId || 'LIVE'}`,
+            profileId: alert.profileId || '',
+            profileLabel: alert.applicantName || alert.profileLabel || 'Active Profile',
+            date: new Date(now).toISOString().slice(0, 10),
+            timeSlot: alert.provider || 'Payment Checkout',
+            status: 'payment_locked',
+            tabId: alert.tabId || undefined,
+            paymentUrl: alert.url,
+            claimedAt: now,
+            expiresAt: now + holdMs,
+          };
+        });
         if (alert.id && alert.id !== lastPayLinkAlertIdRef.current) {
           lastPayLinkAlertIdRef.current = alert.id;
           if (audioRef.current.enabled) {
@@ -4245,11 +4408,140 @@ export default function App() {
           }
         }
       },
+      onLiveSlotLockHold: (hold) => {
+        setLiveSlotLockHold(hold);
+      },
+      onLivePaymentRecoverySnapshot: (snap) => {
+        setPaymentRecoverySnapshot(snap);
+      },
       onLivePaymentSlipCaptured: (evt) => {
+        setLiveSlotLockHold(null);
+        setPaymentRecoverySnapshot((prev) => (prev ? {...prev, status: 'completed'} : null));
         handleCapturedLivePaymentSlip(evt);
       },
     });
   }, [addLog, applyLiveDateServerStatus, handleCapturedLivePaymentSlip, handleIncomingAndroidOtp, triggerNotification, triggerSlotFound]);
+
+  const handleSlotLockConfigChange = useCallback((next: SlotLockConfig) => {
+    const safe = sanitizeSlotLockConfig(next);
+    setSlotLockConfig(safe);
+    try {
+      window.localStorage.setItem(STORAGE_SLOT_LOCK_CONFIG_KEY, JSON.stringify(safe));
+    } catch {
+      // ignore storage errors
+    }
+    setExtSlotLockConfig(safe);
+  }, []);
+
+  const handleFocusLockedPaymentTab = useCallback((tabId: number, paymentUrl?: string) => {
+    if (tabId > 0 && isChromeExtension()) {
+      focusExtTab(tabId);
+      return;
+    }
+    if (paymentUrl) {
+      openSafeExternalUrl(paymentUrl);
+    }
+  }, []);
+
+  const handleRestoreAndRetryPayment = useCallback(async () => {
+    const targetUrl =
+      paymentRecoverySnapshot?.paymentUrl ||
+      liveSlotLockHold?.paymentUrl ||
+      livePaymentLinkAlert?.url ||
+      '';
+    const targetTabId =
+      paymentRecoverySnapshot?.tabId ||
+      liveSlotLockHold?.tabId ||
+      livePaymentLinkAlert?.tabId ||
+      0;
+
+    setRestoringPaymentSession(true);
+    try {
+      if (isChromeExtension()) {
+        const res = await restoreExtPaymentSessionAndRetry({
+          tabId: targetTabId,
+          url: targetUrl,
+          errorCode: 'MANUAL_RETRY',
+          manual: true,
+        });
+        if (res.ok) {
+          if (res.snapshot) setPaymentRecoverySnapshot(res.snapshot);
+          addLog(
+            'payment',
+            `Restored ${res.restored || 0}/${res.total || 0} saved session cookie(s) and retried locked payment page.`,
+            `সংরক্ষিত ${res.restored || 0}/${res.total || 0}টি সেশন কুকি আবার বসিয়ে লক করা পেমেন্ট পেজ রিট্রাই করা হয়েছে।`
+          );
+        } else {
+          if (targetUrl) openSafeExternalUrl(targetUrl);
+          addLog(
+            'warn',
+            'No saved extension cookie snapshot found yet — reopened payment URL directly.',
+            'কোনো সংরক্ষিত এক্সটেনশন কুকি স্ন্যাপশট পাওয়া যায়নি — সরাসরি পেমেন্ট লিংক খোলা হয়েছে।'
+          );
+        }
+      } else {
+        if (activeProfile.cookieString?.trim()) {
+          try {
+            await navigator.clipboard.writeText(activeProfile.cookieString.trim());
+          } catch {
+            // ignore clipboard errors
+          }
+        }
+        if (targetUrl) {
+          openSafeExternalUrl(targetUrl);
+        }
+        addLog(
+          'payment',
+          'Reopened locked payment URL (install/reload the Chrome extension for automatic cookie injection).',
+          'লক করা পেমেন্ট লিংক পুনরায় খোলা হয়েছে (অটো কুকি ইনজেকশনের জন্য ক্রোম এক্সটেনশন রিলোড রাখুন)।'
+        );
+      }
+    } finally {
+      setRestoringPaymentSession(false);
+    }
+  }, [activeProfile.cookieString, addLog, livePaymentLinkAlert, liveSlotLockHold, paymentRecoverySnapshot]);
+
+  const handleCopyPaymentSessionCookies = useCallback(async (): Promise<boolean> => {
+    try {
+      if (isChromeExtension()) {
+        const res = await getExtPaymentRecoveryCookies();
+        const textToCopy = res.json || res.header;
+        if (res.ok && textToCopy) {
+          await navigator.clipboard.writeText(textToCopy);
+          addLog(
+            'info',
+            `Copied ${res.count} saved payment session cookie(s) to clipboard.`,
+            `সংরক্ষিত ${res.count}টি পেমেন্ট সেশন কুকি ক্লিপবোর্ডে কপি করা হয়েছে।`
+          );
+          return true;
+        }
+      }
+      const fallbackCookie = activeProfile.cookieString?.trim();
+      if (fallbackCookie) {
+        await navigator.clipboard.writeText(fallbackCookie);
+        addLog(
+          'info',
+          'Copied saved profile session cookies to clipboard.',
+          'প্রোফাইলের সংরক্ষিত সেশন কুকি ক্লিপবোর্ডে কপি করা হয়েছে।'
+        );
+        return true;
+      }
+      addLog(
+        'warn',
+        'No saved payment session cookies available to copy yet.',
+        'কপি করার মতো কোনো সংরক্ষিত পেমেন্ট সেশন কুকি এখনো নেই।'
+      );
+      return false;
+    } catch {
+      return false;
+    }
+  }, [activeProfile.cookieString, addLog]);
+
+  const handleClearPaymentRecoverySnapshot = useCallback(() => {
+    setLiveSlotLockHold(null);
+    setPaymentRecoverySnapshot(null);
+    clearExtPaymentRecoverySnapshot();
+  }, []);
 
   const handleToggleQuickAudioMute = useCallback(() => {
     const nextEnabled = !audioRef.current.enabled;
@@ -5793,6 +6085,24 @@ export default function App() {
               </button>
               <button
                 type="button"
+                disabled={restoringPaymentSession}
+                onClick={() => {
+                  void handleRestoreAndRetryPayment();
+                }}
+                title={
+                  lang === 'en'
+                    ? 'Restore saved session cookies and retry payment page if loading failed'
+                    : 'পেমেন্ট লোড না হলে সংরক্ষিত কুকি বসিয়ে আবার রিট্রাই করুন'
+                }
+                className="inline-flex items-center gap-1 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-60 px-2.5 py-1.5 text-xs font-extrabold text-slate-950 cursor-pointer shadow-xs"
+              >
+                <RotateCcw className={`h-3.5 w-3.5 ${restoringPaymentSession ? 'animate-spin' : ''}`} />
+                <span>
+                  {lang === 'en' ? 'Restore Cookies & Retry' : 'কুকি দিয়ে রিট্রাই'}
+                </span>
+              </button>
+              <button
+                type="button"
                 onClick={async () => {
                   try {
                     await navigator.clipboard.writeText(livePaymentLinkAlert.url);
@@ -5939,7 +6249,7 @@ export default function App() {
             onToggleSelectProfile={handleToggleSelectProfile}
             onSelectAllProfiles={handleSelectAllProfiles}
             onClearSelectedProfiles={handleClearSelectedProfiles}
-            onStartSelected={() => handleStartSelected()}
+            onStartSelected={(bypass?: boolean) => handleStartSelected(undefined, Boolean(bypass))}
             onPauseSelected={handlePauseSelected}
             onStopSelected={handleStopSelected}
             onPauseAllRunning={handlePauseAllRunning}
@@ -6154,6 +6464,17 @@ export default function App() {
             onRemoveOperator={handleRemoveOperator}
             failoverHistory={failoverHistory}
             onRotateFailoverNow={handleRotateFailoverNow}
+            slotLockConfig={slotLockConfig}
+            liveSlotLockHold={liveSlotLockHold}
+            paymentRecoverySnapshot={paymentRecoverySnapshot}
+            restoringPaymentSession={restoringPaymentSession}
+            onSlotLockConfigChange={handleSlotLockConfigChange}
+            onFocusLockedPaymentTab={handleFocusLockedPaymentTab}
+            onRestoreAndRetryPayment={() => {
+              void handleRestoreAndRetryPayment();
+            }}
+            onCopyPaymentSessionCookies={handleCopyPaymentSessionCookies}
+            onClearPaymentRecoverySnapshot={handleClearPaymentRecoverySnapshot}
             onLog={(level, en, bn) => addLog(level, en, bn)}
           />
         )}

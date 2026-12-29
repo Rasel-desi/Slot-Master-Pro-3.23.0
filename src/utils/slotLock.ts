@@ -5,6 +5,8 @@ export interface SlotLockConfig {
   preferredTimeWindow: PreferredTimeWindow;
   collisionGuard: boolean;
   autoFocusPaymentTab: boolean;
+  preserveSessionCookieOnLock: boolean;
+  autoRetryPaymentLoad: boolean;
   holdDurationSec: number;
 }
 
@@ -21,11 +23,44 @@ export interface SlotLockClaim {
   expiresAt: number;
 }
 
+export interface SerializedSessionCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  secure?: boolean;
+  httpOnly?: boolean;
+  sameSite?: string;
+  expirationDate?: number;
+}
+
+export interface PaymentSessionRecoverySnapshot {
+  id: string;
+  profileId: string;
+  profileLabel: string;
+  date: string;
+  timeSlot: string;
+  provider: string;
+  paymentUrl: string;
+  tabId?: number;
+  cookieCount: number;
+  domains: string[];
+  retryCount: number;
+  maxRetries: number;
+  lastErrorCode?: string;
+  status: 'ready' | 'retrying' | 'completed';
+  capturedAt: number;
+  expiresAt: number;
+  lastRetryAt?: number;
+}
+
 export const DEFAULT_SLOT_LOCK_CONFIG: SlotLockConfig = {
   enabled: true,
   preferredTimeWindow: 'earliest',
   collisionGuard: true,
   autoFocusPaymentTab: true,
+  preserveSessionCookieOnLock: true,
+  autoRetryPaymentLoad: true,
   holdDurationSec: 300,
 };
 
@@ -44,6 +79,8 @@ export function sanitizeSlotLockConfig(raw?: Partial<SlotLockConfig> | null): Sl
     preferredTimeWindow: validWin,
     collisionGuard: raw?.collisionGuard !== false,
     autoFocusPaymentTab: raw?.autoFocusPaymentTab !== false,
+    preserveSessionCookieOnLock: raw?.preserveSessionCookieOnLock !== false,
+    autoRetryPaymentLoad: raw?.autoRetryPaymentLoad !== false,
     holdDurationSec,
   };
 }
@@ -193,4 +230,114 @@ export function formatHoldCountdown(totalSec: number): string {
   const mm = Math.floor(s / 60);
   const ss = s % 60;
   return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+}
+
+export function sanitizeSessionCookiesForBackup(
+  rawCookies: Array<Partial<SerializedSessionCookie>>
+): SerializedSessionCookie[] {
+  const seen = new Set<string>();
+  const out: SerializedSessionCookie[] = [];
+  for (const c of rawCookies || []) {
+    const name = String(c?.name || '').trim();
+    const domain = String(c?.domain || '').trim();
+    if (!name || !domain) continue;
+    const path = String(c?.path || '/').trim() || '/';
+    const key = `${domain.toLowerCase()}|${path}|${name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      name,
+      value: String(c?.value ?? ''),
+      domain,
+      path,
+      secure: c?.secure !== false,
+      httpOnly: Boolean(c?.httpOnly),
+      ...(c?.sameSite ? {sameSite: String(c.sameSite)} : {}),
+      ...(typeof c?.expirationDate === 'number' && Number.isFinite(c.expirationDate)
+        ? {expirationDate: c.expirationDate}
+        : {}),
+    });
+  }
+  return out;
+}
+
+export function formatCookiesAsHeader(cookies: SerializedSessionCookie[]): string {
+  return cookies
+    .filter((c) => c && c.name)
+    .map((c) => `${c.name}=${c.value}`)
+    .join('; ');
+}
+
+export function evaluatePaymentLoadRecovery(
+  snapshot: PaymentSessionRecoverySnapshot | null | undefined,
+  errorCode: string,
+  nowMs: number = Date.now(),
+  jitterFactor = 1
+): {
+  shouldRetry: boolean;
+  nextRetryCount: number;
+  delayMs: number;
+  reasonEn: string;
+  reasonBn: string;
+} {
+  if (!snapshot) {
+    return {
+      shouldRetry: false,
+      nextRetryCount: 0,
+      delayMs: 0,
+      reasonEn: 'No saved payment session snapshot.',
+      reasonBn: 'কোনো সংরক্ষিত পেমেন্ট সেশন কুকি নেই।',
+    };
+  }
+  if (snapshot.status === 'completed') {
+    return {
+      shouldRetry: false,
+      nextRetryCount: snapshot.retryCount,
+      delayMs: 0,
+      reasonEn: 'Payment already completed.',
+      reasonBn: 'পেমেন্ট ইতোমধ্যে সম্পন্ন হয়েছে।',
+    };
+  }
+  if (snapshot.expiresAt <= nowMs) {
+    return {
+      shouldRetry: false,
+      nextRetryCount: snapshot.retryCount,
+      delayMs: 0,
+      reasonEn: 'Locked slot hold window has expired.',
+      reasonBn: 'লক করা স্লটের হোল্ড সময় শেষ হয়ে গেছে।',
+    };
+  }
+  const maxRetries = Math.max(1, snapshot.maxRetries || 5);
+  if (snapshot.retryCount >= maxRetries) {
+    return {
+      shouldRetry: false,
+      nextRetryCount: snapshot.retryCount,
+      delayMs: 0,
+      reasonEn: `Reached max ${maxRetries} payment session recovery retries — click Restore & Retry manually.`,
+      reasonBn: `সর্বোচ্চ ${maxRetries} বার অটো-রিট্রাই শেষ — ম্যানুয়ালি কুকি রিস্টোর ও রিট্রাই বাটনে ক্লিক করুন।`,
+    };
+  }
+  if (snapshot.lastRetryAt && nowMs - snapshot.lastRetryAt < 1800) {
+    return {
+      shouldRetry: false,
+      nextRetryCount: snapshot.retryCount,
+      delayMs: 1800,
+      reasonEn: 'Waiting briefly before next payment recovery retry.',
+      reasonBn: 'পরবর্তী পেমেন্ট রিকভারি রিট্রাইয়ের আগে অপেক্ষা করা হচ্ছে।',
+    };
+  }
+
+  const nextRetryCount = snapshot.retryCount + 1;
+  const baseMs = Math.min(4500, 1100 + (nextRetryCount - 1) * 750);
+  const clampedJitter = Math.max(0.8, Math.min(1.25, jitterFactor));
+  const delayMs = Math.round(baseMs * clampedJitter);
+  const cleanCode = String(errorCode || 'LOAD_ERR').toUpperCase();
+
+  return {
+    shouldRetry: true,
+    nextRetryCount,
+    delayMs,
+    reasonEn: `Payment page load error (${cleanCode}) — restoring ${snapshot.cookieCount} saved session cookie(s) and retrying #${nextRetryCount}/${maxRetries}.`,
+    reasonBn: `পেমেন্ট পেজ লোড ত্রুটি (${cleanCode}) — সংরক্ষিত ${snapshot.cookieCount}টি সেশন কুকি রিস্টোর করে রিট্রাই #${nextRetryCount}/${maxRetries} চালানো হচ্ছে।`,
+  };
 }

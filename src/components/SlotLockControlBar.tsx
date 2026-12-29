@@ -1,8 +1,22 @@
-import {Clock, CreditCard, ExternalLink, Lock, ShieldCheck, Zap} from 'lucide-react';
+import {useState} from 'react';
+import {
+  Check,
+  Clock,
+  Cookie,
+  Copy,
+  CreditCard,
+  ExternalLink,
+  Lock,
+  RotateCcw,
+  ShieldCheck,
+  X,
+  Zap,
+} from 'lucide-react';
 import type {Language} from '../types';
 import {
   formatHoldCountdown,
   getSlotLockHoldRemainingSec,
+  type PaymentSessionRecoverySnapshot,
   type PreferredTimeWindow,
   type SlotLockClaim,
   type SlotLockConfig,
@@ -12,9 +26,14 @@ interface SlotLockControlBarProps {
   lang: Language;
   config: SlotLockConfig;
   activeHold?: SlotLockClaim | null;
+  recoverySnapshot?: PaymentSessionRecoverySnapshot | null;
   nowMs: number;
+  restoringPayment?: boolean;
   onChange: (next: SlotLockConfig) => void;
   onFocusPaymentTab?: (tabId: number, paymentUrl?: string) => void;
+  onRestoreAndRetryPayment?: () => void;
+  onCopySessionCookies?: () => Promise<boolean> | boolean | void;
+  onClearRecoverySnapshot?: () => void;
 }
 
 const TIME_WINDOWS: {id: PreferredTimeWindow; en: string; bn: string}[] = [
@@ -29,13 +48,49 @@ export function SlotLockControlBar({
   lang,
   config,
   activeHold = null,
+  recoverySnapshot = null,
   nowMs,
+  restoringPayment = false,
   onChange,
   onFocusPaymentTab,
+  onRestoreAndRetryPayment,
+  onCopySessionCookies,
+  onClearRecoverySnapshot,
 }: SlotLockControlBarProps) {
-  const remainingSec = getSlotLockHoldRemainingSec(activeHold, nowMs);
-  const hasLiveHold = Boolean(activeHold && remainingSec > 0);
-  const urgentHold = hasLiveHold && remainingSec <= 90;
+  const [copiedCookies, setCopiedCookies] = useState(false);
+
+  const holdRemainingSec = getSlotLockHoldRemainingSec(activeHold, nowMs);
+  const recoveryRemainingSec =
+    recoverySnapshot && recoverySnapshot.status !== 'completed'
+      ? getSlotLockHoldRemainingSec({expiresAt: recoverySnapshot.expiresAt}, nowMs)
+      : 0;
+  const hasLiveHold = Boolean(activeHold && holdRemainingSec > 0);
+  const hasActiveRecovery = Boolean(
+    recoverySnapshot && recoverySnapshot.status !== 'completed' && recoveryRemainingSec > 0
+  );
+  const showBanner = hasLiveHold || hasActiveRecovery;
+  const effectiveRemainingSec = hasLiveHold ? holdRemainingSec : recoveryRemainingSec;
+  const urgentHold = showBanner && effectiveRemainingSec > 0 && effectiveRemainingSec <= 90;
+
+  const bannerProfile =
+    activeHold?.profileLabel || recoverySnapshot?.profileLabel || 'Active Profile';
+  const bannerDate = activeHold?.date || recoverySnapshot?.date || '';
+  const bannerSlot = activeHold?.timeSlot || recoverySnapshot?.timeSlot || '';
+  const bannerUrl = activeHold?.paymentUrl || recoverySnapshot?.paymentUrl || '';
+  const bannerTabId = activeHold?.tabId || recoverySnapshot?.tabId || 0;
+  const cookieCount = recoverySnapshot?.cookieCount || 0;
+  const retryCount = recoverySnapshot?.retryCount || 0;
+  const maxRetries = recoverySnapshot?.maxRetries || 5;
+  const lastErrorCode = recoverySnapshot?.lastErrorCode || '';
+
+  const handleCopyClick = async () => {
+    if (!onCopySessionCookies) return;
+    const ok = await onCopySessionCookies();
+    if (ok !== false) {
+      setCopiedCookies(true);
+      window.setTimeout(() => setCopiedCookies(false), 2200);
+    }
+  };
 
   return (
     <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/[0.05] dark:bg-emerald-950/15 px-3 py-2 space-y-2">
@@ -125,10 +180,51 @@ export function SlotLockControlBar({
             <CreditCard className="h-3 w-3 shrink-0" />
             <span>{lang === 'en' ? 'Auto-Focus Pay' : 'অটো পেমেন্ট ফোকাস'}</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              onChange({
+                ...config,
+                preserveSessionCookieOnLock: !config.preserveSessionCookieOnLock,
+              })
+            }
+            title={
+              lang === 'en'
+                ? 'Automatically snapshot IVAC & payment gateway session cookies the instant a slot is locked'
+                : 'স্লট লক হওয়ার সাথে সাথেই IVAC ও পেমেন্ট সেশন কুকি স্বয়ংক্রিয়ভাবে কপি করে রাখবে'
+            }
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10.5px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+              config.preserveSessionCookieOnLock
+                ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-800 dark:text-emerald-300'
+                : 'border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <Cookie className="h-3 w-3 shrink-0" />
+            <span>{lang === 'en' ? 'Cookie Backup' : 'কুকি ব্যাকআপ'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onChange({...config, autoRetryPaymentLoad: !config.autoRetryPaymentLoad})}
+            title={
+              lang === 'en'
+                ? 'If the payment page fails to load (500/502/503/timeout), restore saved session cookies and retry automatically'
+                : 'পেমেন্ট পেজ লোড না হলে সংরক্ষিত কুকি বসিয়ে অটো-রিট্রাই করবে'
+            }
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10.5px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+              config.autoRetryPaymentLoad
+                ? 'border-violet-500/45 bg-violet-500/15 text-violet-800 dark:text-violet-300'
+                : 'border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <RotateCcw className="h-3 w-3 shrink-0" />
+            <span>{lang === 'en' ? 'Pay Auto-Retry' : 'পেমেন্ট অটো-রিট্রাই'}</span>
+          </button>
         </div>
       </div>
 
-      {hasLiveHold && activeHold && (
+      {showBanner && (
         <div
           className={`rounded-md border px-3 py-2 flex flex-wrap items-center justify-between gap-2 ${
             urgentHold
@@ -136,22 +232,44 @@ export function SlotLockControlBar({
               : 'border-emerald-500/55 bg-emerald-500/15 text-emerald-900 dark:text-emerald-100'
           }`}
         >
-          <div className="flex items-center gap-2 text-xs min-w-0">
-            <Lock className={`h-4 w-4 shrink-0 ${urgentHold ? 'text-rose-600 animate-pulse' : 'text-emerald-600'}`} />
-            <div className="min-w-0">
+          <div className="flex items-start gap-2 text-xs min-w-0">
+            <Lock
+              className={`h-4 w-4 shrink-0 mt-0.5 ${
+                urgentHold ? 'text-rose-600 animate-pulse' : 'text-emerald-600'
+              }`}
+            />
+            <div className="min-w-0 space-y-0.5">
               <div className="font-bold truncate">
                 {lang === 'en'
-                  ? `SLOT LOCKED — ${activeHold.profileLabel} (${activeHold.date} · ${activeHold.timeSlot})`
-                  : `স্লট লক হয়েছে — ${activeHold.profileLabel} (${activeHold.date} · ${activeHold.timeSlot})`}
+                  ? `SLOT LOCKED — ${bannerProfile}${bannerDate ? ` (${bannerDate}${bannerSlot ? ` · ${bannerSlot}` : ''})` : ''}`
+                  : `স্লট লক হয়েছে — ${bannerProfile}${bannerDate ? ` (${bannerDate}${bannerSlot ? ` · ${bannerSlot}` : ''})` : ''}`}
               </div>
-              <div className="text-[10.5px] opacity-85">
-                {lang === 'en'
-                  ? 'Complete payment before the hold timer expires.'
-                  : 'হোল্ড টাইম শেষ হওয়ার আগেই দ্রুত পেমেন্ট সম্পন্ন করুন।'}
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10.5px] opacity-90">
+                <span>
+                  {lang === 'en'
+                    ? 'Complete payment before hold expires.'
+                    : 'হোল্ড টাইম শেষ হওয়ার আগেই দ্রুত পেমেন্ট সম্পন্ন করুন।'}
+                </span>
+                {cookieCount > 0 && (
+                  <span className="inline-flex items-center gap-1 font-bold text-emerald-800 dark:text-emerald-200">
+                    <Cookie className="h-3 w-3 shrink-0" />
+                    {lang === 'en'
+                      ? `${cookieCount} Session Cookies Saved`
+                      : `${cookieCount}টি সেশন কুকি সংরক্ষিত`}
+                  </span>
+                )}
+                {retryCount > 0 && (
+                  <span className="font-mono font-bold text-amber-800 dark:text-amber-300">
+                    {lang === 'en'
+                      ? `Retry #${retryCount}/${maxRetries}${lastErrorCode ? ` · ${lastErrorCode}` : ''}`
+                      : `রিট্রাই #${retryCount}/${maxRetries}${lastErrorCode ? ` · ${lastErrorCode}` : ''}`}
+                  </span>
+                )}
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             <span
               className={`rounded-md px-2 py-1 text-xs font-mono font-extrabold tabular-nums ${
                 urgentHold
@@ -159,16 +277,75 @@ export function SlotLockControlBar({
                   : 'bg-emerald-700 text-white dark:bg-emerald-500 dark:text-slate-950'
               }`}
             >
-              {formatHoldCountdown(remainingSec)}
+              {formatHoldCountdown(effectiveRemainingSec)}
             </span>
-            {onFocusPaymentTab && (typeof activeHold.tabId === 'number' || activeHold.paymentUrl) && (
+
+            {onRestoreAndRetryPayment && (
               <button
                 type="button"
-                onClick={() => onFocusPaymentTab(activeHold.tabId || 0, activeHold.paymentUrl)}
+                disabled={restoringPayment}
+                onClick={onRestoreAndRetryPayment}
+                title={
+                  lang === 'en'
+                    ? 'Re-inject saved session cookies and reload/reopen the locked payment page'
+                    : 'সংরক্ষিত সেশন কুকি আবার বসিয়ে লক করা পেমেন্ট পেজ রিট্রাই করুন'
+                }
+                className="inline-flex items-center gap-1 rounded-md border border-violet-600/50 bg-violet-600 hover:bg-violet-700 disabled:opacity-60 px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer whitespace-nowrap"
+              >
+                <RotateCcw className={`h-3 w-3 shrink-0 ${restoringPayment ? 'animate-spin' : ''}`} />
+                <span>
+                  {lang === 'en' ? 'Restore & Retry' : 'কুকি দিয়ে রিট্রাই'}
+                </span>
+              </button>
+            )}
+
+            {onCopySessionCookies && (
+              <button
+                type="button"
+                onClick={handleCopyClick}
+                title={
+                  lang === 'en'
+                    ? 'Copy saved payment session cookies to clipboard for backup'
+                    : 'ব্যাকআপ হিসেবে সংরক্ষিত পেমেন্ট সেশন কুকি কপি করুন'
+                }
+                className="inline-flex items-center gap-1 rounded-md border border-slate-400/50 dark:border-slate-600 bg-white/90 hover:bg-white dark:bg-slate-900 dark:hover:bg-slate-800 px-2 py-1 text-[11px] font-bold text-slate-800 dark:text-slate-100 cursor-pointer whitespace-nowrap"
+              >
+                {copiedCookies ? (
+                  <Check className="h-3 w-3 shrink-0 text-emerald-600" />
+                ) : (
+                  <Copy className="h-3 w-3 shrink-0" />
+                )}
+                <span>
+                  {copiedCookies
+                    ? lang === 'en'
+                      ? 'Copied!'
+                      : 'কপি হয়েছে!'
+                    : lang === 'en'
+                    ? 'Copy Cookies'
+                    : 'কুকি কপি'}
+                </span>
+              </button>
+            )}
+
+            {onFocusPaymentTab && (bannerTabId > 0 || Boolean(bannerUrl)) && (
+              <button
+                type="button"
+                onClick={() => onFocusPaymentTab(bannerTabId, bannerUrl)}
                 className="inline-flex items-center gap-1 rounded-md bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-200 px-2.5 py-1 text-[11px] font-bold text-white dark:text-slate-950 cursor-pointer whitespace-nowrap"
               >
                 <ExternalLink className="h-3 w-3 shrink-0" />
                 <span>{lang === 'en' ? 'Pay Now' : 'এখনই পেমেন্ট'}</span>
+              </button>
+            )}
+
+            {onClearRecoverySnapshot && (
+              <button
+                type="button"
+                onClick={onClearRecoverySnapshot}
+                aria-label={lang === 'en' ? 'Dismiss locked slot hold' : 'লক ব্যানার বন্ধ করুন'}
+                className="inline-flex items-center justify-center rounded-md p-1 text-current/70 hover:text-current hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
               </button>
             )}
           </div>

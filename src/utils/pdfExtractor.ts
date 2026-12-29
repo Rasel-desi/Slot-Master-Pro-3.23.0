@@ -1642,6 +1642,83 @@ export function extractVisaCategoryFromText(rawText: string): string {
 }
 
 /**
+ * Extracts the MAIN applicant's current Passport Number from Indian Visa / IVAC PDF text.
+ * Handles "Passport No.", "Passport Number:", newlines, spaces (e.g. "A 01234567"),
+ * Bangladeshi formats (A/B/E + 8 digits, 2 letters + 7 digits), and ignores Previous/Old
+ * Passport fields and BGDR webfile IDs.
+ */
+export function extractPassportNumberFromText(rawText: string): string {
+  const cleanText = String(rawText || '').replace(/\r/g, '\n');
+  if (!cleanText.trim()) return '';
+
+  const isValidCandidate = (raw: string): string => {
+    const compact = String(raw || '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '');
+    if (compact.length < 6 || compact.length > 15) return '';
+    if (!/\d{4,}/.test(compact)) return '';
+    if (compact.startsWith('BGD')) return ''; // never confuse Webfile ID (BGDR/BGDD) with Passport
+    if (/^(?:01[3-9]\d{8}|8801[3-9]\d{8})$/.test(compact)) return ''; // never confuse BD mobile number
+    if (/^\d{8}$/.test(compact)) return ''; // avoid plain 8-digit dates/serials without letters
+    return compact;
+  };
+
+  // 1. Prefer lines containing "Passport Number" / "Passport No." that are NOT Previous/Old/Other Passport
+  const lines = cleanText.split('\n').map((l) => l.replace(/[ \t]+/g, ' ').trim());
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line) continue;
+    const lower = line.toLowerCase();
+    if (!lower.includes('passport')) continue;
+    if (
+      lower.includes('previous passport') ||
+      lower.includes('old passport') ||
+      lower.includes('other valid passport') ||
+      lower.includes('identity certificate') ||
+      lower.includes('place of issue') ||
+      lower.includes('date of issue') ||
+      lower.includes('date of expiry') ||
+      lower.includes('passport type')
+    ) {
+      continue;
+    }
+
+    const windowText = [line, lines[i + 1] || ''].join(' ');
+    const labeled = windowText.match(
+      /passport\s*(?:no\.?|number|num\.?|#)\s*[:\-–—]?\s*([A-Z]{1,3}\s?\d{6,9}|[A-Z0-9]{6,12})\b/i
+    );
+    if (labeled?.[1]) {
+      const ok = isValidCandidate(labeled[1]);
+      if (ok) return ok;
+    }
+  }
+
+  // 2. Fallback: labeled match anywhere in normalized text (excluding previous/old passport)
+  const strippedPrev = cleanText.replace(
+    /(?:previous|old|any\s+other\s+valid)\s+passport[^\n]{0,80}/gi,
+    ' '
+  );
+  const globalLabeled = strippedPrev.match(
+    /passport\s*(?:no\.?|number|num\.?|#)\s*[:\-–—]?\s*([A-Z]{1,3}\s?\d{6,9}|[A-Z0-9]{6,12})\b/i
+  );
+  if (globalLabeled?.[1]) {
+    const ok = isValidCandidate(globalLabeled[1]);
+    if (ok) return ok;
+  }
+
+  // 3. Final fallback: Bangladeshi e-Passport / MRP formats (A/B/E + 8 digits, or 2 letters + 7 digits)
+  const bdFallback =
+    strippedPrev.match(/\b([ABE]\d{8})\b/) ||
+    strippedPrev.match(/\b([A-Z]{2}\d{7})\b/);
+  if (bdFallback?.[1]) {
+    const ok = isValidCandidate(bdFallback[1]);
+    if (ok) return ok;
+  }
+
+  return '';
+}
+
+/**
  * Fast regex extraction directly from embedded digital PDF text (~10ms).
  * Provides immediate preview values while server OCR/photo cropping finishes.
  */
@@ -1656,9 +1733,8 @@ export function parseApplicantFromPdfText(
   const bgdrMatch = normalized.match(/\b(BGD[A-Z0-9]{6,14})\b/i);
   const emailMatch = normalized.match(/\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/);
   const mobileMatch = normalized.match(/(?:\+?880|0)(1[3-9]\d{8})\b/);
-  const passportMatch =
-    normalized.match(/(?:Passport\s*(?:No|Number|#)?\s*[:\-]?\s*)([A-Z]{1,2}\d{6,8})\b/i) ||
-    normalized.match(/\b([AE]\d{8})\b/);
+  const extractedPassport = extractPassportNumberFromText(rawText);
+  const passportMatch = extractedPassport ? [extractedPassport, extractedPassport] : null;
 
   // Date of birth regex covering numeric and named-month formats
   let dob = '';

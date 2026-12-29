@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="shieldGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#10B981" />
+      <stop offset="100%" stop-color="#06B6D4" />
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#0B131E" />
+  <rect x="6" y="6" width="116" height="116" rx="24" fill="none" stroke="#1E293B" stroke-width="2" />
+  <path d="M64 20L100 34V62C100 84.5 84.2 101.6 64 109C43.8 101.6 28 84.5 28 62V34L64 20Z" fill="none" stroke="url(#shieldGrad)" stroke-width="6" stroke-linejoin="round" />
+  <rect x="44" y="47" width="40" height="32" rx="6" fill="none" stroke="url(#shieldGrad)" stroke-width="5" />
+  <path d="M54 41V51M74 41V51" stroke="url(#shieldGrad)" stroke-width="5" stroke-linecap="round" />
+  <path d="M55 63L61.5 69.5L74 57" fill="none" stroke="url(#shieldGrad)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

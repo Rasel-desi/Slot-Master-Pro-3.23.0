@@ -257,14 +257,8 @@ export function evaluateProfilesReadiness(
       const mm = identityMismatches[idx];
       missingCritical.push({
         key: `mismatch_${mm.field}_${idx}`,
-        en:
-          mm.field === 'dob'
-            ? `DOB Mismatch (${mm.profileValue} ≠ ${mm.pdfValue})`
-            : `Passport Mismatch (${mm.profileValue} ≠ ${mm.pdfValue})`,
-        bn:
-          mm.field === 'dob'
-            ? `জন্মতারিখ গরমিল (${mm.profileValue} ≠ ${mm.pdfValue})`
-            : `পাসপোর্ট গরমিল (${mm.profileValue} ≠ ${mm.pdfValue})`,
+        en: mm.reasonEn,
+        bn: mm.reasonBn,
       });
     }
 

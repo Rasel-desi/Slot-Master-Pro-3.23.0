@@ -19,6 +19,11 @@ import type {
 } from '../types';
 import {IVAC_MISSIONS} from '../data/ivacCatalog';
 import {getPdfFile} from './pdfStore';
+import type {
+  PaymentSessionRecoverySnapshot,
+  SlotLockClaim,
+  SlotLockConfig,
+} from './slotLock';
 
 interface ChromeWindowBounds {
   id?: number;
@@ -837,6 +842,156 @@ export function clearExtTabWatchdogEvents(): void {
   sendExtMessage({type: 'WATCHDOG_CLEAR_EVENTS'});
 }
 
+export function setExtSlotLockConfig(config: SlotLockConfig): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  sendExtMessage({type: 'SLOT_LOCK_SET_CONFIG', config});
+}
+
+export async function readExtSlotLockState(): Promise<{
+  config: SlotLockConfig | null;
+  hold: SlotLockClaim | null;
+  recovery: PaymentSessionRecoverySnapshot | null;
+}> {
+  if (!isChromeExtension() || !isExtContextValid()) {
+    return {config: null, hold: null, recovery: null};
+  }
+  const ch = getChrome();
+  if (!ch?.storage?.local?.get) return {config: null, hold: null, recovery: null};
+  try {
+    const res = await ch.storage.local.get([
+      'slotLockConfig',
+      'liveSlotLockHold',
+      'livePaymentRecoverySnapshot',
+    ]);
+    return {
+      config:
+        res?.slotLockConfig && typeof res.slotLockConfig === 'object'
+          ? (res.slotLockConfig as SlotLockConfig)
+          : null,
+      hold:
+        res?.liveSlotLockHold && typeof res.liveSlotLockHold === 'object'
+          ? (res.liveSlotLockHold as SlotLockClaim)
+          : null,
+      recovery:
+        res?.livePaymentRecoverySnapshot && typeof res.livePaymentRecoverySnapshot === 'object'
+          ? (res.livePaymentRecoverySnapshot as PaymentSessionRecoverySnapshot)
+          : null,
+    };
+  } catch {
+    return {config: null, hold: null, recovery: null};
+  }
+}
+
+export async function restoreExtPaymentSessionAndRetry(opts?: {
+  tabId?: number;
+  url?: string;
+  errorCode?: string;
+  manual?: boolean;
+}): Promise<{
+  ok: boolean;
+  restored?: number;
+  total?: number;
+  snapshot?: PaymentSessionRecoverySnapshot;
+  error?: string;
+}> {
+  if (!isChromeExtension() || !isExtContextValid()) {
+    return {ok: false, error: 'extension_required'};
+  }
+  const ch = getChrome();
+  if (!ch?.runtime?.sendMessage) {
+    return {ok: false, error: 'extension_required'};
+  }
+  return new Promise((resolve) => {
+    try {
+      ch.runtime?.sendMessage?.(
+        {
+          type: 'RESTORE_PAYMENT_SESSION_AND_RETRY',
+          tabId: opts?.tabId || 0,
+          url: opts?.url || '',
+          errorCode: opts?.errorCode || 'MANUAL_RETRY',
+          manual: opts?.manual !== false,
+        },
+        (resp?: unknown) => {
+          try {
+            void ch.runtime?.lastError;
+          } catch {
+            // Ignore
+          }
+          const data = resp as
+            | {
+                ok?: boolean;
+                restored?: number;
+                total?: number;
+                snapshot?: PaymentSessionRecoverySnapshot;
+                error?: string;
+              }
+            | undefined;
+          if (data?.ok) {
+            resolve({
+              ok: true,
+              restored: Number(data.restored) || 0,
+              total: Number(data.total) || 0,
+              snapshot: data.snapshot,
+            });
+          } else {
+            resolve({ok: false, error: data?.error || 'restore_failed'});
+          }
+        }
+      );
+    } catch {
+      resolve({ok: false, error: 'restore_failed'});
+    }
+  });
+}
+
+export async function getExtPaymentRecoveryCookies(): Promise<{
+  ok: boolean;
+  count: number;
+  json: string;
+  header: string;
+  paymentUrl: string;
+}> {
+  if (!isChromeExtension() || !isExtContextValid()) {
+    return {ok: false, count: 0, json: '', header: '', paymentUrl: ''};
+  }
+  const ch = getChrome();
+  if (!ch?.runtime?.sendMessage) {
+    return {ok: false, count: 0, json: '', header: '', paymentUrl: ''};
+  }
+  return new Promise((resolve) => {
+    try {
+      ch.runtime?.sendMessage?.({type: 'GET_PAYMENT_RECOVERY_COOKIES'}, (resp?: unknown) => {
+        try {
+          void ch.runtime?.lastError;
+        } catch {
+          // Ignore
+        }
+        const data = resp as
+          | {ok?: boolean; count?: number; json?: string; header?: string; paymentUrl?: string}
+          | undefined;
+        if (data?.ok) {
+          resolve({
+            ok: true,
+            count: Number(data.count) || 0,
+            json: String(data.json || ''),
+            header: String(data.header || ''),
+            paymentUrl: String(data.paymentUrl || ''),
+          });
+        } else {
+          resolve({ok: false, count: 0, json: '', header: '', paymentUrl: ''});
+        }
+      });
+    } catch {
+      resolve({ok: false, count: 0, json: '', header: '', paymentUrl: ''});
+    }
+  });
+}
+
+export function clearExtPaymentRecoverySnapshot(): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  sendExtMessage({type: 'CLEAR_PAYMENT_RECOVERY_SNAPSHOT'});
+}
+
 export function clearExtCaptchaAlert(): void {
   if (!isChromeExtension() || !isExtContextValid()) return;
   const ch = getChrome();
@@ -976,6 +1131,8 @@ export function subscribeExtStorageEvents(handlers: {
   onLivePaymentSlipCaptured?: (slip: LivePaymentSlipCapturedEvent) => void;
   onTabWatchdogState?: (state: TabWatchdogState) => void;
   onTabWatchdogEvents?: (events: TabWatchdogEvent[]) => void;
+  onLiveSlotLockHold?: (hold: SlotLockClaim | null) => void;
+  onLivePaymentRecoverySnapshot?: (snap: PaymentSessionRecoverySnapshot | null) => void;
 }): () => void {
   if (!isChromeExtension() || !isExtContextValid()) return () => {};
   const ch = getChrome();
@@ -1032,6 +1189,20 @@ export function subscribeExtStorageEvents(handlers: {
     if ('tabWatchdogEvents' in changes && handlers.onTabWatchdogEvents) {
       const evts = changes.tabWatchdogEvents?.newValue;
       handlers.onTabWatchdogEvents(Array.isArray(evts) ? (evts as TabWatchdogEvent[]) : []);
+    }
+    if ('liveSlotLockHold' in changes && handlers.onLiveSlotLockHold) {
+      const holdVal = changes.liveSlotLockHold?.newValue;
+      handlers.onLiveSlotLockHold(
+        holdVal && typeof holdVal === 'object' ? (holdVal as SlotLockClaim) : null
+      );
+    }
+    if ('livePaymentRecoverySnapshot' in changes && handlers.onLivePaymentRecoverySnapshot) {
+      const snapVal = changes.livePaymentRecoverySnapshot?.newValue;
+      handlers.onLivePaymentRecoverySnapshot(
+        snapVal && typeof snapVal === 'object'
+          ? (snapVal as PaymentSessionRecoverySnapshot)
+          : null
+      );
     }
   };
 

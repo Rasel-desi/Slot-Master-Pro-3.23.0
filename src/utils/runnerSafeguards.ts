@@ -231,9 +231,12 @@ export function evaluateStrictPreUploadIdentity(
 
     // 2. Passport strict validation & cross-checks
     const notePassMatch = (profile.portalUserNote || '').match(
-      /passport\s*[:#\-]?\s*([A-Za-z0-9\- ]{4,24})/i
+      /passport(?:\s*(?:no\.?|number|#))?\s*[:#\-]\s*([A-Za-z0-9\-]{6,15})\b/i
+    ) || (profile.portalUserNote || '').match(
+      /\bpassport\s+([A-Za-z]{1,3}\d{6,9})\b/i
     );
-    const notePassport = notePassMatch ? normalizePassportCode(notePassMatch[1]) : '';
+    const rawNotePassport = notePassMatch ? normalizePassportCode(notePassMatch[1]) : '';
+    const notePassport = isValidPassportFormat(rawNotePassport) ? rawNotePassport : '';
 
     if (mainPassport && !isValidPassportFormat(mainPassport)) {
       blockers.push({
@@ -250,7 +253,7 @@ export function evaluateStrictPreUploadIdentity(
         profileValue: notePassport,
         pdfValue: mainPassport,
         reasonEn: `Passport mismatch: Profile note has ${notePassport} vs PDF #1 has ${mainPassport}.`,
-        reasonBn: `পাসপোর্ট গরমিল: প্রোফাইলে ${notePassport} কিন্তু PDF #1-এ ${mainPassport}।`,
+        reasonBn: `পাসপোর্ট গরমিল: প্রোফাইলের নোটে ${notePassport} কিন্তু PDF #1-এ ${mainPassport}।`,
         canAutoSyncFromPdf: true,
       });
     }
