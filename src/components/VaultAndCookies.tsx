@@ -11,11 +11,12 @@ import {
   Loader2,
   Lock,
   Plus,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
   Unlock,
 } from 'lucide-react';
-import {useState} from 'react';
+import {useEffect, useState} from 'react';
 import {COPY} from '../data/i18n';
 import {PAYMENT_PROVIDERS} from '../data/ivacCatalog';
 import type {Language, PaymentProvider, ProfileSettings, VaultCredential} from '../types';
@@ -49,6 +50,8 @@ interface VaultAndCookiesProps {
   onDeleteCredential: (id: string) => Promise<void>;
   onUpdateProfile: (profile: ProfileSettings) => void;
   vaultCloudSync?: VaultCloudSyncStatus;
+  juniorStaffMode?: boolean;
+  onToggleJuniorStaffMode?: () => void;
 }
 
 export function VaultAndCookies({
@@ -66,6 +69,8 @@ export function VaultAndCookies({
   onDeleteCredential,
   onUpdateProfile,
   vaultCloudSync,
+  juniorStaffMode = false,
+  onToggleJuniorStaffMode,
 }: VaultAndCookiesProps) {
   const t = COPY[lang];
   const [passphrase, setPassphrase] = useState('');
@@ -81,6 +86,12 @@ export function VaultAndCookies({
   const [cardCvv, setCardCvv] = useState('');
   const [credError, setCredError] = useState<string | null>(null);
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (juniorStaffMode) {
+      setRevealedIds({});
+    }
+  }, [juniorStaffMode]);
 
   const handleVaultSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -225,17 +236,57 @@ export function VaultAndCookies({
               {t.vaultSubtitle}
             </p>
           </div>
-          {vaultUnlocked && (
-            <button
-              type="button"
-              onClick={onLockVault}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
-            >
-              <Lock className="h-3.5 w-3.5" />
-              <span>{t.vaultLock}</span>
-            </button>
-          )}
+          <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
+            {onToggleJuniorStaffMode && (
+              <button
+                type="button"
+                onClick={onToggleJuniorStaffMode}
+                title={
+                  lang === 'en'
+                    ? 'Hide all PINs, CVVs & full card/account numbers for junior operators'
+                    : 'জুনিয়র অপারেটরদের জন্য সব পিন, CVV ও কার্ড নম্বর লুকিয়ে রাখুন'
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                  juniorStaffMode
+                    ? 'border-amber-500 bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                    : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <ShieldAlert className={`h-3.5 w-3.5 ${juniorStaffMode ? 'text-amber-600 dark:text-amber-300' : 'text-slate-500'}`} />
+                <span>
+                  {juniorStaffMode
+                    ? lang === 'en'
+                      ? 'Junior Mode: PINs Hidden'
+                      : 'জুনিয়র মোড: পিন লুকানো'
+                    : lang === 'en'
+                    ? 'Junior Staff Mode'
+                    : 'জুনিয়র স্টাফ মোড'}
+                </span>
+              </button>
+            )}
+            {vaultUnlocked && (
+              <button
+                type="button"
+                onClick={onLockVault}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+              >
+                <Lock className="h-3.5 w-3.5" />
+                <span>{t.vaultLock}</span>
+              </button>
+            )}
+          </div>
         </div>
+
+        {juniorStaffMode && (
+          <div className="rounded-lg border border-amber-500/45 bg-amber-500/12 px-3.5 py-2.5 flex items-center gap-2 text-xs text-amber-900 dark:text-amber-100">
+            <ShieldAlert className="h-4 w-4 text-amber-600 dark:text-amber-300 shrink-0" />
+            <span>
+              {lang === 'en'
+                ? 'Junior Staff Mode is active — PINs, CVVs, card dates, and full account numbers stay masked. Accounts can still be linked for autofill.'
+                : 'জুনিয়র স্টাফ মোড চালু আছে — পিন, CVV, কার্ডের তারিখ ও পূর্ণ নম্বর লুকানো থাকবে, তবে অটো-ফিলের জন্য অ্যাকাউন্ট লিংক করা যাবে।'}
+            </span>
+          </div>
+        )}
 
         {/* End-to-End Passphrase-Encrypted Multi-PC Cloud Vault Sync */}
         {vaultCloudSync && (
@@ -639,7 +690,7 @@ export function VaultAndCookies({
                 </p>
               ) : (
                 vaultCredentials.map((cred) => {
-                  const revealed = Boolean(revealedIds[cred.id]);
+                  const revealed = !juniorStaffMode && Boolean(revealedIds[cred.id]);
                   const linked = activeProfile.vaultCredentialId === cred.id;
                   const meta = PAYMENT_PROVIDERS.find((p) => p.id === cred.provider);
                   const isCard = cred.provider === 'card';
@@ -710,11 +761,21 @@ export function VaultAndCookies({
                         </button>
                         <button
                           type="button"
-                          onClick={() =>
-                            setRevealedIds((prev) => ({...prev, [cred.id]: !prev[cred.id]}))
+                          disabled={juniorStaffMode}
+                          onClick={() => {
+                            if (juniorStaffMode) return;
+                            setRevealedIds((prev) => ({...prev, [cred.id]: !prev[cred.id]}));
+                          }}
+                          className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                          title={
+                            juniorStaffMode
+                              ? lang === 'en'
+                                ? 'Disabled in Junior Staff Mode'
+                                : 'জুনিয়র স্টাফ মোডে বন্ধ'
+                              : revealed
+                              ? 'Hide'
+                              : 'Show'
                           }
-                          className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
-                          title={revealed ? 'Hide' : 'Show'}
                         >
                           {revealed ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                         </button>

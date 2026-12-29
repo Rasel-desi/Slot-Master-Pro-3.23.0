@@ -75,6 +75,29 @@
     padding-top: 0.75rem;
   }
 
+  html.ext-popup-mode section {
+    padding: 0.75rem;
+  }
+
+  html.ext-popup-mode .overflow-x-auto {
+    -webkit-overflow-scrolling: touch;
+  }
+
+  @media (max-width: 640px) {
+    html:not(.ext-popup-mode) main {
+      padding-left: 0.75rem;
+      padding-right: 0.75rem;
+    }
+
+    html:not(.ext-popup-mode) table {
+      font-size: 11px;
+    }
+
+    html:not(.ext-popup-mode) [role="dialog"] {
+      max-width: calc(100vw - 1rem);
+    }
+  }
+
   /* Zero movement on hover/focus inside Chrome Extension so typing never jiggles */
   html.ext-mode .profile-card-elevate,
   html.ext-mode .profile-card-elevate:hover,
@@ -640,6 +663,135 @@
   background: linear-gradient(90deg, #059669, #0891b2);
 }
 
+/* Live Slot Detection Banner: smooth pulsing glows, sheen sweep, and audio visualizer bars */
+@keyframes slotOpenGlow {
+  0%, 100% {
+    box-shadow:
+      0 0 0 1px rgba(16, 185, 129, 0.35),
+      0 6px 22px -6px rgba(16, 185, 129, 0.32),
+      0 0 18px -4px rgba(20, 184, 166, 0.25);
+  }
+  50% {
+    box-shadow:
+      0 0 0 3px rgba(16, 185, 129, 0.26),
+      0 10px 32px -4px rgba(16, 185, 129, 0.48),
+      0 0 34px 2px rgba(45, 212, 191, 0.42);
+  }
+}
+
+@keyframes slotCapturedGlow {
+  0%, 100% {
+    box-shadow:
+      0 0 0 1px rgba(245, 158, 11, 0.42),
+      0 6px 22px -6px rgba(245, 158, 11, 0.34),
+      0 0 18px -4px rgba(251, 191, 36, 0.26);
+  }
+  50% {
+    box-shadow:
+      0 0 0 3px rgba(251, 191, 36, 0.3),
+      0 10px 32px -4px rgba(245, 158, 11, 0.52),
+      0 0 34px 2px rgba(251, 191, 36, 0.4);
+  }
+}
+
+@keyframes slotSirenGlow {
+  0%, 100% {
+    box-shadow:
+      0 0 0 2px rgba(244, 63, 94, 0.48),
+      0 6px 24px -4px rgba(244, 63, 94, 0.45),
+      0 0 24px 0 rgba(251, 146, 60, 0.3);
+  }
+  50% {
+    box-shadow:
+      0 0 0 4px rgba(244, 63, 94, 0.32),
+      0 10px 36px -2px rgba(244, 63, 94, 0.65),
+      0 0 42px 4px rgba(251, 146, 60, 0.48);
+  }
+}
+
+@keyframes slotGlowSweep {
+  0% {
+    transform: translateX(-120%) skewX(-18deg);
+  }
+  100% {
+    transform: translateX(240%) skewX(-18deg);
+  }
+}
+
+@keyframes eqBarBounce {
+  0%, 100% {
+    transform: scaleY(0.24);
+    opacity: 0.72;
+  }
+  25% {
+    transform: scaleY(0.95);
+    opacity: 1;
+  }
+  50% {
+    transform: scaleY(0.45);
+    opacity: 0.85;
+  }
+  75% {
+    transform: scaleY(0.82);
+    opacity: 0.96;
+  }
+}
+
+.slot-open-banner-glow {
+  animation: slotOpenGlow 2.1s ease-in-out infinite;
+}
+
+.slot-captured-banner-glow {
+  animation: slotCapturedGlow 1.65s ease-in-out infinite;
+}
+
+.slot-siren-banner-glow {
+  animation: slotSirenGlow 0.95s ease-in-out infinite;
+}
+
+.slot-glow-sweep {
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.32) 50%,
+    transparent 100%
+  );
+  animation: slotGlowSweep 3.8s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.dark .slot-glow-sweep {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(110, 231, 183, 0.14) 50%,
+    transparent 100%
+  );
+}
+
+.slot-eq-bar {
+  transform-origin: bottom center;
+  animation: eqBarBounce var(--eq-dur, 0.85s) ease-in-out infinite;
+  animation-delay: var(--eq-delay, 0s);
+  will-change: transform, opacity;
+}
+
+.slot-eq-bar-siren {
+  transform-origin: bottom center;
+  animation: eqBarBounce var(--eq-dur, 0.48s) ease-in-out infinite;
+  animation-delay: var(--eq-delay, 0s);
+  will-change: transform, opacity;
+}
+
+.slot-eq-bar-muted {
+  transform-origin: bottom center;
+  transform: scaleY(0.2);
+  opacity: 0.4;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .segment-active,
   .runner-pulse-login,
@@ -653,9 +805,19 @@
   .nav-item-animated::before,
   .ctrl-btn-spin::before,
   .slot-success-ring-green,
-  .slot-success-ring-amber {
+  .slot-success-ring-amber,
+  .slot-open-banner-glow,
+  .slot-captured-banner-glow,
+  .slot-siren-banner-glow,
+  .slot-glow-sweep,
+  .slot-eq-bar,
+  .slot-eq-bar-siren {
     animation: none;
     opacity: 1;
+  }
+
+  .slot-glow-sweep {
+    display: none;
   }
 
   .nav-item-animated::before {

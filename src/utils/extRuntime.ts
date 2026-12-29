@@ -13,6 +13,9 @@ import type {
   LiveSessionLogoutAlert,
   LiveTabStageInfo,
   ProfileSettings,
+  TabWatchdogConfig,
+  TabWatchdogEvent,
+  TabWatchdogState,
 } from '../types';
 import {IVAC_MISSIONS} from '../data/ivacCatalog';
 import {getPdfFile} from './pdfStore';
@@ -411,39 +414,78 @@ export async function syncExtProfilePdfs(
   }
 }
 
+function isDemoProfileRecord(p: ProfileSettings | Record<string, unknown> | null | undefined): boolean {
+  if (!p || typeof p !== 'object') return true;
+  const rec = p as Record<string, unknown>;
+  if (rec.isDemo === true) return true;
+  const id = String(rec.id || '').trim().toLowerCase();
+  if (id === 'profile-demo-sandbox' || id.startsWith('demo-')) return true;
+  const email = String(rec.email || '').trim().toLowerCase();
+  if (email === 'demo.test@slotmaster.local' || email.endsWith('@example.com')) return true;
+  const phoneDigits = String(rec.phone || '').replace(/\D/g, '');
+  if (phoneDigits.length >= 10 && phoneDigits.slice(-10) === '1700000000') return true;
+  const label = String(rec.label || '').trim().toLowerCase();
+  if (/demo\s*test\s*profile|demo\s*sandbox/.test(label)) return true;
+  return false;
+}
+
 export function syncExtActiveProfile(
   profile: ProfileSettings,
   allProfiles?: ProfileSettings[]
 ): void {
   if (!isChromeExtension() || !isExtContextValid()) return;
+  const isTargetDemo = isDemoProfileRecord(profile);
+  const realAllProfiles = allProfiles
+    ? allProfiles.filter((p) => !isDemoProfileRecord(p))
+    : undefined;
+  const realPayloads = realAllProfiles ? realAllProfiles.map(buildExtProfilePayload) : undefined;
   const payload = buildExtProfilePayload(profile);
   const allPairingCodes = Array.from(
     new Set(
       [
-        profile.androidPairingCode,
-        ...(allProfiles || []).map((p) => p.androidPairingCode),
+        ...(isTargetDemo ? [] : [profile.androidPairingCode]),
+        ...(realAllProfiles || []).map((p) => p.androidPairingCode),
       ]
         .map((c) => String(c || '').trim().toUpperCase())
         .filter(Boolean)
     )
   );
+  const fallbackReal = isTargetDemo && realAllProfiles && realAllProfiles.length > 0
+    ? realAllProfiles[0]
+    : null;
+  const effectiveActive = fallbackReal || (isTargetDemo ? null : profile);
+  const effectivePayload = effectiveActive ? buildExtProfilePayload(effectiveActive) : null;
   const ch = getChrome();
   try {
     ch?.storage?.local?.set?.({
-      activeProfileId: profile.id,
-      activeProfile: payload,
-      pairingCode: (profile.androidPairingCode || '').trim().toUpperCase(),
+      ...(effectiveActive && effectivePayload
+        ? {
+            activeProfileId: effectiveActive.id,
+            activeProfile: effectivePayload,
+            pairingCode: (effectiveActive.androidPairingCode || '').trim().toUpperCase(),
+          }
+        : {}),
       allPairingCodes,
       relayBaseUrl: getPublicOrigin(),
       autoFillOnLoad: true,
       autoAdvanceSteps: true,
-      ...(allProfiles ? {profiles: allProfiles.map(buildExtProfilePayload)} : {}),
+      ...(realPayloads
+        ? {
+            profiles: realPayloads,
+            savedProfiles: realPayloads,
+          }
+        : {}),
     });
   } catch {
     // Ignore invalidated context
   }
-  sendExtMessage({type: 'SYNC_PROFILE_TO_TABS', profile: payload});
-  void syncExtProfilePdfs(profile, allProfiles);
+  if (effectivePayload) {
+    sendExtMessage({type: 'SYNC_PROFILE_TO_TABS', profile: effectivePayload});
+    void syncExtProfilePdfs(effectiveActive as ProfileSettings, realAllProfiles);
+  } else if (!isTargetDemo) {
+    sendExtMessage({type: 'SYNC_PROFILE_TO_TABS', profile: payload});
+    void syncExtProfilePdfs(profile, realAllProfiles);
+  }
 }
 
 export function syncExtensionAudioPrefs(enabled: boolean, volume: number): void {
@@ -727,6 +769,74 @@ export function focusExtTab(tabId: number): void {
   sendExtMessage({type: 'FOCUS_TAB', tabId});
 }
 
+export function reloadExtTab(tabId: number): boolean {
+  if (!isChromeExtension() || !isExtContextValid() || !Number.isFinite(tabId) || tabId <= 0) {
+    return false;
+  }
+  sendExtMessage({type: 'WATCHDOG_RELOAD_TAB', tabId});
+  const ch = getChrome() as unknown as {
+    tabs?: {reload?: (id: number, props?: {bypassCache?: boolean}) => void};
+  };
+  try {
+    if (typeof ch?.tabs?.reload === 'function') {
+      ch.tabs.reload(tabId, {bypassCache: true});
+      return true;
+    }
+  } catch {
+    // Fallback to focusing tab
+  }
+  return true;
+}
+
+export async function readExtTabWatchdogData(): Promise<{
+  config: TabWatchdogConfig | null;
+  state: TabWatchdogState | null;
+  events: TabWatchdogEvent[];
+}> {
+  if (!isChromeExtension() || !isExtContextValid()) {
+    return {config: null, state: null, events: []};
+  }
+  const ch = getChrome();
+  if (!ch?.storage?.local?.get) return {config: null, state: null, events: []};
+  try {
+    const res = await ch.storage.local.get([
+      'tabWatchdogConfig',
+      'tabWatchdogState',
+      'tabWatchdogEvents',
+    ]);
+    return {
+      config:
+        res?.tabWatchdogConfig && typeof res.tabWatchdogConfig === 'object'
+          ? (res.tabWatchdogConfig as TabWatchdogConfig)
+          : null,
+      state:
+        res?.tabWatchdogState && typeof res.tabWatchdogState === 'object'
+          ? (res.tabWatchdogState as TabWatchdogState)
+          : null,
+      events: Array.isArray(res?.tabWatchdogEvents)
+        ? (res.tabWatchdogEvents as TabWatchdogEvent[])
+        : [],
+    };
+  } catch {
+    return {config: null, state: null, events: []};
+  }
+}
+
+export function setExtTabWatchdogConfig(config: TabWatchdogConfig): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  sendExtMessage({type: 'WATCHDOG_SET_CONFIG', config});
+}
+
+export function runExtTabWatchdogNow(): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  sendExtMessage({type: 'WATCHDOG_RUN_NOW'});
+}
+
+export function clearExtTabWatchdogEvents(): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  sendExtMessage({type: 'WATCHDOG_CLEAR_EVENTS'});
+}
+
 export function clearExtCaptchaAlert(): void {
   if (!isChromeExtension() || !isExtContextValid()) return;
   const ch = getChrome();
@@ -864,6 +974,8 @@ export function subscribeExtStorageEvents(handlers: {
   onLiveSessionLogoutAlert?: (alert: LiveSessionLogoutAlert) => void;
   onLivePaymentLinkAlert?: (alert: LivePaymentLinkAlert) => void;
   onLivePaymentSlipCaptured?: (slip: LivePaymentSlipCapturedEvent) => void;
+  onTabWatchdogState?: (state: TabWatchdogState) => void;
+  onTabWatchdogEvents?: (events: TabWatchdogEvent[]) => void;
 }): () => void {
   if (!isChromeExtension() || !isExtContextValid()) return () => {};
   const ch = getChrome();
@@ -912,6 +1024,14 @@ export function subscribeExtStorageEvents(handlers: {
     const paySlipVal = changes.livePaymentSlipEvent?.newValue as LivePaymentSlipCapturedEvent | undefined;
     if (paySlipVal && typeof paySlipVal === 'object' && paySlipVal.id && handlers.onLivePaymentSlipCaptured) {
       handlers.onLivePaymentSlipCaptured(paySlipVal);
+    }
+    const wdStateVal = changes.tabWatchdogState?.newValue as TabWatchdogState | undefined;
+    if (wdStateVal && typeof wdStateVal === 'object' && handlers.onTabWatchdogState) {
+      handlers.onTabWatchdogState(wdStateVal);
+    }
+    if ('tabWatchdogEvents' in changes && handlers.onTabWatchdogEvents) {
+      const evts = changes.tabWatchdogEvents?.newValue;
+      handlers.onTabWatchdogEvents(Array.isArray(evts) ? (evts as TabWatchdogEvent[]) : []);
     }
   };
 
@@ -1118,11 +1238,8 @@ export async function seedExtensionPresetsOnce(): Promise<void> {
             const seeded = await profRes.json();
             if (Array.isArray(seeded) && seeded.length > 0) {
               const cleaned = seeded.filter((p: Record<string, unknown>) => {
-                if (!p || p.isDemo || p.id === 'profile-demo-sandbox') return false;
+                if (isDemoProfileRecord(p)) return false;
                 const email = String(p.email || '').trim().toLowerCase();
-                if (email.endsWith('@example.com') || email === 'demo.test@slotmaster.local') {
-                  return false;
-                }
                 const hasRealData = Boolean(
                   String(p.applicantName || '').trim() ||
                     String(p.phone || '').trim() ||

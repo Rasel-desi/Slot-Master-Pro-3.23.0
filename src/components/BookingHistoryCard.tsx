@@ -8,6 +8,7 @@ import {
   Download,
   FileSpreadsheet,
   MessageCircle,
+  MessageSquareText,
   Pencil,
   Printer,
   ReceiptText,
@@ -15,6 +16,11 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {Language, PaymentSlipRecord} from '../types';
+import {
+  buildClientSmsSlip,
+  buildClientWhatsAppSlip,
+  buildClientWhatsAppUrl,
+} from '../utils/slipTemplates';
 
 export interface BookingHistoryCardProps {
   lang: Language;
@@ -264,6 +270,203 @@ export function printBookingReceiptIframe(record: PaymentSlipRecord, lang: Langu
   }
 }
 
+/**
+ * Prints a compact one-page A4 landscape Daily Booking Manifest table of confirmed appointments
+ * using a hidden sandbox-safe iframe (no window.open / window.alert).
+ */
+export function printDailyManifestIframe(
+  list: PaymentSlipRecord[],
+  lang: Language,
+  scopeLabel: string
+): boolean {
+  if (typeof document === 'undefined' || list.length === 0) return false;
+  const generatedAt = new Date().toLocaleString(lang === 'bn' ? 'bn-BD' : 'en-GB');
+  let sumFee = 0;
+  let sumPaid = 0;
+
+  const rowsHtml = list
+    .map((r, i) => {
+      const fee = Math.max(0, Number(r.serviceFeeBdt) || 0);
+      const paid = Math.max(0, Number(r.paidAmountBdt) || 0);
+      const due = Math.max(0, fee - paid);
+      sumFee += fee;
+      sumPaid += paid;
+      return `<tr>
+        <td class="num">${i + 1}</td>
+        <td><strong>${escapeHtml(r.applicantName)}</strong></td>
+        <td class="mono">${escapeHtml(r.bgdrNo || '—')}</td>
+        <td class="mono">${escapeHtml(r.passportNo || '—')}</td>
+        <td>${escapeHtml(r.centerName)}</td>
+        <td class="mono">${escapeHtml(r.date)}<br/><span class="muted">${escapeHtml(r.timeSlot)}</span></td>
+        <td class="mono">${escapeHtml(r.refId)}</td>
+        <td>${escapeHtml(r.paymentProvider.toUpperCase())}</td>
+        <td>${escapeHtml(r.operatorName || '—')}</td>
+        <td class="num">${fee.toLocaleString()}</td>
+        <td class="num">${paid.toLocaleString()}</td>
+        <td class="num ${due > 0 ? 'due' : ''}">${due.toLocaleString()}</td>
+      </tr>`;
+    })
+    .join('');
+
+  const sumDue = Math.max(0, sumFee - sumPaid);
+
+  const html = `<!DOCTYPE html>
+<html lang="${lang === 'bn' ? 'bn' : 'en'}">
+<head>
+  <meta charset="UTF-8" />
+  <title>Daily Booking Manifest - ${escapeHtml(scopeLabel)}</title>
+  <style>
+    @page { size: A4 landscape; margin: 12mm; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      color: #0f172a;
+      background: #fff;
+      margin: 0;
+      padding: 0;
+      font-size: 11px;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      border-bottom: 2px solid #0f172a;
+      padding-bottom: 8px;
+      margin-bottom: 10px;
+    }
+    .header h1 { margin: 0; font-size: 17px; }
+    .header p { margin: 2px 0 0; font-size: 11px; color: #475569; }
+    .meta { text-align: right; font-size: 11px; color: #334155; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 5px 6px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: #0f172a;
+      color: #ffffff;
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.2px;
+      white-space: nowrap;
+    }
+    tr:nth-child(even) td { background: #f8fafc; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; }
+    .muted { color: #64748b; font-size: 9.5px; }
+    .num { text-align: right; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }
+    .due { color: #b45309; font-weight: 700; }
+    tfoot td {
+      background: #ecfdf5 !important;
+      color: #064e3b;
+      font-weight: 800;
+      border-top: 2px solid #059669;
+    }
+    .sign-row {
+      margin-top: 18px;
+      display: flex;
+      justify-content: space-between;
+      font-size: 10.5px;
+      color: #475569;
+    }
+    .sign-box { border-top: 1px solid #94a3b8; padding-top: 4px; width: 180px; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <h1>${lang === 'bn' ? 'দৈনিক কনফার্মড বুকিং ম্যানিফেস্ট' : 'Daily Confirmed Booking Manifest'}</h1>
+      <p>Slot Master Pro · ${escapeHtml(scopeLabel)}</p>
+    </div>
+    <div class="meta">
+      <div><strong>${lang === 'bn' ? 'মোট স্লট:' : 'Total Slots:'}</strong> ${list.length}</div>
+      <div>${lang === 'bn' ? 'প্রিন্ট সময়:' : 'Printed:'} ${escapeHtml(generatedAt)}</div>
+    </div>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th>#</th>
+        <th>${lang === 'bn' ? 'আবেদনকারী' : 'Applicant'}</th>
+        <th>BGDR</th>
+        <th>${lang === 'bn' ? 'পাসপোর্ট' : 'Passport'}</th>
+        <th>${lang === 'bn' ? 'সেন্টার' : 'Center'}</th>
+        <th>${lang === 'bn' ? 'তারিখ ও স্লট' : 'Date / Slot'}</th>
+        <th>${lang === 'bn' ? 'রেফ আইডি' : 'Ref ID'}</th>
+        <th>${lang === 'bn' ? 'পেমেন্ট' : 'Pay'}</th>
+        <th>${lang === 'bn' ? 'অপারেটর' : 'Operator'}</th>
+        <th class="num">${lang === 'bn' ? 'ফি (৳)' : 'Fee (৳)'}</th>
+        <th class="num">${lang === 'bn' ? 'আদায় (৳)' : 'Paid (৳)'}</th>
+        <th class="num">${lang === 'bn' ? 'বাকি (৳)' : 'Due (৳)'}</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${rowsHtml}
+    </tbody>
+    <tfoot>
+      <tr>
+        <td colspan="9">${lang === 'bn' ? `সর্বমোট (${list.length}টি কনফার্ম বুকিং)` : `TOTAL (${list.length} confirmed booking${list.length === 1 ? '' : 's'})`}</td>
+        <td class="num">${sumFee.toLocaleString()}</td>
+        <td class="num">${sumPaid.toLocaleString()}</td>
+        <td class="num">${sumDue.toLocaleString()}</td>
+      </tr>
+    </tfoot>
+  </table>
+  <div class="sign-row">
+    <div class="sign-box">${lang === 'bn' ? 'অপারেটর স্বাক্ষর' : 'Operator Signature'}</div>
+    <div class="sign-box">${lang === 'bn' ? 'এজেন্সি সুপারভাইজার' : 'Agency Supervisor'}</div>
+  </div>
+</body>
+</html>`;
+
+  try {
+    const iframe = document.createElement('iframe');
+    iframe.setAttribute('aria-hidden', 'true');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    iframe.style.opacity = '0';
+    document.body.appendChild(iframe);
+
+    const cleanup = () => {
+      window.setTimeout(() => {
+        if (iframe.parentNode) {
+          iframe.parentNode.removeChild(iframe);
+        }
+      }, 1200);
+    };
+
+    const doc = iframe.contentDocument || iframe.contentWindow?.document;
+    if (!doc || !iframe.contentWindow) {
+      cleanup();
+      return false;
+    }
+
+    doc.open();
+    doc.write(html);
+    doc.close();
+
+    window.setTimeout(() => {
+      try {
+        iframe.contentWindow?.focus();
+        iframe.contentWindow?.print();
+      } catch {
+        // Ignore browser print cancellation
+      } finally {
+        cleanup();
+      }
+    }, 150);
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function BookingHistoryCard({
   lang,
   records,
@@ -277,6 +480,7 @@ export function BookingHistoryCard({
   const [dateRange, setDateRange] = useState<'all' | 'today' | '7d' | 'month'>('all');
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [copiedWaRef, setCopiedWaRef] = useState<string | null>(null);
+  const [copiedSmsRef, setCopiedSmsRef] = useState<string | null>(null);
   const [editingBillingRef, setEditingBillingRef] = useState<string | null>(null);
   const [draftFee, setDraftFee] = useState<string>('');
   const [draftPaid, setDraftPaid] = useState<string>('');
@@ -340,51 +544,9 @@ export function BookingHistoryCard({
     };
   }, [filtered, records, query, dateRange]);
 
-  const buildWhatsAppReceiptText = (rec: PaymentSlipRecord): string => {
-    const fee = Math.max(0, Number(rec.serviceFeeBdt) || 0);
-    const paid = Math.max(0, Number(rec.paidAmountBdt) || 0);
-    const due = Math.max(0, fee - paid);
-    const lines =
-      lang === 'bn'
-        ? [
-            'আসসালামু আলাইকুম,',
-            'আপনার ভারতীয় ভিসা (IVAC) অ্যাপয়েন্টমেন্ট সফলভাবে কনফার্ম হয়েছে।',
-            '',
-            `আবেদনকারী: ${rec.applicantName}`,
-            rec.bgdrNo ? `BGDR / Webfile: ${rec.bgdrNo}` : '',
-            rec.passportNo ? `পাসপোর্ট: ${rec.passportNo}` : '',
-            `সেন্টার: ${rec.centerName} (${rec.missionName})`,
-            `ভিসা ক্যাটাগরি: ${rec.visaCategory}`,
-            `তারিখ ও সময়: ${rec.date} · ${rec.timeSlot}`,
-            `রেফারেন্স: ${rec.refId}`,
-            fee > 0 ? `মোট ফি: ৳${fee} | জমা: ৳${paid} | বাকি: ৳${due}` : '',
-          ]
-        : [
-            'Hello,',
-            'Your Indian Visa (IVAC) appointment has been confirmed.',
-            '',
-            `Applicant: ${rec.applicantName}`,
-            rec.bgdrNo ? `BGDR / Webfile: ${rec.bgdrNo}` : '',
-            rec.passportNo ? `Passport: ${rec.passportNo}` : '',
-            `Center: ${rec.centerName} (${rec.missionName})`,
-            `Visa Category: ${rec.visaCategory}`,
-            `Slot Date & Time: ${rec.date} · ${rec.timeSlot}`,
-            `Ref ID: ${rec.refId}`,
-            fee > 0 ? `Service Fee: ৳${fee} | Paid: ৳${paid} | Due: ৳${due}` : '',
-          ];
-    return lines.filter(Boolean).join('\n');
-  };
-
-  const buildWhatsAppUrl = (rec: PaymentSlipRecord): string => {
-    const digits = (rec.mobileNo || '').replace(/[^\d]/g, '');
-    const intl = digits.startsWith('88') ? digits : digits.length >= 10 ? `88${digits}` : '';
-    const encoded = encodeURIComponent(buildWhatsAppReceiptText(rec));
-    return intl ? `https://wa.me/${intl}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
-  };
-
   const handleCopyWhatsAppReceipt = async (rec: PaymentSlipRecord) => {
     try {
-      await navigator.clipboard.writeText(buildWhatsAppReceiptText(rec));
+      await navigator.clipboard.writeText(buildClientWhatsAppSlip(rec, lang));
       setCopiedWaRef(rec.refId);
       window.setTimeout(
         () => setCopiedWaRef((prev) => (prev === rec.refId ? null : prev)),
@@ -394,6 +556,24 @@ export function BookingHistoryCard({
         'success',
         `Copied WhatsApp receipt message for ${rec.applicantName}.`,
         `${rec.applicantName}-এর হোয়াটসঅ্যাপ রিসিট মেসেজ কপি হয়েছে।`
+      );
+    } catch {
+      // Ignore clipboard denial
+    }
+  };
+
+  const handleCopySmsReceipt = async (rec: PaymentSlipRecord) => {
+    try {
+      await navigator.clipboard.writeText(buildClientSmsSlip(rec, lang));
+      setCopiedSmsRef(rec.refId);
+      window.setTimeout(
+        () => setCopiedSmsRef((prev) => (prev === rec.refId ? null : prev)),
+        1800
+      );
+      onLog?.(
+        'success',
+        `Copied SMS confirmation template for ${rec.applicantName}.`,
+        `${rec.applicantName}-এর SMS কনফার্মেশন মেসেজ কপি হয়েছে।`
       );
     } catch {
       // Ignore clipboard denial
@@ -413,6 +593,41 @@ export function BookingHistoryCard({
         'warn',
         'Could not launch print preview in this browser.',
         'এই ব্রাউজারে প্রিন্ট প্রিভিউ খোলা যায়নি।'
+      );
+    }
+  };
+
+  const handlePrintManifest = () => {
+    const exportList = filtered.length > 0 ? filtered : records;
+    if (exportList.length === 0) return;
+    const scopeLabel =
+      dateRange === 'today'
+        ? lang === 'en'
+          ? `Today (${new Date().toISOString().slice(0, 10)})`
+          : `আজ (${new Date().toISOString().slice(0, 10)})`
+        : dateRange === '7d'
+        ? lang === 'en'
+          ? 'Last 7 Days'
+          : 'গত ৭ দিন'
+        : dateRange === 'month'
+        ? lang === 'en'
+          ? 'This Month'
+          : 'এই মাস'
+        : lang === 'en'
+        ? 'All Records'
+        : 'সব রেকর্ড';
+    const ok = printDailyManifestIframe(exportList, lang, scopeLabel);
+    if (ok) {
+      onLog?.(
+        'success',
+        `Opened one-page printable manifest for ${exportList.length} booking(s).`,
+        `${exportList.length}টি বুকিংয়ের ১-পেজ প্রিন্ট ম্যানিফেস্ট খোলা হয়েছে।`
+      );
+    } else {
+      onLog?.(
+        'warn',
+        'Could not launch manifest print preview.',
+        'ম্যানিফেস্ট প্রিন্ট প্রিভিউ খোলা যায়নি।'
       );
     }
   };
@@ -609,6 +824,19 @@ tr:nth-child(even) td { background: #f8fafc; }
         <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
           {records.length > 0 && (
             <>
+              <button
+                type="button"
+                onClick={handlePrintManifest}
+                title={
+                  lang === 'en'
+                    ? 'Print one-page daily booking manifest (A4 Landscape)'
+                    : '১-পেজ দৈনিক কনফার্মড বুকিং ম্যানিফেস্ট প্রিন্ট করুন (A4 Landscape)'
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/45 bg-cyan-500/12 hover:bg-cyan-500/20 px-2.5 py-1.5 text-[11px] font-bold text-cyan-800 dark:text-cyan-300 cursor-pointer whitespace-nowrap"
+              >
+                <Printer className="h-3.5 w-3.5" />
+                <span>{lang === 'en' ? 'Manifest' : 'ম্যানিফেস্ট'}</span>
+              </button>
               <button
                 type="button"
                 onClick={handleExportExcel}
@@ -891,7 +1119,7 @@ tr:nth-child(even) td { background: #f8fafc; }
                       </span>
                       <div className="flex items-center gap-1.5 shrink-0">
                         <a
-                          href={buildWhatsAppUrl(rec)}
+                          href={buildClientWhatsAppUrl(rec, lang)}
                           target="_blank"
                           rel="noopener noreferrer"
                           title={
@@ -912,13 +1140,31 @@ tr:nth-child(even) td { background: #f8fafc; }
                               ? 'Copy WhatsApp receipt text'
                               : 'হোয়াটসঅ্যাপ রিসিট কপি করুন'
                           }
-                          className="inline-flex items-center justify-center rounded-md border border-slate-300 dark:border-slate-700 p-1 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer"
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 px-1.5 py-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
                         >
                           {copiedWaRef === rec.refId ? (
                             <Check className="h-3 w-3 text-emerald-500" />
                           ) : (
                             <Copy className="h-3 w-3" />
                           )}
+                          <span>{copiedWaRef === rec.refId ? (lang === 'en' ? 'Copied' : 'কপি') : 'WA'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopySmsReceipt(rec)}
+                          title={
+                            lang === 'en'
+                              ? 'Copy concise SMS template'
+                              : 'সংক্ষিপ্ত SMS টেমপ্লেট কপি করুন'
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-1.5 py-1 text-[10px] font-semibold text-sky-700 dark:text-sky-300 cursor-pointer whitespace-nowrap"
+                        >
+                          {copiedSmsRef === rec.refId ? (
+                            <Check className="h-3 w-3 text-emerald-500" />
+                          ) : (
+                            <MessageSquareText className="h-3 w-3" />
+                          )}
+                          <span>{copiedSmsRef === rec.refId ? (lang === 'en' ? 'Copied' : 'কপি') : 'SMS'}</span>
                         </button>
                         <button
                           type="button"

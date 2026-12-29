@@ -31,7 +31,7 @@ import {
   MIN_BACKUP_PASSPHRASE_LENGTH,
   type BackupPayload,
 } from '../utils/backupCrypto';
-import {hasEncryptedVault} from '../utils/cryptoVault';
+import {getRawEncryptedVaultBlob} from '../utils/cryptoVault';
 
 interface EncryptedBackupModalProps {
   open: boolean;
@@ -44,6 +44,16 @@ interface EncryptedBackupModalProps {
   theme: ThemeMode;
   audio: AudioConfig;
   schedule: ScheduleConfig;
+  onRestoreBackup?: (
+    payload: BackupPayload,
+    selection: {
+      restoreProfiles: boolean;
+      replaceExistingProfiles: boolean;
+      restoreVaultBlob: boolean;
+      restoreWebhooks: boolean;
+      restorePreferences: boolean;
+    }
+  ) => void;
   onLog?: (
     level: 'info' | 'success' | 'warn' | 'error',
     messageEn: string,
@@ -62,6 +72,7 @@ export function EncryptedBackupModal({
   theme,
   audio,
   schedule,
+  onRestoreBackup,
   onLog,
 }: EncryptedBackupModalProps) {
   const [mode, setMode] = useState<'export' | 'verify'>('export');
@@ -86,8 +97,15 @@ export function EncryptedBackupModal({
   const [isVerifying, setIsVerifying] = useState(false);
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const [verifiedPayload, setVerifiedPayload] = useState<BackupPayload | null>(null);
+  const [restoreProfiles, setRestoreProfiles] = useState(true);
+  const [replaceExistingProfiles, setReplaceExistingProfiles] = useState(false);
+  const [restoreVaultBlob, setRestoreVaultBlob] = useState(true);
+  const [restoreWebhooks, setRestoreWebhooks] = useState(true);
+  const [restorePreferences, setRestorePreferences] = useState(true);
+  const [confirmingRestore, setConfirmingRestore] = useState(false);
+  const [restoreSuccess, setRestoreSuccess] = useState<string | null>(null);
 
-  const vaultExists = open ? hasEncryptedVault() : false;
+  const vaultExists = open ? Boolean(getRawEncryptedVaultBlob()) : false;
 
   // Wipe sensitive passphrase fields whenever modal closes
   useEffect(() => {
@@ -102,6 +120,9 @@ export function EncryptedBackupModal({
       setVerifyError(null);
       setVerifiedPayload(null);
       setVerifyFile(null);
+      setConfirmingRestore(false);
+      setRestoreSuccess(null);
+      setReplaceExistingProfiles(false);
     }
   }, [open]);
 
@@ -225,6 +246,12 @@ export function EncryptedBackupModal({
       }
       const decrypted = await decryptBackupEnvelope(parsed, verifyPassphrase);
       setVerifiedPayload(decrypted);
+      setRestoreProfiles(Array.isArray(decrypted.profiles) && decrypted.profiles.length > 0);
+      setRestoreVaultBlob(Boolean(decrypted.credentialsMetadata?.encryptedVaultBlob));
+      setRestoreWebhooks(Boolean(decrypted.webhooks));
+      setRestorePreferences(Boolean(decrypted.preferences));
+      setConfirmingRestore(false);
+      setRestoreSuccess(null);
       setVerifyPassphrase('');
     } catch (err) {
       const message =
@@ -706,6 +733,177 @@ export function EncryptedBackupModal({
                       : 'বাদ'}
                   </span>
                 </div>
+
+                {onRestoreBackup && (
+                  <div className="mt-3 pt-3 border-t border-emerald-500/25 space-y-2.5">
+                    <div className="font-bold text-slate-800 dark:text-slate-100">
+                      {lang === 'en'
+                        ? 'Restore Selected Sections'
+                        : 'নির্বাচিত অংশ রিস্টোর করুন'}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
+                      {Array.isArray(verifiedPayload.profiles) &&
+                        verifiedPayload.profiles.length > 0 && (
+                          <label className="inline-flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={restoreProfiles}
+                              onChange={(e) => {
+                                setRestoreProfiles(e.target.checked);
+                                setConfirmingRestore(false);
+                              }}
+                              className="accent-emerald-500"
+                            />
+                            <span>
+                              {lang === 'en'
+                                ? `Profiles (${verifiedPayload.profiles.length})`
+                                : `প্রোফাইল (${verifiedPayload.profiles.length}টি)`}
+                            </span>
+                          </label>
+                        )}
+                      {verifiedPayload.credentialsMetadata?.encryptedVaultBlob && (
+                        <label className="inline-flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={restoreVaultBlob}
+                            onChange={(e) => {
+                              setRestoreVaultBlob(e.target.checked);
+                              setConfirmingRestore(false);
+                            }}
+                            className="accent-emerald-500"
+                          />
+                          <span>
+                            {lang === 'en'
+                              ? 'Encrypted Vault Blob'
+                              : 'এনক্রিপ্টেড ভল্ট ব্লব'}
+                          </span>
+                        </label>
+                      )}
+                      {verifiedPayload.webhooks && (
+                        <label className="inline-flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={restoreWebhooks}
+                            onChange={(e) => {
+                              setRestoreWebhooks(e.target.checked);
+                              setConfirmingRestore(false);
+                            }}
+                            className="accent-emerald-500"
+                          />
+                          <span>
+                            {lang === 'en' ? 'Webhooks' : 'ওয়েবহুক'}
+                          </span>
+                        </label>
+                      )}
+                      {verifiedPayload.preferences && (
+                        <label className="inline-flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={restorePreferences}
+                            onChange={(e) => {
+                              setRestorePreferences(e.target.checked);
+                              setConfirmingRestore(false);
+                            }}
+                            className="accent-emerald-500"
+                          />
+                          <span>
+                            {lang === 'en' ? 'Preferences' : 'অ্যাপ সেটিংস'}
+                          </span>
+                        </label>
+                      )}
+                    </div>
+
+                    {restoreProfiles &&
+                      Array.isArray(verifiedPayload.profiles) &&
+                      verifiedPayload.profiles.length > 0 && (
+                        <label className="inline-flex items-center gap-2 text-[11px] text-amber-800 dark:text-amber-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={replaceExistingProfiles}
+                            onChange={(e) => {
+                              setReplaceExistingProfiles(e.target.checked);
+                              setConfirmingRestore(false);
+                            }}
+                            className="accent-amber-500"
+                          />
+                          <span>
+                            {lang === 'en'
+                              ? 'Replace all current profiles (unchecked = safe merge)'
+                              : 'বর্তমান সব প্রোফাইল প্রতিস্থাপন করুন (আনচেক থাকলে মার্জ হবে)'}
+                          </span>
+                        </label>
+                      )}
+
+                    {restoreSuccess ? (
+                      <div className="rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3 py-2 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200 flex items-center gap-1.5">
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        <span>{restoreSuccess}</span>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {!confirmingRestore ? (
+                          <button
+                            type="button"
+                            disabled={
+                              !(
+                                (restoreProfiles && Boolean(verifiedPayload.profiles?.length)) ||
+                                (restoreVaultBlob && Boolean(verifiedPayload.credentialsMetadata?.encryptedVaultBlob)) ||
+                                (restoreWebhooks && Boolean(verifiedPayload.webhooks)) ||
+                                (restorePreferences && Boolean(verifiedPayload.preferences))
+                              )
+                            }
+                            onClick={() => setConfirmingRestore(true)}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 disabled:opacity-45 disabled:cursor-not-allowed px-3 py-1.5 text-[11px] font-bold text-white dark:text-slate-950 cursor-pointer"
+                          >
+                            <Upload className="h-3 w-3" />
+                            <span>
+                              {lang === 'en' ? 'Restore Selected' : 'নির্বাচিত অংশ রিস্টোর'}
+                            </span>
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onRestoreBackup(verifiedPayload, {
+                                  restoreProfiles:
+                                    restoreProfiles && Boolean(verifiedPayload.profiles?.length),
+                                  replaceExistingProfiles,
+                                  restoreVaultBlob:
+                                    restoreVaultBlob &&
+                                    Boolean(verifiedPayload.credentialsMetadata?.encryptedVaultBlob),
+                                  restoreWebhooks:
+                                    restoreWebhooks && Boolean(verifiedPayload.webhooks),
+                                  restorePreferences:
+                                    restorePreferences && Boolean(verifiedPayload.preferences),
+                                });
+                                setConfirmingRestore(false);
+                                setRestoreSuccess(
+                                  lang === 'en'
+                                    ? 'Backup restored successfully!'
+                                    : 'ব্যাকআপ সফলভাবে রিস্টোর হয়েছে!'
+                                );
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                            >
+                              <ShieldCheck className="h-3 w-3" />
+                              <span>
+                                {lang === 'en' ? 'Confirm Restore Now' : 'এখনই রিস্টোর নিশ্চিত করুন'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmingRestore(false)}
+                              className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                            >
+                              {lang === 'en' ? 'Cancel' : 'বাতিল'}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 

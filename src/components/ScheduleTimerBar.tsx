@@ -4,14 +4,13 @@ import {
   ChevronUp,
   AlertCircle,
   CalendarClock,
+  Flame,
+  ExternalLink,
 } from 'lucide-react';
 import {useEffect, useMemo, useState} from 'react';
 import type {Language, ScheduleConfig} from '../types';
-import {
-  formatCountdown,
-  getNextScheduledDate,
-  parseCronExpression,
-} from '../utils/cronScheduler';
+import {parseCronExpression} from '../utils/cronScheduler';
+import {evaluatePreDropWindow} from '../utils/preDropWarmup';
 
 interface ScheduleTimerBarProps {
   lang: Language;
@@ -19,10 +18,17 @@ interface ScheduleTimerBarProps {
   selectedCount: number;
   totalProfiles: number;
   onScheduleChange: (next: ScheduleConfig) => void;
+  onWarmUpTabs?: () => void;
 }
 
 const DAY_LABELS_EN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const DAY_LABELS_BN = ['রবি', 'সোম', 'মঙ্গল', 'বুধ', 'বৃহঃ', 'শুক্র', 'শনি'];
+
+const PEAK_DROP_PRESETS = [
+  {time: '09:00:00', labelEn: '09:00 AM', labelBn: 'সকাল ০৯:০০'},
+  {time: '12:00:00', labelEn: '12:00 PM', labelBn: 'দুপুর ১২:০০'},
+  {time: '15:00:00', labelEn: '03:00 PM', labelBn: 'বিকেল ০৩:০০'},
+];
 
 const CRON_PRESETS = [
   {expr: '0 9 * * 0-4', labelEn: 'Sun–Thu 09:00', labelBn: 'রবি–বৃহঃ ০৯:০০'},
@@ -37,6 +43,7 @@ export function ScheduleTimerBar({
   selectedCount,
   totalProfiles,
   onScheduleChange,
+  onWarmUpTabs,
 }: ScheduleTimerBarProps) {
   const [expanded, setExpanded] = useState(false);
   const [nowTick, setNowTick] = useState(() => new Date());
@@ -51,15 +58,13 @@ export function ScheduleTimerBar({
   const cronValid =
     schedule.mode === 'daily' || parseCronExpression(schedule.cronExpression) !== null;
 
-  const nextRunDate = useMemo(
-    () => (cronValid ? getNextScheduledDate(schedule, nowTick) : null),
-    [schedule, cronValid, nowTick]
+  const preDrop = useMemo(
+    () => evaluatePreDropWindow(schedule, nowTick),
+    [schedule, nowTick]
   );
 
-  const countdown = useMemo(
-    () => formatCountdown(nextRunDate, nowTick),
-    [nextRunDate, nowTick]
-  );
+  const nextRunDate = preDrop.nextRunDate;
+  const countdown = preDrop.countdownLabel;
 
   const toggleDay = (dayIdx: number) => {
     const exists = schedule.daysOfWeek.includes(dayIdx);
@@ -85,7 +90,11 @@ export function ScheduleTimerBar({
   return (
     <div
       className={`rounded-lg border transition-colors ${
-        schedule.enabled && cronValid
+        preDrop.phase === 'imminent_60s'
+          ? 'border-rose-500/65 bg-rose-500/[0.08] dark:bg-rose-950/30'
+          : preDrop.phase === 'warmup_10m'
+          ? 'border-amber-500/60 bg-amber-500/[0.09] dark:bg-amber-950/25'
+          : schedule.enabled && cronValid
           ? 'border-emerald-500/45 bg-emerald-500/[0.06] dark:bg-emerald-500/[0.08]'
           : 'border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#070E17]'
       }`}
@@ -97,13 +106,21 @@ export function ScheduleTimerBar({
           onClick={() => setExpanded((prev) => !prev)}
           className="flex items-center gap-2 min-w-0 cursor-pointer text-left"
         >
-          <Clock
-            className={`h-3.5 w-3.5 shrink-0 ${
-              schedule.enabled && cronValid
-                ? 'text-emerald-500'
-                : 'text-slate-500 dark:text-slate-400'
-            }`}
-          />
+          {preDrop.isWithinWarmup ? (
+            <Flame
+              className={`h-3.5 w-3.5 shrink-0 animate-pulse ${
+                preDrop.phase === 'imminent_60s' ? 'text-rose-500' : 'text-amber-500'
+              }`}
+            />
+          ) : (
+            <Clock
+              className={`h-3.5 w-3.5 shrink-0 ${
+                schedule.enabled && cronValid
+                  ? 'text-emerald-500'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            />
+          )}
           <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 whitespace-nowrap">
             {lang === 'en' ? 'Auto-Schedule Timer' : 'অটো শিডিউল টাইমার'}
           </span>
@@ -111,8 +128,33 @@ export function ScheduleTimerBar({
             · {schedule.mode === 'daily' ? schedule.timeOfDay : schedule.cronExpression}
           </span>
           {schedule.enabled && cronValid && (
-            <span className="hidden sm:inline text-[11px] font-mono font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+            <span
+              className={`hidden sm:inline text-[11px] font-mono font-bold tabular-nums ${
+                preDrop.phase === 'imminent_60s'
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : preDrop.phase === 'warmup_10m'
+                  ? 'text-amber-700 dark:text-amber-300'
+                  : 'text-emerald-600 dark:text-emerald-400'
+              }`}
+            >
               ({countdown})
+            </span>
+          )}
+          {preDrop.isWithinWarmup && (
+            <span
+              className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide whitespace-nowrap ${
+                preDrop.phase === 'imminent_60s'
+                  ? 'bg-rose-500/20 text-rose-700 dark:text-rose-300'
+                  : 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
+              }`}
+            >
+              {preDrop.phase === 'imminent_60s'
+                ? lang === 'en'
+                  ? 'Drop Imminent'
+                  : 'ড্রপ আসন্ন'
+                : lang === 'en'
+                ? '10m Warm-Up'
+                : '১০মি প্রস্তুতি'}
             </span>
           )}
           {!cronValid && (
@@ -125,9 +167,27 @@ export function ScheduleTimerBar({
 
         <div className="flex items-center gap-2 shrink-0">
           {schedule.enabled && cronValid && (
-            <span className="sm:hidden text-[11px] font-mono font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+            <span
+              className={`sm:hidden text-[11px] font-mono font-bold tabular-nums ${
+                preDrop.phase === 'imminent_60s'
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : preDrop.phase === 'warmup_10m'
+                  ? 'text-amber-700 dark:text-amber-300'
+                  : 'text-emerald-600 dark:text-emerald-400'
+              }`}
+            >
               {countdown}
             </span>
+          )}
+          {preDrop.isWithinWarmup && onWarmUpTabs && (
+            <button
+              type="button"
+              onClick={onWarmUpTabs}
+              className="inline-flex items-center gap-1 rounded-md bg-amber-500 hover:bg-amber-400 px-2 py-0.5 text-[11px] font-bold text-slate-950 cursor-pointer whitespace-nowrap"
+            >
+              <ExternalLink className="h-3 w-3 shrink-0" />
+              <span>{lang === 'en' ? 'Warm-Up Tabs' : 'ট্যাব ওয়ার্ম-আপ'}</span>
+            </button>
           )}
           <span className="hidden md:inline text-[11px] text-slate-500 dark:text-slate-400">
             {lang === 'en' ? `Next: ${nextRunLabel}` : `পরবর্তী: ${nextRunLabel}`} ·{' '}
@@ -272,6 +332,37 @@ export function ScheduleTimerBar({
                     </button>
                   );
                 })}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 w-full">
+                <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                  {lang === 'en' ? 'Drop Window:' : 'স্লট ড্রপ সময়:'}
+                </span>
+                {PEAK_DROP_PRESETS.map((preset) => (
+                  <button
+                    key={preset.time}
+                    type="button"
+                    onClick={() =>
+                      onScheduleChange({...schedule, mode: 'daily', timeOfDay: preset.time, enabled: true})
+                    }
+                    className={`rounded border px-2 py-0.5 text-[10px] font-mono transition-colors cursor-pointer ${
+                      schedule.timeOfDay === preset.time && schedule.enabled
+                        ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-bold'
+                        : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-slate-400'
+                    }`}
+                  >
+                    {lang === 'en' ? preset.labelEn : preset.labelBn}
+                  </button>
+                ))}
+                {onWarmUpTabs && (
+                  <button
+                    type="button"
+                    onClick={onWarmUpTabs}
+                    className="ml-auto inline-flex items-center gap-1 rounded border border-amber-500/45 bg-amber-500/12 hover:bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-800 dark:text-amber-200 cursor-pointer"
+                  >
+                    <ExternalLink className="h-3 w-3 shrink-0" />
+                    <span>{lang === 'en' ? 'Warm-Up Selected Tabs' : 'নির্বাচিত ট্যাব ওয়ার্ম-আপ'}</span>
+                  </button>
+                )}
               </div>
             </div>
           ) : (

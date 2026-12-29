@@ -12,6 +12,18 @@ import {PdfPreviewModal} from './PdfPreviewModal';
 import {PdfPhotoCropModal} from './PdfPhotoCropModal';
 import {ProfileOtpTimerBar} from './ProfileOtpTimerBar';
 import {CloudProfileSyncBar, type CloudProfileSyncStatus} from './CloudProfileSyncBar';
+import {WebfileErrorTooltip} from './WebfileErrorTooltip';
+import {WebfileRetryProgressPanel} from './WebfileRetryProgressPanel';
+import {computeWebfileProgress, diagnoseWebfileError} from '../utils/webfileDiagnostics';
+import {
+  evaluateProfileQuickHealth,
+  type ProfileHealthFilterId,
+} from '../utils/profileHealthFilters';
+import {
+  findImportDuplicates,
+  mergeImportedProfile,
+  type DuplicateImportMatch,
+} from '../utils/importMerge';
 import {useEffect, useMemo, useRef, useState} from 'react';
 import type {ApplicantPdfDetails} from '../types';
 
@@ -90,6 +102,7 @@ interface ProfilesManagerProps {
     updatedProfiles: ProfileSettings[];
   }) => void;
   onRunPdfUploadQueue: (profileId: string, onlyFailed?: boolean) => void;
+  onRunBatchPdfUploadQueue?: (profileIds: string[], onlyFailed?: boolean) => void;
   onDownloadSlip: (profile: ProfileSettings) => void;
   onPrintSlip?: (profile: ProfileSettings) => void;
   onShareSlip: (profile: ProfileSettings) => void;
@@ -116,6 +129,7 @@ export function ProfilesManager({
   onImportProfiles,
   onBulkCreateOrMergeProfiles,
   onRunPdfUploadQueue,
+  onRunBatchPdfUploadQueue,
   onDownloadSlip,
   onPrintSlip,
   onShareSlip,
@@ -128,9 +142,15 @@ export function ProfilesManager({
   const [showPortalPassword, setShowPortalPassword] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [tagFilter, setTagFilter] = useState<'all' | ProfilePriorityTag>('all');
+  const [healthFilter, setHealthFilter] = useState<ProfileHealthFilterId>('all');
   const [sortUrgentFirst, setSortUrgentFirst] = useState(true);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [jsonFeedback, setJsonFeedback] = useState<{ok: boolean; text: string} | null>(null);
+  const [pendingImportPreview, setPendingImportPreview] = useState<{
+    unique: ProfileSettings[];
+    duplicates: DuplicateImportMatch[];
+    all: ProfileSettings[];
+  } | null>(null);
   const [extractingBySlot, setExtractingBySlot] = useState<Record<string, boolean>>({});
   const [extractErrorBySlot, setExtractErrorBySlot] = useState<Record<string, string | null>>({});
   const [pdfNotice, setPdfNotice] = useState<{kind: 'warn' | 'error' | 'info'; text: string} | null>(null);
@@ -199,11 +219,40 @@ export function ProfilesManager({
     return counts;
   }, [realProfiles]);
 
+  const healthByProfileId = useMemo(() => {
+    const map: Record<string, ReturnType<typeof evaluateProfileQuickHealth>> = {};
+    for (const p of realProfiles) {
+      map[p.id] = evaluateProfileQuickHealth(p, otpTimerNow);
+    }
+    return map;
+  }, [realProfiles, otpTimerNow]);
+
+  const healthCounts = useMemo(() => {
+    let needsFix = 0;
+    let expiredPdf = 0;
+    let cookieIssue = 0;
+    for (const p of realProfiles) {
+      const h = healthByProfileId[p.id];
+      if (!h) continue;
+      if (h.needsAttention) needsFix += 1;
+      if (h.hasExpiredPdf) expiredPdf += 1;
+      if (h.hasCookieIssue) cookieIssue += 1;
+    }
+    return {needsFix, expiredPdf, cookieIssue};
+  }, [realProfiles, healthByProfileId]);
+
   const filteredProfiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = realProfiles.filter((p) => {
       if (tagFilter !== 'all' && resolveProfilePriorityTag(p) !== tagFilter) {
         return false;
+      }
+      if (healthFilter !== 'all') {
+        const h = healthByProfileId[p.id];
+        if (!h) return false;
+        if (healthFilter === 'needs_fix' && !h.needsAttention) return false;
+        if (healthFilter === 'expired_pdf' && !h.hasExpiredPdf) return false;
+        if (healthFilter === 'cookie_issue' && !h.hasCookieIssue) return false;
       }
       if (!q) return true;
       const mission = IVAC_MISSIONS.find((m) => m.id === p.missionId);
@@ -231,7 +280,7 @@ export function ProfilesManager({
       const bOrd = PRIORITY_TAG_META[resolveProfilePriorityTag(b)].order;
       return aOrd - bOrd;
     });
-  }, [realProfiles, searchQuery, tagFilter, sortUrgentFirst]);
+  }, [realProfiles, searchQuery, tagFilter, healthFilter, healthByProfileId, sortUrgentFirst]);
 
   const selectedMission =
     IVAC_MISSIONS.find((m) => m.id === activeProfile.missionId) || IVAC_MISSIONS[0];
@@ -988,6 +1037,18 @@ export function ProfilesManager({
         );
       }
 
+      const {unique, duplicates} = findImportDuplicates(realProfiles, sanitized);
+      if (duplicates.length > 0) {
+        setPendingImportPreview({unique, duplicates, all: sanitized});
+        const warnMsg =
+          lang === 'en'
+            ? `Found ${duplicates.length} duplicate(s) in JSON import. Choose merge or skip.`
+            : `JSON ইমপোর্টে ${duplicates.length}টি ডুপ্লিকেট পাওয়া গেছে। মার্জ বা বাদ দিন।`;
+        setJsonFeedback({ok: true, text: warnMsg});
+        onLog('warn', warnMsg, warnMsg);
+        return;
+      }
+
       onImportProfiles(sanitized);
       const msg =
         lang === 'en'
@@ -1191,6 +1252,64 @@ export function ProfilesManager({
                 );
               })}
             </div>
+            {/* Health Quick Filters: Needs Fix / Expired PDF / Cookie Issue */}
+            {(healthCounts.needsFix > 0 || healthFilter !== 'all') && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                {(
+                  [
+                    {
+                      id: 'needs_fix' as const,
+                      en: 'Needs Fix',
+                      bn: 'তথ্য বাকি',
+                      count: healthCounts.needsFix,
+                      activeCls: 'border-amber-500 bg-amber-500/18 text-amber-800 dark:text-amber-200',
+                    },
+                    {
+                      id: 'expired_pdf' as const,
+                      en: 'PDF 25d+',
+                      bn: 'পুরোনো PDF',
+                      count: healthCounts.expiredPdf,
+                      activeCls: 'border-rose-500 bg-rose-500/18 text-rose-700 dark:text-rose-200',
+                    },
+                    {
+                      id: 'cookie_issue' as const,
+                      en: 'Cookie Issue',
+                      bn: 'কুকি সমস্যা',
+                      count: healthCounts.cookieIssue,
+                      activeCls: 'border-cyan-500 bg-cyan-500/18 text-cyan-800 dark:text-cyan-200',
+                    },
+                  ] as const
+                ).map((chip) => {
+                  const isActive = healthFilter === chip.id;
+                  return (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      onClick={() => setHealthFilter(isActive ? 'all' : chip.id)}
+                      className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                        isActive
+                          ? chip.activeCls
+                          : chip.count > 0
+                          ? 'border-slate-300 dark:border-slate-700 bg-white dark:bg-[#070E17] text-slate-700 dark:text-slate-300 hover:border-amber-400'
+                          : 'border-slate-200/70 dark:border-slate-800 bg-transparent text-slate-400 dark:text-slate-500'
+                      }`}
+                    >
+                      {lang === 'en' ? chip.en : chip.bn}{' '}
+                      <span className="font-mono opacity-80">{chip.count}</span>
+                    </button>
+                  );
+                })}
+                {healthFilter !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setHealthFilter('all')}
+                    className="text-[10px] font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 px-1 cursor-pointer"
+                  >
+                    {lang === 'en' ? 'Clear' : 'রিসেট'}
+                  </button>
+                )}
+              </div>
+            )}
             <div className="mt-1.5 flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-slate-400 px-0.5">
               <span>
                 {filteredProfiles.length}/{realProfiles.length}{' '}
@@ -1366,6 +1485,66 @@ export function ProfilesManager({
                         <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                           {lang === 'en' ? mission?.nameEn : mission?.nameBn} · {p.preferredDates.length} {lang === 'en' ? 'dates' : 'তারিখ'} · {pdfReady}/{pdfTotal || 4} PDF
                         </p>
+                        {pdfTotal > 0 && (() => {
+                          const rowProg = computeWebfileProgress(p, otpTimerNow);
+                          return (
+                            <div className="mt-1.5 flex items-center gap-1.5">
+                              <div className="h-1.5 flex-1 max-w-[140px] rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden flex">
+                                {rowProg.segments.uploadedPct > 0 && (
+                                  <div
+                                    className="h-full bg-emerald-500 transition-all duration-300"
+                                    style={{width: `${rowProg.segments.uploadedPct}%`}}
+                                  />
+                                )}
+                                {rowProg.segments.uploadingPct > 0 && (
+                                  <div
+                                    className="h-full bg-cyan-500 animate-pulse transition-all duration-300"
+                                    style={{width: `${rowProg.segments.uploadingPct}%`}}
+                                  />
+                                )}
+                                {rowProg.segments.retryingPct > 0 && (
+                                  <div
+                                    className="h-full bg-amber-500 animate-pulse transition-all duration-300"
+                                    style={{width: `${rowProg.segments.retryingPct}%`}}
+                                  />
+                                )}
+                                {rowProg.segments.failedPct > 0 && (
+                                  <div
+                                    className="h-full bg-rose-500 transition-all duration-300"
+                                    style={{width: `${rowProg.segments.failedPct}%`}}
+                                  />
+                                )}
+                              </div>
+                              <span className="font-mono text-[9px] font-bold tabular-nums text-slate-500 dark:text-slate-400">
+                                {rowProg.percent}%
+                              </span>
+                              {rowProg.primaryDiagnostic && (
+                                <WebfileErrorTooltip
+                                  lang={lang}
+                                  diagnostic={rowProg.primaryDiagnostic}
+                                  align="left"
+                                  placement="bottom"
+                                  onRetry={
+                                    rowProg.failedCount > 0
+                                      ? () => onRunPdfUploadQueue(p.id, true)
+                                      : undefined
+                                  }
+                                >
+                                  <span
+                                    className={`inline-flex items-center gap-0.5 font-mono text-[9px] font-bold ${
+                                      rowProg.primaryDiagnostic.severity === 'error'
+                                        ? 'text-rose-600 dark:text-rose-400'
+                                        : 'text-amber-700 dark:text-amber-400'
+                                    }`}
+                                  >
+                                    <AlertCircle className="h-3 w-3 shrink-0" />
+                                    <span>{rowProg.primaryDiagnostic.code}</span>
+                                  </span>
+                                </WebfileErrorTooltip>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </div>
                       <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
                         {!(p.isDemo || p.id === DEMO_PROFILE_ID) && cloudSync?.canSync && (
@@ -2018,8 +2197,8 @@ export function ProfilesManager({
                 </span>
                 <input
                   type="email"
-                  name="email"
-                  autoComplete="email"
+                  name="applicant_contact_email"
+                  autoComplete="off"
                   value={activeProfile.email}
                   onChange={(e) => handleField('email', e.target.value)}
                   onInput={(e) => handleField('email', (e.currentTarget as HTMLInputElement).value)}
@@ -2031,8 +2210,8 @@ export function ProfilesManager({
               <label className="space-y-1.5">
                 <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
                   {lang === 'en'
-                    ? 'IVAC Sign-In Password (Manual Hit Only)'
-                    : 'IVAC সাইন-ইন পাসওয়ার্ড (শুধু হিট করলে লগইন)'}
+                    ? 'IVAC Sign-In Password (Auto-Fill on Login)'
+                    : 'IVAC সাইন-ইন পাসওয়ার্ড (লগইনে অটো ফিলাপ)'}
                 </span>
                 <div className="relative">
                   <input
@@ -2040,6 +2219,7 @@ export function ProfilesManager({
                     autoComplete="new-password"
                     value={activeProfile.portalPassword || ''}
                     onChange={(e) => handleField('portalPassword', e.target.value)}
+                    onInput={(e) => handleField('portalPassword', (e.currentTarget as HTMLInputElement).value)}
                     placeholder={
                       lang === 'en'
                         ? 'Password for appointment.ivacbd.com/signin'
@@ -2414,6 +2594,17 @@ export function ProfilesManager({
               </div>
             </div>
 
+            <WebfileRetryProgressPanel
+              lang={lang}
+              profiles={realProfiles}
+              activeProfile={activeProfile}
+              nowMs={otpTimerNow}
+              uploadBlocked={isDemoActive || activeIdentityMismatches.length > 0}
+              onSelectProfile={onSelectProfile}
+              onRunSingleProfileQueue={onRunPdfUploadQueue}
+              onRunBatchQueue={onRunBatchPdfUploadQueue}
+            />
+
             {pdfNotice && (
               <div
                 className={`rounded-lg border px-3 py-2 flex items-center justify-between gap-2 text-xs ${
@@ -2494,12 +2685,47 @@ export function ProfilesManager({
                               : ''}
                           </p>
                         )}
-                        {mainSlot.lastError && (
-                          <p className="text-[11px] text-rose-500 mt-1 flex items-center gap-1">
-                            <AlertCircle className="h-3 w-3 shrink-0" />
-                            <span className="truncate">{mainSlot.lastError}</span>
-                          </p>
-                        )}
+                        {mainSlot.lastError && (() => {
+                          const mainDiag = diagnoseWebfileError(mainSlot.lastError, {
+                            ageDays: getPdfSlotAgeDays(
+                              mainSlot.uploadedAt,
+                              mainSlot.extractedApplicant?.extractedAt || activeProfile.extractedApplicant?.extractedAt,
+                              otpTimerNow
+                            ),
+                            attempts: mainSlot.attempts,
+                            maxRetries: activeProfile.maxPdfRetries,
+                          });
+                          if (!mainDiag) return null;
+                          return (
+                            <div className="mt-1">
+                              <WebfileErrorTooltip
+                                lang={lang}
+                                diagnostic={mainDiag}
+                                align="left"
+                                placement="top"
+                                onRetry={
+                                  mainSlot.status === 'failed' && !isDemoActive && activeIdentityMismatches.length === 0
+                                    ? () => onRunPdfUploadQueue(activeProfile.id, true)
+                                    : undefined
+                                }
+                              >
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium max-w-full ${
+                                    mainDiag.severity === 'error'
+                                      ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                                      : 'bg-amber-500/12 text-amber-800 dark:text-amber-300'
+                                  }`}
+                                >
+                                  <AlertCircle className="h-3 w-3 shrink-0" />
+                                  <span className="truncate">{mainSlot.lastError}</span>
+                                  <span className="font-mono text-[9px] font-bold uppercase opacity-80 shrink-0">
+                                    [{mainDiag.code}]
+                                  </span>
+                                </span>
+                              </WebfileErrorTooltip>
+                            </div>
+                          );
+                        })()}
                       </div>
                     </div>
 
@@ -2675,12 +2901,47 @@ export function ProfilesManager({
                                   : ''}
                               </p>
                             )}
-                            {slot.lastError && (
-                              <p className="text-[11px] text-rose-500 mt-1 flex items-center gap-1">
-                                <AlertCircle className="h-3 w-3 shrink-0" />
-                                <span className="truncate">{slot.lastError}</span>
-                              </p>
-                            )}
+                            {slot.lastError && (() => {
+                              const slotDiag = diagnoseWebfileError(slot.lastError, {
+                                ageDays: getPdfSlotAgeDays(
+                                  slot.uploadedAt,
+                                  slot.extractedApplicant?.extractedAt || activeProfile.extractedApplicant?.extractedAt,
+                                  otpTimerNow
+                                ),
+                                attempts: slot.attempts,
+                                maxRetries: activeProfile.maxPdfRetries,
+                              });
+                              if (!slotDiag) return null;
+                              return (
+                                <div className="mt-1">
+                                  <WebfileErrorTooltip
+                                    lang={lang}
+                                    diagnostic={slotDiag}
+                                    align="left"
+                                    placement="top"
+                                    onRetry={
+                                      slot.status === 'failed' && !isDemoActive && activeIdentityMismatches.length === 0
+                                        ? () => onRunPdfUploadQueue(activeProfile.id, true)
+                                        : undefined
+                                    }
+                                  >
+                                    <span
+                                      className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium max-w-full ${
+                                        slotDiag.severity === 'error'
+                                          ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                                          : 'bg-amber-500/12 text-amber-800 dark:text-amber-300'
+                                      }`}
+                                    >
+                                      <AlertCircle className="h-3 w-3 shrink-0" />
+                                      <span className="truncate">{slot.lastError}</span>
+                                      <span className="font-mono text-[9px] font-bold uppercase opacity-80 shrink-0">
+                                        [{slotDiag.code}]
+                                      </span>
+                                    </span>
+                                  </WebfileErrorTooltip>
+                                </div>
+                              );
+                            })()}
                           </div>
                         </div>
 
@@ -2873,6 +3134,142 @@ export function ProfilesManager({
         onCommitProfiles={onBulkCreateOrMergeProfiles}
         onLog={onLog}
       />
+
+      {pendingImportPreview && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-2xl rounded-2xl border border-amber-500/45 bg-white dark:bg-[#0D1624] shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-200 dark:border-slate-800 bg-amber-500/10">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <AlertTriangle className="h-4.5 w-4.5 text-amber-500 shrink-0" />
+                  <span>
+                    {lang === 'en'
+                      ? 'Duplicate Profiles Detected Before Import'
+                      : 'ইমপোর্টের আগে ডুপ্লিকেট প্রোফাইল শনাক্ত'}
+                  </span>
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+                  {lang === 'en'
+                    ? `${pendingImportPreview.duplicates.length} match(es) existing profiles and ${pendingImportPreview.unique.length} unique profile(s) are new. Merging preserves existing PDFs, cookies & vault links.`
+                    : `${pendingImportPreview.duplicates.length}টি প্রোফাইল আগেরগুলোর সাথে মিলে গেছে এবং ${pendingImportPreview.unique.length}টি নতুন। মার্জ করলে আগের PDF, কুকি ও ভল্ট লিংক অক্ষত থাকবে।`}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingImportPreview(null)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-4 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800 flex-1">
+              {pendingImportPreview.duplicates.map((dup, idx) => (
+                <div
+                  key={`${dup.existing.id}-${idx}`}
+                  className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                      {dup.incoming.applicantName || dup.incoming.label}
+                      <span className="mx-1.5 text-slate-400">→</span>
+                      <span className="text-emerald-700 dark:text-emerald-300">
+                        {dup.existing.applicantName || dup.existing.label}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                      {dup.matchedValue}
+                    </div>
+                  </div>
+                  <span className="rounded-md border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-800 dark:text-amber-300 whitespace-nowrap">
+                    {dup.matchedField === 'passport'
+                      ? lang === 'en'
+                        ? 'Passport'
+                        : 'পাসপোর্ট'
+                      : dup.matchedField === 'bgdr'
+                      ? 'BGDR'
+                      : dup.matchedField === 'phone'
+                      ? lang === 'en'
+                        ? 'Phone'
+                        : 'মোবাইল'
+                      : lang === 'en'
+                      ? 'Email'
+                      : 'ইমেইল'}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#08101C] flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const {all} = pendingImportPreview;
+                  onImportProfiles(all);
+                  const msg =
+                    lang === 'en'
+                      ? `Imported all ${all.length} profile(s) as new.`
+                      : `সব ${all.length}টি প্রোফাইল নতুন হিসেবে ইমপোর্ট হয়েছে।`;
+                  setJsonFeedback({ok: true, text: msg});
+                  onLog('success', msg, msg);
+                  setPendingImportPreview(null);
+                }}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                {lang === 'en' ? 'Import All as New' : 'সব নতুন হিসেবে ইমপোর্ট'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const {unique} = pendingImportPreview;
+                  if (unique.length > 0) {
+                    onImportProfiles(unique);
+                  }
+                  const msg =
+                    lang === 'en'
+                      ? `Skipped duplicates and imported ${unique.length} unique profile(s).`
+                      : `ডুপ্লিকেট বাদ দিয়ে ${unique.length}টি নতুন প্রোফাইল ইমপোর্ট হয়েছে।`;
+                  setJsonFeedback({ok: true, text: msg});
+                  onLog('success', msg, msg);
+                  setPendingImportPreview(null);
+                }}
+                className="rounded-lg border border-amber-500/45 bg-amber-500/15 hover:bg-amber-500/25 px-3 py-1.5 text-xs font-bold text-amber-800 dark:text-amber-300 cursor-pointer"
+              >
+                {lang === 'en'
+                  ? `Skip Duplicates (${pendingImportPreview.unique.length})`
+                  : `ডুপ্লিকেট বাদ (${pendingImportPreview.unique.length})`}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const {unique, duplicates} = pendingImportPreview;
+                  const updatedProfiles = duplicates.map((d) =>
+                    mergeImportedProfile(d.existing, d.incoming)
+                  );
+                  onBulkCreateOrMergeProfiles({newProfiles: unique, updatedProfiles});
+                  const msg =
+                    lang === 'en'
+                      ? `Merged ${updatedProfiles.length} duplicate(s) and imported ${unique.length} new profile(s).`
+                      : `${updatedProfiles.length}টি ডুপ্লিকেট মার্জ এবং ${unique.length}টি নতুন প্রোফাইল ইমপোর্ট হয়েছে।`;
+                  setJsonFeedback({ok: true, text: msg});
+                  onLog('success', msg, msg);
+                  setPendingImportPreview(null);
+                }}
+                className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3.5 py-1.5 text-xs font-bold text-white cursor-pointer"
+              >
+                {lang === 'en'
+                  ? `Merge (${pendingImportPreview.duplicates.length}) + Import (${pendingImportPreview.unique.length})`
+                  : `মার্জ (${pendingImportPreview.duplicates.length}) + নতুন (${pendingImportPreview.unique.length})`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,5 +1,6 @@
 import {Flame, Gauge, PauseCircle, Play, ShieldAlert, ShieldCheck} from 'lucide-react';
 import type {Language, RetryPresetId, SmartRetryConfig} from '../types';
+import {getPresetJitterLabel} from '../utils/retryBackoff';
 
 export interface RetryPresetSpec {
   id: RetryPresetId;
@@ -114,6 +115,10 @@ export function SmartRetryBar({
 
           <span className="hidden lg:inline text-[11px] text-slate-500 dark:text-slate-400 truncate">
             {lang === 'en' ? activeSpec.hintEn : activeSpec.hintBn}
+            <span className="ml-1 font-mono tabular-nums text-cyan-700 dark:text-cyan-400">
+              · {getPresetJitterLabel(config.preset)}{' '}
+              {lang === 'en' ? 'jitter' : 'জিটার'}
+            </span>
             {selectedCount > 0 && (
               <span className="ml-1 font-mono tabular-nums text-slate-600 dark:text-slate-300">
                 · {selectedCount} {lang === 'en' ? 'selected' : 'নির্বাচিত'}
@@ -182,8 +187,8 @@ export function SmartRetryBar({
           <PauseCircle className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
           <span>
             {lang === 'en'
-              ? `Last block recovered cleanly after ${config.lastCooldownSec}s cooldown.`
-              : `সর্বশেষ ব্লক ${config.lastCooldownSec} সেকেন্ড কুলডাউন শেষে সফলভাবে রিকভার হয়েছে।`}
+              ? `Last block recovered cleanly after ${config.lastCooldownSec}s jittered backoff cooldown.`
+              : `সর্বশেষ ব্লক ${config.lastCooldownSec} সেকেন্ড জিটার ব্যাকঅফ কুলডাউন শেষে সফলভাবে রিকভার হয়েছে।`}
           </span>
         </div>
       )}

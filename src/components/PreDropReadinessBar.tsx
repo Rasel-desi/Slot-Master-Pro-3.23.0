@@ -4,15 +4,21 @@ import {
   ChevronDown,
   ChevronUp,
   Cookie,
+  ExternalLink,
+  Flame,
   KeyRound,
   Pencil,
   Play,
   ShieldCheck,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import {useMemo} from 'react';
-import type {Language, ProfileSettings, VaultCredential} from '../types';
+import type {Language, ProfileSettings, ScheduleConfig, VaultCredential} from '../types';
 import {analyzeProfileCookies} from '../utils/cookieHealth';
 import {normalizeDateToIso} from '../utils/pdfExtractor';
+import {buildPreDropChecklist, evaluatePreDropWindow} from '../utils/preDropWarmup';
+import {evaluateStrictPreUploadIdentity} from '../utils/runnerSafeguards';
 
 export interface ProfileReadinessItem {
   profile: ProfileSettings;
@@ -116,105 +122,7 @@ export interface ProfileIdentityMismatch {
 export function findProfileIdentityMismatches(
   profile: ProfileSettings
 ): ProfileIdentityMismatch[] {
-  if (profile.isDemo) return [];
-  const mainSlot = profile.webfiles?.[0];
-  const hasMainPdf = Boolean(mainSlot?.fileName || mainSlot?.fileId);
-  const mainApplicant =
-    mainSlot?.extractedApplicant ||
-    (profile.extractedApplicant?.sourceSlotIndex === 0
-      ? profile.extractedApplicant
-      : profile.extractedApplicant);
-
-  if (!hasMainPdf || !mainApplicant) return [];
-
-  const mismatches: ProfileIdentityMismatch[] = [];
-
-  // 1. Date of Birth cross-check against Main PDF
-  const rawProfDob = (profile.dateOfBirth || '').trim();
-  const rawPdfDob = (mainApplicant.dateOfBirth || '').trim();
-  const profDob = normalizeDateToIso(rawProfDob);
-  const pdfDob = normalizeDateToIso(rawPdfDob);
-
-  if (pdfDob) {
-    if (!profDob) {
-      mismatches.push({
-        field: 'dob',
-        profileValue: rawProfDob || '—',
-        pdfValue: pdfDob,
-        reasonEn: `Profile Date of Birth is missing/invalid while PDF #1 shows ${pdfDob}.`,
-        reasonBn: `প্রোফাইলের জন্মতারিখ খালি বা ভুল, কিন্তু PDF #1-এ ${pdfDob} আছে।`,
-        canAutoSyncFromPdf: true,
-      });
-    } else if (profDob !== pdfDob) {
-      mismatches.push({
-        field: 'dob',
-        profileValue: profDob,
-        pdfValue: pdfDob,
-        reasonEn: `Date of Birth mismatch: Profile has ${profDob} vs PDF #1 has ${pdfDob}.`,
-        reasonBn: `জন্মতারিখ গরমিল: প্রোফাইলে ${profDob} কিন্তু PDF #1-এ ${pdfDob}।`,
-        canAutoSyncFromPdf: true,
-      });
-    }
-  } else if (rawProfDob && !profDob) {
-    mismatches.push({
-      field: 'dob',
-      profileValue: rawProfDob,
-      pdfValue: '—',
-      reasonEn: `Invalid Date of Birth format (${rawProfDob}). Use YYYY-MM-DD.`,
-      reasonBn: `জন্মতারিখের ফরম্যাট সঠিক নয় (${rawProfDob})। YYYY-MM-DD দিন।`,
-      canAutoSyncFromPdf: false,
-    });
-  }
-
-  // 2. Passport format & cross-check against profile note / PDF
-  const pdfPassport = String(mainApplicant.passportNo || '')
-    .trim()
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '');
-  const notePassMatch = (profile.portalUserNote || '').match(
-    /passport\s*[:#\-]?\s*([A-Za-z0-9]{4,20})/i
-  );
-  const notePassport = notePassMatch ? notePassMatch[1].toUpperCase() : '';
-
-  if (pdfPassport && !/^[A-Z0-9]{6,15}$/.test(pdfPassport)) {
-    mismatches.push({
-      field: 'passport',
-      profileValue: notePassport || '—',
-      pdfValue: pdfPassport,
-      reasonEn: `PDF #1 passport number "${pdfPassport}" looks invalid (expected 6–15 alphanumeric characters).`,
-      reasonBn: `PDF #1-এর পাসপোর্ট নম্বর "${pdfPassport}" সঠিক নয় (৬–১৫ অক্ষরের হতে হবে)।`,
-      canAutoSyncFromPdf: false,
-    });
-  } else if (pdfPassport && notePassport && notePassport !== pdfPassport) {
-    mismatches.push({
-      field: 'passport',
-      profileValue: notePassport,
-      pdfValue: pdfPassport,
-      reasonEn: `Passport mismatch: Profile note has ${notePassport} vs PDF #1 has ${pdfPassport}.`,
-      reasonBn: `পাসপোর্ট গরমিল: প্রোফাইলে ${notePassport} কিন্তু PDF #1-এ ${pdfPassport}।`,
-      canAutoSyncFromPdf: true,
-    });
-  }
-
-  // Also check additional slots for malformed passport numbers
-  for (const slot of (profile.webfiles || []).slice(1)) {
-    const extraPass = String(slot.extractedApplicant?.passportNo || '')
-      .trim()
-      .toUpperCase()
-      .replace(/[^A-Z0-9]/g, '');
-    if (extraPass && !/^[A-Z0-9]{6,15}$/.test(extraPass)) {
-      mismatches.push({
-        field: 'passport',
-        profileValue: `PDF #${slot.slotIndex + 1}`,
-        pdfValue: extraPass,
-        reasonEn: `PDF #${slot.slotIndex + 1} passport "${extraPass}" is malformed.`,
-        reasonBn: `PDF #${slot.slotIndex + 1}-এর পাসপোর্ট নম্বর "${extraPass}" সঠিক নয়।`,
-        canAutoSyncFromPdf: false,
-      });
-    }
-  }
-
-  return mismatches;
+  return evaluateStrictPreUploadIdentity(profile).blockers;
 }
 
 export function evaluateProfilesReadiness(
@@ -396,6 +304,11 @@ interface PreDropReadinessBarProps {
   nowMs: number;
   expanded: boolean;
   triggeredBeforeStart: boolean;
+  schedule?: ScheduleConfig;
+  phoneOnline?: boolean;
+  audioEnabled?: boolean;
+  onWarmUpTabs?: () => void;
+  onToggleAudioMute?: () => void;
   onToggleExpanded: () => void;
   onStartAnyway: () => void;
   onDismissPreStart: () => void;
@@ -413,6 +326,11 @@ export function PreDropReadinessBar({
   nowMs,
   expanded,
   triggeredBeforeStart,
+  schedule,
+  phoneOnline = false,
+  audioEnabled = true,
+  onWarmUpTabs,
+  onToggleAudioMute,
   onToggleExpanded,
   onStartAnyway,
   onDismissPreStart,
@@ -433,15 +351,47 @@ export function PreDropReadinessBar({
     [profiles, selectedProfileIds, vaultCredentials, vaultUnlocked, lang, nowMs]
   );
 
+  const preDropWindow = useMemo(
+    () => (schedule ? evaluatePreDropWindow(schedule, new Date(nowMs)) : null),
+    [schedule, nowMs]
+  );
+
+  const checklist = useMemo(
+    () =>
+      buildPreDropChecklist({
+        readyCount: report.readyCount,
+        totalCount: report.items.length,
+        criticalIssueCount: report.criticalIssueCount,
+        vaultUnlocked,
+        cookieWarningCount: report.cookieWarningCount,
+        phoneOnline,
+        audioEnabled,
+      }),
+    [
+      report.readyCount,
+      report.items.length,
+      report.criticalIssueCount,
+      report.cookieWarningCount,
+      vaultUnlocked,
+      phoneOnline,
+      audioEnabled,
+    ]
+  );
+
   if (report.items.length === 0) return null;
 
   const allCriticalOk = report.criticalIssueCount === 0;
   const hasCookieAlert = report.cookieWarningCount > 0;
+  const showWarmupChecklist = Boolean(preDropWindow?.isWithinWarmup || expanded);
 
   return (
     <div
       className={`rounded-lg border px-3 py-2.5 space-y-2.5 transition-colors ${
-        triggeredBeforeStart && !allCriticalOk
+        preDropWindow?.phase === 'imminent_60s'
+          ? 'border-rose-500/65 bg-rose-500/10'
+          : preDropWindow?.phase === 'warmup_10m'
+          ? 'border-amber-500/60 bg-amber-500/10'
+          : triggeredBeforeStart && !allCriticalOk
           ? 'border-amber-500/60 bg-amber-500/12'
           : !allCriticalOk
           ? 'border-amber-500/35 bg-amber-50/60 dark:bg-amber-950/20'
@@ -539,6 +489,69 @@ export function PreDropReadinessBar({
           </button>
         </div>
       </div>
+
+      {/* 10-Min Pre-Drop Auto Checklist & Tab Warm-Up Strip */}
+      {showWarmupChecklist && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200/90 dark:border-slate-800 bg-white/85 dark:bg-[#0A1320] px-2.5 py-2">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+            {preDropWindow?.isWithinWarmup && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-amber-700 dark:text-amber-300 font-mono tabular-nums">
+                <Flame className="h-3.5 w-3.5 animate-pulse shrink-0" />
+                <span>
+                  {lang === 'en'
+                    ? `Drop in ${preDropWindow.countdownLabel}`
+                    : `ড্রপ বাকি ${preDropWindow.countdownLabel}`}
+                </span>
+              </span>
+            )}
+            {checklist.map((c) => (
+              <span
+                key={c.id}
+                className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap ${
+                  c.status === 'pass'
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : c.status === 'fail'
+                    ? 'border-rose-500/40 bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                    : 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                }`}
+              >
+                <span>{c.status === 'pass' ? '✓' : '!'}</span>
+                <span>{lang === 'en' ? c.labelEn : c.labelBn}</span>
+                <span className="font-mono opacity-80">
+                  ({lang === 'en' ? c.detailEn : c.detailBn})
+                </span>
+              </span>
+            ))}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {!audioEnabled && onToggleAudioMute && (
+              <button
+                type="button"
+                onClick={onToggleAudioMute}
+                className="inline-flex items-center gap-1 rounded border border-amber-500/45 bg-amber-500/15 hover:bg-amber-500/25 px-2 py-1 text-[10px] font-bold text-amber-800 dark:text-amber-200 cursor-pointer whitespace-nowrap"
+              >
+                <VolumeX className="h-3 w-3" />
+                <span>{lang === 'en' ? 'Unmute' : 'সাউন্ড চালু'}</span>
+              </button>
+            )}
+            {audioEnabled && (
+              <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                <Volume2 className="h-3 w-3" />
+              </span>
+            )}
+            {onWarmUpTabs && (
+              <button
+                type="button"
+                onClick={onWarmUpTabs}
+                className="inline-flex items-center gap-1 rounded bg-amber-500 hover:bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-slate-950 cursor-pointer whitespace-nowrap"
+              >
+                <ExternalLink className="h-3 w-3 shrink-0" />
+                <span>{lang === 'en' ? 'Warm-Up Tabs' : 'ট্যাব ওয়ার্ম-আপ'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Expandable Per-Profile Checklist */}
       {expanded && (

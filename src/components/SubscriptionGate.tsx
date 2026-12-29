@@ -180,56 +180,58 @@ export function SubscriptionGate({
   const loginEmailRef = useRef<HTMLInputElement | null>(null);
   const loginPasswordRef = useRef<HTMLInputElement | null>(null);
 
-  const collectEmailsFromList = (rawList: unknown): string[] => {
+  const EXT_LOGIN_EMAILS_KEY = 'smp_ext_login_emails_only_v1';
+
+  const collectLoginEmailStrings = (rawList: unknown): string[] => {
     if (!Array.isArray(rawList)) return [];
     const found: string[] = [];
     for (const item of rawList) {
-      if (typeof item === 'string') {
-        const clean = item.trim().toLowerCase();
-        if (clean.includes('@') && clean.includes('.')) found.push(clean);
-      } else if (item && typeof item === 'object') {
-        const obj = item as {email?: unknown; extractedApplicant?: {email?: unknown}};
-        for (const candidate of [obj.email, obj.extractedApplicant?.email]) {
-          const clean = String(candidate || '').trim().toLowerCase();
-          if (clean.includes('@') && clean.includes('.')) found.push(clean);
-        }
-      }
+      if (typeof item !== 'string') continue;
+      const clean = item.trim().toLowerCase();
+      if (clean.includes('@') && clean.includes('.')) found.push(clean);
     }
     return Array.from(new Set(found)).slice(0, 6);
   };
 
   const [savedLoginEmails, setSavedLoginEmails] = useState<string[]>(() => {
-    const merged: string[] = [];
     try {
-      const raw = window.localStorage.getItem('smp_saved_login_emails_v1');
-      if (raw) merged.push(...collectEmailsFromList(JSON.parse(raw)));
+      window.localStorage.removeItem('smp_saved_login_emails_v1');
     } catch {
       // ignore storage errors
     }
     try {
-      const rawProfiles = window.localStorage.getItem('ivac_pro_profiles_v1');
-      if (rawProfiles) merged.push(...collectEmailsFromList(JSON.parse(rawProfiles)));
+      const raw = window.localStorage.getItem(EXT_LOGIN_EMAILS_KEY);
+      if (raw) return collectLoginEmailStrings(JSON.parse(raw));
     } catch {
       // ignore storage errors
     }
-    return Array.from(new Set(merged)).slice(0, 6);
+    return [];
   });
 
   const rememberLoginEmail = (rawEmail: string) => {
     const clean = rawEmail.trim().toLowerCase();
-    if (!clean || !clean.includes('@')) return;
+    if (!clean || !clean.includes('@') || !clean.includes('.')) return;
     setSavedLoginEmails((prev) => {
       const next = [clean, ...prev.filter((e) => e !== clean)].slice(0, 6);
       try {
-        window.localStorage.setItem('smp_saved_login_emails_v1', JSON.stringify(next));
+        window.localStorage.removeItem('smp_saved_login_emails_v1');
+        window.localStorage.setItem(EXT_LOGIN_EMAILS_KEY, JSON.stringify(next));
       } catch {
         // ignore
       }
       try {
         const ch = (window as unknown as {
-          chrome?: {storage?: {local?: {set?: (items: Record<string, unknown>) => void}}};
+          chrome?: {
+            storage?: {
+              local?: {
+                set?: (items: Record<string, unknown>) => void;
+                remove?: (keys: string | string[]) => void;
+              };
+            };
+          };
         }).chrome;
-        ch?.storage?.local?.set?.({smp_saved_login_emails_v1: next});
+        ch?.storage?.local?.remove?.('smp_saved_login_emails_v1');
+        ch?.storage?.local?.set?.({[EXT_LOGIN_EMAILS_KEY]: next});
       } catch {
         // ignore
       }
@@ -237,7 +239,7 @@ export function SubscriptionGate({
     });
   };
 
-  // Also hydrate saved emails from chrome.storage.local (saved logins + profile emails) inside Chrome Extension
+  // Hydrate ONLY extension login emails from chrome.storage.local (never profile/PDF emails)
   useEffect(() => {
     if (!isExtensionMode) return;
     try {
@@ -249,25 +251,20 @@ export function SubscriptionGate({
                 keys: string[],
                 cb: (items: Record<string, unknown>) => void
               ) => void;
+              remove?: (keys: string | string[]) => void;
             };
           };
         };
       }).chrome;
-      ch?.storage?.local?.get?.(
-        ['smp_saved_login_emails_v1', 'ivac_pro_profiles_v1', 'profiles'],
-        (items) => {
-          const fromStorage = [
-            ...collectEmailsFromList(items?.smp_saved_login_emails_v1),
-            ...collectEmailsFromList(items?.ivac_pro_profiles_v1),
-            ...collectEmailsFromList(items?.profiles),
-          ];
-          if (fromStorage.length > 0) {
-            setSavedLoginEmails((prev) =>
-              Array.from(new Set([...fromStorage, ...prev])).slice(0, 6)
-            );
-          }
+      ch?.storage?.local?.remove?.('smp_saved_login_emails_v1');
+      ch?.storage?.local?.get?.([EXT_LOGIN_EMAILS_KEY], (items) => {
+        const fromStorage = collectLoginEmailStrings(items?.[EXT_LOGIN_EMAILS_KEY]);
+        if (fromStorage.length > 0) {
+          setSavedLoginEmails((prev) =>
+            Array.from(new Set([...fromStorage, ...prev])).slice(0, 6)
+          );
         }
-      );
+      });
     } catch {
       // ignore
     }
@@ -1327,14 +1324,14 @@ export function SubscriptionGate({
                         <input
                           ref={loginEmailRef}
                           id="smp-login-email"
-                          name="email"
+                          name="smp_ext_login_email"
                           type="text"
                           inputMode="email"
                           autoCapitalize="none"
                           autoCorrect="off"
                           spellCheck={false}
                           required
-                          autoComplete="username email"
+                          autoComplete="username"
                           list={savedLoginEmails.length > 0 ? 'smp-saved-emails-list' : undefined}
                           value={loginEmail}
                           onPaste={handleLoginEmailPaste}
@@ -1363,29 +1360,11 @@ export function SubscriptionGate({
                         </button>
                       </div>
                       {savedLoginEmails.length > 0 && (
-                        <>
-                          <datalist id="smp-saved-emails-list">
-                            {savedLoginEmails.map((em) => (
-                              <option key={em} value={em} />
-                            ))}
-                          </datalist>
-                          <div className="flex flex-wrap items-center gap-1 pt-1">
-                            <span className="text-[10px] text-slate-500 dark:text-slate-400">
-                              {lang === 'en' ? 'Saved:' : 'সেভ করা:'}
-                            </span>
-                            {savedLoginEmails.map((em) => (
-                              <button
-                                key={em}
-                                type="button"
-                                onMouseDown={(ev) => ev.preventDefault()}
-                                onClick={() => applySavedEmail(em)}
-                                className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] hover:border-emerald-500 hover:text-emerald-700 dark:hover:text-emerald-300 px-1.5 py-0.5 text-[10px] font-mono text-slate-700 dark:text-slate-200 cursor-pointer truncate max-w-[220px]"
-                              >
-                                {em}
-                              </button>
-                            ))}
-                          </div>
-                        </>
+                        <datalist id="smp-saved-emails-list">
+                          {savedLoginEmails.map((em) => (
+                            <option key={em} value={em} />
+                          ))}
+                        </datalist>
                       )}
                     </div>
                     <div className="space-y-1">
@@ -1495,7 +1474,8 @@ export function SubscriptionGate({
                         spellCheck={false}
                         required
                         maxLength={160}
-                        autoComplete="email"
+                        name="smp_ext_signup_email"
+                        autoComplete="off"
                         value={signupEmail}
                         onPaste={(e) => {
                           const raw = e.clipboardData?.getData('text/plain') || e.clipboardData?.getData('text') || '';

@@ -116,6 +116,37 @@ export interface LiveSessionLogoutAlert {
   ts: number;
 }
 
+export type TabWatchdogReason = 'crashed' | 'discarded' | 'frozen' | 'stuck_loading' | 'manual';
+
+export interface TabWatchdogConfig {
+  enabled: boolean;
+  freezeTimeoutSec: number;
+  reloadCooldownSec: number;
+  maxReloadsPerTab: number;
+  bypassCache: boolean;
+}
+
+export interface TabWatchdogEvent {
+  id: string;
+  tabId: number;
+  profileId: string;
+  profileLabel: string;
+  reason: TabWatchdogReason;
+  staleSec: number;
+  url: string;
+  ok: boolean;
+  ts: number;
+}
+
+export interface TabWatchdogState {
+  enabled: boolean;
+  lastScanAt: number;
+  totalRecoveries: number;
+  frozenDetected: number;
+  crashedDetected: number;
+  trackedTabCount: number;
+}
+
 export interface LivePaymentLinkAlert {
   id: string;
   active: boolean;

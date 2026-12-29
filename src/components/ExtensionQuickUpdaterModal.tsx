@@ -31,6 +31,7 @@ import {
   openSafeExternalUrl,
   reloadChromeExtension,
   requestExtSyncLiveRules,
+  sendExtMessage,
 } from '../utils/extRuntime';
 import {BUILD_APP_VERSION} from '../utils/appVersion';
 
@@ -189,6 +190,7 @@ export function ExtensionQuickUpdaterModal({
               : `"${result.folderName}" ফোল্ডারে ${result.writtenCount}টি ফাইল (${result.buildId}) আপডেট সম্পন্ন! এক্সটেনশন স্বয়ংক্রিয়ভাবে রিলোড হচ্ছে...`,
         });
         setProgress({phase: 'reloading', written: result.writtenCount, total: result.writtenCount});
+        sendExtMessage({type: 'PREPARE_EXT_RELOAD_AFTER_UPDATE', buildId: result.buildId});
         window.setTimeout(() => {
           reloadChromeExtension();
         }, 900);

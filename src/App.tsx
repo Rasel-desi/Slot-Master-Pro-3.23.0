@@ -11,6 +11,13 @@ import {LiveBroadcastBanner} from './components/LiveBroadcastBanner';
 import {ExpiryRenewalBanner} from './components/ExpiryRenewalBanner';
 import {SelfRenewalModal} from './components/SelfRenewalModal';
 import {findProfileIdentityMismatches} from './components/PreDropReadinessBar';
+import {computeCooldownJitterSec, computeJitteredBackoffSec} from './utils/retryBackoff';
+import {
+  evaluateFailoverTrigger,
+  evaluateStrictPreUploadIdentity,
+  selectNextFailoverCandidate,
+  type FailoverRotationEvent,
+} from './utils/runnerSafeguards';
 import {SessionLimitOverlay, type SessionBlockState} from './components/SessionLimitOverlay';
 import {
   computeCloudProfileFingerprint,
@@ -134,6 +141,9 @@ import type {
   ScheduleConfig,
   SlotDropHistoryEntry,
   SmartRetryConfig,
+  TabWatchdogConfig,
+  TabWatchdogEvent,
+  TabWatchdogState,
   ThemeMode,
   VaultCredential,
   WebhookConfig,
@@ -171,6 +181,16 @@ import {
   getTriggerKey,
   mergeScheduleConfig,
 } from './utils/cronScheduler';
+import {
+  buildConcurrentOtpQueue,
+  evaluateSimOtpRouting,
+} from './utils/otpRouting';
+import {extractPaymentRefFromUrl} from './utils/agencyTargets';
+import {
+  DEFAULT_WATCHDOG_CONFIG,
+  sanitizeWatchdogConfig,
+  WATCHDOG_CONFIG_STORAGE_KEY,
+} from './utils/tabHealth';
 import {downloadPaymentSlipPng, printPaymentSlip, sharePaymentSlip} from './utils/paymentSlip';
 import {
   buildExtProfilePayload,
@@ -194,9 +214,14 @@ import {
   readExtLivePaymentLinkAlert,
   readExtLivePaymentSlipEvent,
   readExtLiveSessionLogoutAlert,
+  readExtTabWatchdogData,
+  reloadExtTab,
   readExtLiveTabStages,
   requestExtLiveDateServerCheck,
   requestExtPollOtpNow,
+  runExtTabWatchdogNow,
+  setExtTabWatchdogConfig,
+  clearExtTabWatchdogEvents,
   resendLiveOtp,
   saveExtUiState,
   sendExtMessage,
@@ -643,11 +668,73 @@ export default function App() {
     useState<LiveSessionLogoutAlert | null>(null);
   const [livePaymentLinkAlert, setLivePaymentLinkAlert] =
     useState<LivePaymentLinkAlert | null>(null);
+  const [tabWatchdogConfig, setTabWatchdogConfig] = useState<TabWatchdogConfig>(() => {
+    try {
+      const raw = window.localStorage.getItem(WATCHDOG_CONFIG_STORAGE_KEY);
+      if (raw) return sanitizeWatchdogConfig(JSON.parse(raw));
+    } catch {
+      // ignore storage errors
+    }
+    return {...DEFAULT_WATCHDOG_CONFIG};
+  });
+  const [tabWatchdogState, setTabWatchdogState] = useState<TabWatchdogState | null>(null);
+  const [tabWatchdogEvents, setTabWatchdogEvents] = useState<TabWatchdogEvent[]>([]);
   const [copiedPayLink, setCopiedPayLink] = useState(false);
+  const [copiedPayRef, setCopiedPayRef] = useState(false);
   const [dropFocusMode, setDropFocusMode] = useState(false);
+  const [juniorStaffMode, setJuniorStaffMode] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('smp_junior_staff_mode_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const handleToggleJuniorStaffMode = useCallback(() => {
+    setJuniorStaffMode((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('smp_junior_staff_mode_v1', next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
   const [otpRequestedAtByProfile, setOtpRequestedAtByProfile] = useState<Record<string, number>>(
     {}
   );
+  const [simFilter, setSimFilter] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('smp_otp_sim_filter') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [strictSimOnly, setStrictSimOnly] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('smp_otp_strict_sim') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const simFilterRef = useRef(simFilter);
+  simFilterRef.current = simFilter;
+  const strictSimOnlyRef = useRef(strictSimOnly);
+  strictSimOnlyRef.current = strictSimOnly;
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('smp_otp_sim_filter', simFilter);
+    } catch {
+      // ignore storage errors
+    }
+  }, [simFilter]);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('smp_otp_strict_sim', strictSimOnly ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [strictSimOnly]);
   const [slotDropHistory, setSlotDropHistory] = useState<SlotDropHistoryEntry[]>(() => {
     try {
       const raw = window.localStorage.getItem(STORAGE_SLOT_DROP_HISTORY_KEY);
@@ -735,6 +822,8 @@ export default function App() {
   >({});
   const boundTabsRef = useRef(boundTabs);
   boundTabsRef.current = boundTabs;
+  const [failoverHistory, setFailoverHistory] = useState<FailoverRotationEvent[]>([]);
+  const failoverCooldownByProfileRef = useRef<Record<string, number>>({});
 
   // Encrypted local Vault state (passphrase kept only in memory while unlocked)
   const [vaultInitialized, setVaultInitialized] = useState<boolean>(() => hasEncryptedVault());
@@ -1175,11 +1264,25 @@ export default function App() {
   const handleUpdateProfileCredentials = useCallback(
     (
       profileId: string,
-      patch: {phone?: string; portalPassword?: string; autoFillOtp?: boolean}
+      patch: {
+        phone?: string;
+        portalPassword?: string;
+        autoFillOtp?: boolean;
+        retryIntervalSec?: number;
+        smartDateRotation?: boolean;
+        autoFailoverOnBlock?: boolean;
+      }
     ) => {
+      const safePatch =
+        typeof patch.retryIntervalSec === 'number'
+          ? {
+              ...patch,
+              retryIntervalSec: Math.max(1, Math.min(60, Math.round(patch.retryIntervalSec))),
+            }
+          : patch;
       setProfiles((prev) => {
-        const next = prev.map((p) => (p.id === profileId ? {...p, ...patch} : p));
-        if (typeof patch.autoFillOtp === 'boolean' && isChromeExtension()) {
+        const next = prev.map((p) => (p.id === profileId ? {...p, ...safePatch} : p));
+        if (typeof safePatch.autoFillOtp === 'boolean' && isChromeExtension()) {
           const updatedTarget = next.find((p) => p.id === profileId);
           if (updatedTarget) {
             syncExtActiveProfile(updatedTarget, next);
@@ -1187,12 +1290,39 @@ export default function App() {
         }
         return next;
       });
-      if (typeof patch.autoFillOtp === 'boolean') {
+      if (typeof safePatch.retryIntervalSec === 'number') {
         const target = profilesRef.current.find((p) => p.id === profileId);
         addLog(
           'info',
-          `OTP mode switched to ${patch.autoFillOtp ? 'AUTO (Android Webhook)' : 'MANUAL (Type/Paste)'} for ${target?.label || 'profile'}.`,
-          `${target?.label || 'প্রোফাইল'}-এর OTP মোড ${patch.autoFillOtp ? 'অটো (Android Webhook)' : 'ম্যানুয়াল (হাতে লিখুন)'} করা হয়েছে।`,
+          `Retry speed for ${target?.label || 'profile'} overridden to ${safePatch.retryIntervalSec}s.`,
+          `${target?.label || 'প্রোফাইল'}-এর রিট্রাই স্পিড ${safePatch.retryIntervalSec} সেকেন্ড করা হয়েছে।`,
+          target
+        );
+      }
+      if (typeof safePatch.smartDateRotation === 'boolean') {
+        const target = profilesRef.current.find((p) => p.id === profileId);
+        addLog(
+          'info',
+          `Backup date auto-rotation ${safePatch.smartDateRotation ? 'enabled' : 'disabled'} for ${target?.label || 'profile'}.`,
+          `${target?.label || 'প্রোফাইল'}-এ বিকল্প তারিখে অটো-রোটেট ${safePatch.smartDateRotation ? 'চালু' : 'বন্ধ'} করা হয়েছে।`,
+          target
+        );
+      }
+      if (typeof safePatch.autoFailoverOnBlock === 'boolean') {
+        const target = profilesRef.current.find((p) => p.id === profileId);
+        addLog(
+          'info',
+          `Auto-failover rotation ${safePatch.autoFailoverOnBlock ? 'enabled' : 'disabled'} for ${target?.label || 'profile'}.`,
+          `${target?.label || 'প্রোফাইল'}-এ অটো-ফেইলওভার রোটেশন ${safePatch.autoFailoverOnBlock ? 'চালু' : 'বন্ধ'} করা হয়েছে।`,
+          target
+        );
+      }
+      if (typeof safePatch.autoFillOtp === 'boolean') {
+        const target = profilesRef.current.find((p) => p.id === profileId);
+        addLog(
+          'info',
+          `OTP mode switched to ${safePatch.autoFillOtp ? 'AUTO (Android Webhook)' : 'MANUAL (Type/Paste)'} for ${target?.label || 'profile'}.`,
+          `${target?.label || 'প্রোফাইল'}-এর OTP মোড ${safePatch.autoFillOtp ? 'অটো (Android Webhook)' : 'ম্যানুয়াল (হাতে লিখুন)'} করা হয়েছে।`,
           target
         );
       }
@@ -1730,15 +1860,15 @@ export default function App() {
       const target = profilesRef.current.find((p) => p.id === profileId);
       if (!target) return;
 
-      // Hard pre-upload safeguard: block upload when Passport or DOB mismatches extracted PDF #1
-      const identityMismatches = findProfileIdentityMismatches(target);
-      if (identityMismatches.length > 0) {
-        const summaryEn = identityMismatches.map((m) => m.reasonEn).join(' | ');
-        const summaryBn = identityMismatches.map((m) => m.reasonBn).join(' | ');
+      // Hard pre-upload safeguard: block upload when Passport or DOB fails strict verification
+      const idCheck = evaluateStrictPreUploadIdentity(target);
+      if (!idCheck.passed) {
+        const summaryEn = idCheck.blockers.map((m) => m.reasonEn).join(' | ');
+        const summaryBn = idCheck.blockers.map((m) => m.reasonBn).join(' | ');
         addLog(
           'error',
-          `Upload blocked for ${target.label}: ${summaryEn}`,
-          `${target.label}-এর আপলোড ব্লক করা হয়েছে: ${summaryBn}`,
+          `Strict Identity Block — Upload halted for ${target.label}: ${summaryEn}`,
+          `কঠোর পরিচয় যাচাই ব্লক — ${target.label}-এর আপলোড বন্ধ রাখা হয়েছে: ${summaryBn}`,
           target
         );
         return;
@@ -1891,6 +2021,55 @@ export default function App() {
       pdfTimersRef.current[profileId] = timers;
     },
     [addLog, clearPdfTimers]
+  );
+
+  // Staggered multi-profile PDF upload / retry sequence runner with strict Passport/DOB gate
+  const runBatchPdfUploadQueue = useCallback(
+    (profileIds: string[], onlyFailed = false) => {
+      const uniqueIds = Array.from(new Set(profileIds.filter(Boolean)));
+      if (uniqueIds.length === 0) return;
+
+      const allowedIds: string[] = [];
+      const blockedLabels: string[] = [];
+      for (const pid of uniqueIds) {
+        const prof = profilesRef.current.find((p) => p.id === pid);
+        if (!prof) continue;
+        const idCheck = evaluateStrictPreUploadIdentity(prof);
+        if (!idCheck.passed) {
+          blockedLabels.push(prof.label);
+          addLog(
+            'error',
+            `Batch upload blocked for ${prof.label}: ${idCheck.blockers.map((b) => b.reasonEn).join(' | ')}`,
+            `ব্যাচ আপলোড ব্লক (${prof.label}): ${idCheck.blockers.map((b) => b.reasonBn).join(' | ')}`,
+            prof
+          );
+          continue;
+        }
+        allowedIds.push(pid);
+      }
+
+      if (allowedIds.length === 0) {
+        addLog(
+          'warn',
+          `Batch upload aborted — all ${blockedLabels.length} profile(s) failed Passport/DOB verification.`,
+          `ব্যাচ আপলোড স্থগিত — ${blockedLabels.length}টি প্রোফাইলের পাসপোর্ট/জন্মতারিখ যাচাই ব্যর্থ।`
+        );
+        return;
+      }
+
+      addLog(
+        'upload',
+        `${onlyFailed ? 'Retrying failed PDFs' : 'Starting multi-profile PDF upload'} across ${allowedIds.length} verified profile(s)${blockedLabels.length > 0 ? ` (${blockedLabels.length} blocked for Passport/DOB)` : ''}...`,
+        `${allowedIds.length}টি ভেরিফায়েড প্রোফাইলে ${onlyFailed ? 'ব্যর্থ PDF রিট্রাই' : 'মাল্টি-প্রোফাইল PDF আপলোড'} শুরু হচ্ছে${blockedLabels.length > 0 ? ` (${blockedLabels.length}টি পাসপোর্ট/জন্মতারিখ ত্রুটিতে ব্লকড)` : ''}...`
+      );
+      allowedIds.forEach((pid, idx) => {
+        window.setTimeout(() => {
+          if (!profilesRef.current.some((p) => p.id === pid)) return;
+          runPdfUploadQueue(pid, onlyFailed);
+        }, idx * 450);
+      });
+    },
+    [addLog, runPdfUploadQueue]
   );
 
   // Trigger OTP sent/received alert (for active profile)
@@ -2403,10 +2582,22 @@ export default function App() {
       const currentStatus = profileStatesRef.current[target.id]?.status;
       if (currentStatus === 'running') return false;
 
+      const isDemoProfile = Boolean(target.isDemo || target.id === DEMO_PROFILE_ID);
+      if (!isDemoProfile) {
+        const idCheck = evaluateStrictPreUploadIdentity(target);
+        if (!idCheck.passed) {
+          addLog(
+            'error',
+            `Start blocked for ${target.label} — Passport/DOB verification failed: ${idCheck.blockers.map((b) => b.reasonEn).join(' | ')}`,
+            `${target.label} চালু করা হয়নি — পাসপোর্ট/জন্মতারিখ যাচাই ব্যর্থ: ${idCheck.blockers.map((b) => b.reasonBn).join(' | ')}`,
+            target
+          );
+          return false;
+        }
+      }
       const safeRetry = Math.max(1, Math.min(60, Number(target.retryIntervalSec) || 2));
       const mission =
         IVAC_MISSIONS.find((m) => m.id === target.missionId) || IVAC_MISSIONS[0];
-      const isDemoProfile = Boolean(target.isDemo || target.id === DEMO_PROFILE_ID);
       dateIdxMapRef.current[target.id] = 0;
 
       const nextState: RoundRobinState = {
@@ -2595,6 +2786,90 @@ export default function App() {
       );
     }
   }, [addLog, clearBatchStartTimers, startProfile, updateProfileState]);
+
+  const handleRotateFailoverNow = useCallback(() => {
+    const running = profilesRef.current.find(
+      (p) =>
+        !p.isDemo &&
+        p.id !== DEMO_PROFILE_ID &&
+        profileStatesRef.current[p.id]?.status === 'running'
+    );
+    if (!running) {
+      addLog(
+        'warn',
+        'No active running profile to rotate from.',
+        'রোটেট করার জন্য কোনো সক্রিয় চলমান প্রোফাইল নেই।'
+      );
+      return;
+    }
+    const nowMs = Date.now();
+    const {candidate, skippedForIdentity} = selectNextFailoverCandidate({
+      currentProfileId: running.id,
+      profiles: profilesRef.current,
+      profileStates: profileStatesRef.current,
+      demoProfileId: DEMO_PROFILE_ID,
+      recentFailoverCooldowns: failoverCooldownByProfileRef.current,
+      nowMs,
+    });
+    if (!candidate) {
+      addLog(
+        'warn',
+        skippedForIdentity.length > 0
+          ? `No verified standby profile available (${skippedForIdentity.length} blocked for Passport/DOB mismatch).`
+          : 'No standby active profile available for failover rotation.',
+        skippedForIdentity.length > 0
+          ? `কোনো ভেরিফায়েড স্ট্যান্ডবাই প্রোফাইল পাওয়া যায়নি (${skippedForIdentity.length}টি পাসপোর্ট/জন্মতারিখ ত্রুটিতে ব্লকড)।`
+          : 'ফেইলওভার রোটেশনের জন্য কোনো স্ট্যান্ডবাই প্রোফাইল প্রস্তুত নেই।',
+        running
+      );
+      return;
+    }
+
+    failoverCooldownByProfileRef.current[running.id] = nowMs + 90_000;
+    const prevRunningState = profileStatesRef.current[running.id];
+    const candPrev =
+      profileStatesRef.current[candidate.id] ||
+      buildInitialProfileStates([candidate])[candidate.id];
+
+    const nextStates = {
+      ...profileStatesRef.current,
+      [running.id]: {
+        ...prevRunningState,
+        status: 'paused' as const,
+      },
+      [candidate.id]: {
+        ...candPrev,
+        status: 'running' as const,
+        stage: 'slot' as const,
+        currentDate: candidate.preferredDates[0] || candPrev.currentDate,
+        currentDateAttempt: 1,
+        nextInSec: 1,
+      },
+    };
+    profileStatesRef.current = nextStates;
+    setProfileStates(nextStates);
+    setActiveProfileId(candidate.id);
+    syncExtActiveProfile(candidate, profilesRef.current);
+
+    const rotEvent: FailoverRotationEvent = {
+      id: `rot_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+      at: nowMs,
+      fromId: running.id,
+      fromLabel: running.label,
+      toId: candidate.id,
+      toLabel: candidate.label,
+      reason: 'empty_cycles',
+      detailEn: 'Manual failover rotation triggered',
+      detailBn: 'ম্যানুয়াল ফেইলওভার রোটেশন চালু হয়েছে',
+    };
+    setFailoverHistory((prev) => [rotEvent, ...prev].slice(0, 8));
+    addLog(
+      'warn',
+      `Failover Rotated: paused ${running.label} and activated ${candidate.label}.`,
+      `ফেইলওভার রোটেশন: ${running.label} পজ করে ${candidate.label} চালু করা হয়েছে।`,
+      candidate
+    );
+  }, [addLog]);
 
   // Cron-style auto-scheduler polling loop (only runs when scheduler is enabled -> 0 CPU when off)
   useEffect(() => {
@@ -3096,15 +3371,19 @@ export default function App() {
         if (!smartRetryRef.current.cooldownUntil || smartRetryRef.current.cooldownUntil <= now) {
           const spec = RETRY_PRESETS[smartRetryRef.current.preset] || RETRY_PRESETS.balanced;
           const nextBlocks = smartRetryRef.current.consecutiveBlocks + 1;
-          const cooldownSec = Math.min(60, spec.baseCooldownSec * Math.min(4, 2 ** (nextBlocks - 1)));
+          const cooldownSec = computeCooldownJitterSec({
+            baseCooldownSec: spec.baseCooldownSec,
+            consecutiveBlocks: nextBlocks,
+            preset: smartRetryRef.current.preset,
+          });
           const reasonEn =
             status.httpStatus === 429
-              ? `HTTP 429 rate-limit detected — cooling down ${cooldownSec}s.`
-              : `Cloudflare/busy response (HTTP ${status.httpStatus || 'busy'}) — cooling down ${cooldownSec}s.`;
+              ? `HTTP 429 rate-limit detected — jittered cooldown ${cooldownSec}s.`
+              : `Cloudflare/busy response (HTTP ${status.httpStatus || 'busy'}) — jittered cooldown ${cooldownSec}s.`;
           const reasonBn =
             status.httpStatus === 429
-              ? `HTTP 429 রেট-লিমিট ধরা পড়েছে — ${cooldownSec} সেকেন্ড অটো-কুলডাউন চলছে।`
-              : `ক্লাউডফ্লেয়ার/সার্ভার ব্যস্ত (HTTP ${status.httpStatus || 'busy'}) — ${cooldownSec} সেকেন্ড অটো-কুলডাউন।`;
+              ? `HTTP 429 রেট-লিমিট ধরা পড়েছে — ${cooldownSec} সেকেন্ড জিটার অটো-কুলডাউন চলছে।`
+              : `ক্লাউডফ্লেয়ার/সার্ভার ব্যস্ত (HTTP ${status.httpStatus || 'busy'}) — ${cooldownSec} সেকেন্ড জিটার অটো-কুলডাউন।`;
           setSmartRetry((prev) => ({
             ...prev,
             cooldownUntil: now + cooldownSec * 1000,
@@ -3300,9 +3579,10 @@ export default function App() {
 
         changed = true;
         const safeRetry = Math.max(1, Math.min(60, Number(p.retryIntervalSec) || 2));
-        const clampedNext = Math.min(prev.nextInSec, safeRetry);
+        const maxJitteredCeil = Math.min(60, Math.max(safeRetry * 1.4, safeRetry + 2));
+        const clampedNext = Math.min(prev.nextInSec, maxJitteredCeil);
 
-        // Respect each profile's own retryIntervalSec countdown on every stage & round-robin tick
+        // Respect each profile's own retryIntervalSec with dynamic jitter backoff on every tick
 
         if (isDemoProfile) {
           if (prev.stage === 'login' || prev.stage === 'mission' || prev.stage === 'upload' || prev.stage === 'otp') {
@@ -3424,26 +3704,31 @@ export default function App() {
             continue;
           }
 
-          // Auto-Failover to Next Ready Profile on Block / Exhausted Retries
+          // Auto-Failover to Next Verified Active Profile on Cloudflare Block / Tab Error / Empty Cycles
           if (!isDemoProfile && p.autoFailoverOnBlock !== false) {
-            const tabBlocked = liveTabStagesRef.current.some(
-              (st) => st.stage === 'error_recovery' && (st.retryCount || 0) >= 3
-            );
-            const maxCyclesBeforeFailover = Math.max(2, p.maxAttemptsPerDate || 3);
-            const exhaustedCycles = completedCycle && nextCycle >= maxCyclesBeforeFailover;
-            if (tabBlocked || exhaustedCycles) {
-              const nextCandidate = profilesRef.current.find(
-                (cand) =>
-                  cand.id !== p.id &&
-                  !cand.isDemo &&
-                  cand.id !== DEMO_PROFILE_ID &&
-                  cand.preferredDates.length > 0 &&
-                  !cand.lastConfirmed &&
-                  nextStates[cand.id]?.status !== 'running' &&
-                  nextStates[cand.id]?.status !== 'completed' &&
-                  findProfileIdentityMismatches(cand).length === 0
-              );
+            const nowMs = Date.now();
+            const failoverEval = evaluateFailoverTrigger({
+              profile: p,
+              liveTabStages: liveTabStagesRef.current,
+              boundTabId: boundTabsRef.current[p.id]?.tabId ?? null,
+              smartRetry: smartRetryRef.current,
+              serverHttpStatus: serverSyncRef.current.httpStatus ?? null,
+              serverLiveStatus: serverSyncRef.current.liveStatus ?? null,
+              completedCycle,
+              nextCycle,
+              nowMs,
+            });
+            if (failoverEval.shouldFailover && failoverEval.reason) {
+              const {candidate: nextCandidate, skippedForIdentity} = selectNextFailoverCandidate({
+                currentProfileId: p.id,
+                profiles: profilesRef.current,
+                profileStates: nextStates,
+                demoProfileId: DEMO_PROFILE_ID,
+                recentFailoverCooldowns: failoverCooldownByProfileRef.current,
+                nowMs,
+              });
               if (nextCandidate) {
+                failoverCooldownByProfileRef.current[p.id] = nowMs + 90_000;
                 nextStates[p.id] = {
                   ...prev,
                   status: 'paused',
@@ -3463,10 +3748,22 @@ export default function App() {
                   currentDateAttempt: 1,
                   nextInSec: 1,
                 };
+                const rotEvent: FailoverRotationEvent = {
+                  id: `rot_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+                  at: nowMs,
+                  fromId: p.id,
+                  fromLabel: p.label,
+                  toId: nextCandidate.id,
+                  toLabel: nextCandidate.label,
+                  reason: failoverEval.reason,
+                  detailEn: failoverEval.detailEn,
+                  detailBn: failoverEval.detailBn,
+                };
+                setFailoverHistory((old) => [rotEvent, ...old].slice(0, 8));
                 pendingLogs.push({
                   level: 'warn',
-                  en: `Auto-Failover: ${p.label} ${tabBlocked ? 'hit repeated IVAC block/errors' : `completed ${nextCycle} empty cycles`}. Switched automatically to ${nextCandidate.label}.`,
-                  bn: `অটো-ফেইলওভার: ${p.label} ${tabBlocked ? 'IVAC ব্লক/ত্রুটিতে আটকে গেছে' : `${nextCycle} বার খালি চেক শেষ করেছে`}। স্বয়ংক্রিয়ভাবে পরবর্তী প্রোফাইল ${nextCandidate.label} চালু করা হয়েছে।`,
+                  en: `Auto-Failover: ${p.label} — ${failoverEval.detailEn}. Rotated to verified profile ${nextCandidate.label}${skippedForIdentity.length > 0 ? ` (${skippedForIdentity.length} skipped for Passport/DOB)` : ''}.`,
+                  bn: `অটো-ফেইলওভার: ${p.label} — ${failoverEval.detailBn}। ভেরিফায়েড প্রোফাইল ${nextCandidate.label}-এ অটো-রোটেট করা হয়েছে${skippedForIdentity.length > 0 ? ` (${skippedForIdentity.length}টি পাসপোর্ট/জন্মতারিখ ত্রুটিতে বাদ)` : ''}।`,
                   profile: nextCandidate,
                 });
                 setActiveProfileId(nextCandidate.id);
@@ -3476,14 +3773,20 @@ export default function App() {
             }
           }
 
+          const nextJitterSec = computeJitteredBackoffSec({
+            baseIntervalSec: safeRetry,
+            preset: smartRetryRef.current.preset,
+            consecutiveBlocks: smartRetryRef.current.consecutiveBlocks,
+            cycle: nextCycle,
+          });
           pendingLogs.push({
             level: 'info',
             en: isDemoProfile
-              ? `[Demo] Checking ${date} (attempt ${nextAttempt}, interval ${safeRetry}s) — no slot open yet.`
-              : `Live monitoring ${date} on IVAC tab (attempt ${nextAttempt}, interval ${safeRetry}s) — waiting for real open slot.`,
+              ? `[Demo] Checking ${date} (attempt ${nextAttempt}, next ~${nextJitterSec}s w/ jitter) — no slot open yet.`
+              : `Live monitoring ${date} on IVAC tab (attempt ${nextAttempt}, next ~${nextJitterSec}s w/ jitter) — waiting for real open slot.`,
             bn: isDemoProfile
-              ? `[ডেমো] ${date} তারিখ চেক করা হচ্ছে (চেষ্টা ${nextAttempt}, রিট্রাই ${safeRetry}সে.) — এখনো খালি নেই।`
-              : `লাইভ সার্ভারে ${date} তারিখ চেক চলছে (চেষ্টা ${nextAttempt}, রিট্রাই ${safeRetry}সে.) — আসল স্লট ওপেন হলেই বুকিং ধাপে যাবে।`,
+              ? `[ডেমো] ${date} তারিখ চেক করা হচ্ছে (চেষ্টা ${nextAttempt}, পরের হিট ~${nextJitterSec}সে. জিটারসহ) — এখনো খালি নেই।`
+              : `লাইভ সার্ভারে ${date} তারিখ চেক চলছে (চেষ্টা ${nextAttempt}, পরের হিট ~${nextJitterSec}সে. জিটারসহ) — আসল স্লট ওপেন হলেই বুকিং ধাপে যাবে।`,
             profile: p,
           });
           nextStates[p.id] = {
@@ -3493,7 +3796,7 @@ export default function App() {
             cycle: nextCycle,
             currentDate: date,
             currentDateAttempt: completedCycle ? 1 : dateAttempt,
-            nextInSec: safeRetry,
+            nextInSec: nextJitterSec,
           };
         }
       }
@@ -3614,43 +3917,21 @@ export default function App() {
 
   const handleIncomingAndroidOtp = useCallback(
     (evt: AndroidOtpEvent, fromExtStorage = false, pairingCode?: string) => {
-      const normalizedCode = (pairingCode || '').trim().toUpperCase();
-      const simDigits = (evt.simPhone || '').replace(/\D/g, '').slice(-10);
-      const getPrimaryLast10 = (p?: ProfileSettings) =>
-        (p?.phone || p?.extractedApplicant?.mobileNo || '').replace(/\D/g, '').slice(-10);
+      const routing = evaluateSimOtpRouting(evt, profilesRef.current, {
+        signInProfileId: lastSignInProfileIdRef.current,
+        pairingCode,
+        activeProfile: activeProfileRef.current,
+        simFilter: simFilterRef.current,
+        strictSimOnly: strictSimOnlyRef.current,
+      });
 
-      const simTarget =
-        simDigits.length >= 10
-          ? profilesRef.current.find((p) => {
-              const pPrimary = getPrimaryLast10(p);
-              return pPrimary.length >= 10 && pPrimary === simDigits;
-            })
-          : undefined;
-      const signInTarget = lastSignInProfileIdRef.current
-        ? profilesRef.current.find((p) => p.id === lastSignInProfileIdRef.current)
-        : undefined;
-      const pairingTarget = normalizedCode
-        ? profilesRef.current.find(
-            (p) => (p.androidPairingCode || '').trim().toUpperCase() === normalizedCode
-          )
-        : undefined;
-
-      // Strict primary-profile mobile check: if incoming SMS reports a SIM phone that does NOT match
-      // any profile's primary phone (or mismatches the targeted profile's primary phone), block auto-fill!
-      const candidateProfile = simTarget || signInTarget || pairingTarget || activeProfileRef.current;
-      const expectedPrimary10 = getPrimaryLast10(candidateProfile);
-      if (simDigits.length >= 10 && expectedPrimary10.length >= 10 && simDigits !== expectedPrimary10) {
-        addLog(
-          'warn',
-          `Ignored OTP ${evt.otpCode} from mismatched mobile (${evt.simPhone}) — only ${candidateProfile?.label || 'active profile'}'s primary mobile number is allowed.`,
-          `ভিন্ন মোবাইল নাম্বার (${evt.simPhone}) থেকে আসা OTP ${evt.otpCode} ব্লক করা হয়েছে — শুধুমাত্র ${candidateProfile?.label || 'প্রোফাইল'}-এর মূল মোবাইল নাম্বারের OTP কাজ করবে।`,
-          candidateProfile
-        );
+      if (routing.status === 'blocked_mismatch' || routing.status === 'blocked_sim_filter') {
+        addLog('warn', routing.reasonEn, routing.reasonBn, routing.targetProfile || undefined);
         return;
       }
 
       setOtpEvents((prev) => [evt, ...prev.filter((x) => x.id !== evt.id)].slice(0, 30));
-      const targetProfile = candidateProfile;
+      const targetProfile = routing.targetProfile;
 
       if (targetProfile) {
         setOtpRequestedAtByProfile((prev) => {
@@ -3667,12 +3948,12 @@ export default function App() {
           'info',
           `SMS OTP ${evt.otpCode} received (${evt.sender}) — Manual OTP mode active for ${targetProfile?.label || 'profile'}. Type OTP manually or switch to Auto.`,
           `SMS OTP ${evt.otpCode} এসেছে (${evt.sender}) — ${targetProfile?.label || 'প্রোফাইল'}-এ ম্যানুয়াল OTP চালু আছে। হাতে OTP লিখুন অথবা অটো মোডে নিন।`,
-          targetProfile
+          targetProfile ?? undefined
         );
         return;
       }
 
-      triggerOtpAlert(evt.otpCode, evt.kind, targetProfile);
+      triggerOtpAlert(evt.otpCode, evt.kind, targetProfile ?? undefined);
       if (isChromeExtension() && evt.otpCode && !fromExtStorage) {
         pushOtpToLiveTab(evt.otpCode, {
           autoSubmit: true,
@@ -3738,27 +4019,28 @@ export default function App() {
     smartRetry.cooldownUntil,
   ]);
 
+  const otpQueue = useMemo(
+    () =>
+      buildConcurrentOtpQueue(
+        otpRequestedAtByProfile,
+        profiles,
+        profileStates,
+        otpTimerNow,
+        45
+      ),
+    [otpRequestedAtByProfile, otpTimerNow, profileStates, profiles]
+  );
+
   const delayedOtpAlert = useMemo(() => {
-    let best: {profileId: string; profileLabel: string; elapsedSec: number; phone?: string} | null =
-      null;
-    for (const [profileId, startedAt] of Object.entries(otpRequestedAtByProfile)) {
-      const st = profileStates[profileId];
-      if (st?.loginOtp && st.loginOtp.length >= 4) continue;
-      const elapsedSec = Math.floor((otpTimerNow - startedAt) / 1000);
-      if (elapsedSec >= 45 && (!best || elapsedSec > best.elapsedSec)) {
-        const prof = profiles.find((p) => p.id === profileId);
-        if (prof) {
-          best = {
-            profileId,
-            profileLabel: prof.label,
-            elapsedSec,
-            phone: prof.simPhone || prof.phone,
-          };
-        }
-      }
-    }
-    return best;
-  }, [otpRequestedAtByProfile, otpTimerNow, profileStates, profiles]);
+    const first = otpQueue.find((q) => q.resendRecommended);
+    if (!first) return null;
+    return {
+      profileId: first.profileId,
+      profileLabel: first.profileLabel,
+      elapsedSec: first.elapsedSec,
+      phone: first.simPhone || undefined,
+    };
+  }, [otpQueue]);
 
   // Inside Chrome Extension: receive real-time OTPs, OTP expiry timer, per-tab stage tracker, Captcha & Session Logout alerts from background.js/content.js
   useEffect(() => {
@@ -3791,6 +4073,11 @@ export default function App() {
     });
     void readExtLiveTabStages().then((tabs) => {
       setLiveTabStages(tabs);
+    });
+    void readExtTabWatchdogData().then((wd) => {
+      if (wd.config) setTabWatchdogConfig(sanitizeWatchdogConfig(wd.config));
+      if (wd.state) setTabWatchdogState(wd.state);
+      if (wd.events.length > 0) setTabWatchdogEvents(wd.events);
     });
     void readExtLiveCaptchaAlert().then((alert) => {
       if (alert?.active) {
@@ -3871,6 +4158,12 @@ export default function App() {
       },
       onLiveTabStages: (tabs) => {
         setLiveTabStages(tabs);
+      },
+      onTabWatchdogState: (state) => {
+        setTabWatchdogState(state);
+      },
+      onTabWatchdogEvents: (events) => {
+        setTabWatchdogEvents(events);
       },
       onLiveCaptchaAlert: (alert) => {
         if (!alert.active) {
@@ -5437,6 +5730,8 @@ export default function App() {
         profileStates={profileStates}
         selectedProfileIds={selectedProfileIds}
         sirenActive={sirenActive}
+        audioEnabled={audio.enabled}
+        audioVolume={audio.volume}
         onStopSiren={handleStopEmergencySiren}
         onCheckLiveDateServer={handleCheckRealDateServer}
         onStartSelected={() => handleStartSelected()}
@@ -5520,6 +5815,45 @@ export default function App() {
                     : 'লিংক কপি'}
                 </span>
               </button>
+              {(() => {
+                const matchedProf = profiles.find(
+                  (p) => p.id === livePaymentLinkAlert.profileId
+                );
+                const refOrTrx = extractPaymentRefFromUrl(
+                  livePaymentLinkAlert.url,
+                  matchedProf?.lastConfirmed?.refId ||
+                    matchedProf?.extractedApplicant?.bgdrNo ||
+                    ''
+                );
+                if (!refOrTrx) return null;
+                return (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(refOrTrx);
+                        setCopiedPayRef(true);
+                        window.setTimeout(() => setCopiedPayRef(false), 1800);
+                      } catch {
+                        // ignore clipboard errors
+                      }
+                    }}
+                    title={refOrTrx}
+                    className="inline-flex items-center gap-1 rounded-lg bg-black/20 hover:bg-black/30 px-2.5 py-1.5 text-xs font-mono font-bold text-white cursor-pointer"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>
+                      {copiedPayRef
+                        ? lang === 'en'
+                          ? 'Ref Copied!'
+                          : 'ID কপি!'
+                        : lang === 'en'
+                        ? `Ref: ${refOrTrx.slice(0, 12)}`
+                        : `ID: ${refOrTrx.slice(0, 12)}`}
+                    </span>
+                  </button>
+                );
+              })()}
               <button
                 type="button"
                 onClick={() => {
@@ -5738,6 +6072,41 @@ export default function App() {
             liveCaptchaAlert={liveCaptchaAlert}
             liveSessionLogoutAlert={liveSessionLogoutAlert}
             onFocusLiveTab={(tabId) => focusExtTab(tabId)}
+            onReloadLiveTab={(tabId) => {
+              const ok = reloadExtTab(tabId);
+              if (ok) {
+                addLog(
+                  'info',
+                  `Reloaded frozen/stale IVAC tab #${tabId} for recovery.`,
+                  `ফ্রিজ হওয়া IVAC ট্যাব #${tabId} রিকভারির জন্য রিলোড করা হয়েছে।`
+                );
+              }
+            }}
+            tabWatchdogConfig={tabWatchdogConfig}
+            tabWatchdogState={tabWatchdogState}
+            tabWatchdogEvents={tabWatchdogEvents}
+            onTabWatchdogConfigChange={(next) => {
+              const safe = sanitizeWatchdogConfig(next);
+              setTabWatchdogConfig(safe);
+              try {
+                window.localStorage.setItem(WATCHDOG_CONFIG_STORAGE_KEY, JSON.stringify(safe));
+              } catch {
+                // ignore storage errors
+              }
+              setExtTabWatchdogConfig(safe);
+            }}
+            onTabWatchdogScanNow={() => {
+              runExtTabWatchdogNow();
+              addLog(
+                'info',
+                'Triggered immediate browser tab recovery watchdog scan.',
+                'ফ্রিজ/ক্র্যাশ হওয়া ট্যাব শনাক্ত করতে তাৎক্ষণিক ওয়াচডগ স্ক্যান চালু হয়েছে।'
+              );
+            }}
+            onTabWatchdogClearEvents={() => {
+              setTabWatchdogEvents([]);
+              clearExtTabWatchdogEvents();
+            }}
             onDismissCaptchaAlert={() => {
               setLiveCaptchaAlert(null);
               clearExtCaptchaAlert();
@@ -5750,6 +6119,23 @@ export default function App() {
             onToggleDropFocusMode={() => setDropFocusMode((prev) => !prev)}
             deviceHeartbeats={deviceHeartbeats}
             delayedOtpAlert={delayedOtpAlert}
+            otpQueue={otpQueue}
+            simFilter={simFilter}
+            strictSimOnly={strictSimOnly}
+            onSimFilterChange={setSimFilter}
+            onStrictSimOnlyChange={setStrictSimOnly}
+            onWarmUpTabs={() => {
+              const selected = profiles.filter((p) => !p.isDemo && selectedProfileIds.includes(p.id));
+              const targets = selected.length > 0 ? selected : profiles.filter((p) => !p.isDemo).slice(0, 4);
+              for (const target of targets) {
+                handleLaunchProfileTab(target);
+              }
+              addLog(
+                'info',
+                `Warmed up ${targets.length} IVAC tab(s) ahead of slot drop.`,
+                `স্লট ড্রপের আগে ${targets.length}টি IVAC ট্যাব ওয়ার্ম-আপ করা হয়েছে।`
+              );
+            }}
             onSendDelayedOtpTelegramAlert={handleSendDelayedOtpTelegramAlert}
             slotDropHistory={slotDropHistory}
             onLogManualSlotOpening={(missionName, centerName, dateCount) => {
@@ -5766,6 +6152,8 @@ export default function App() {
             onSelectActiveOperator={setActiveOperator}
             onAddOperator={handleAddOperator}
             onRemoveOperator={handleRemoveOperator}
+            failoverHistory={failoverHistory}
+            onRotateFailoverNow={handleRotateFailoverNow}
             onLog={(level, en, bn) => addLog(level, en, bn)}
           />
         )}
@@ -5791,6 +6179,7 @@ export default function App() {
               onImportProfiles={handleImportProfiles}
               onBulkCreateOrMergeProfiles={handleBulkCreateOrMergeProfiles}
               onRunPdfUploadQueue={runPdfUploadQueue}
+              onRunBatchPdfUploadQueue={runBatchPdfUploadQueue}
               onDownloadSlip={handleDownloadSlip}
               onPrintSlip={handlePrintSlip}
               onShareSlip={handleShareSlip}
@@ -5854,6 +6243,8 @@ export default function App() {
               onDeleteCredential={handleDeleteCredential}
               onUpdateProfile={updateProfile}
               vaultCloudSync={vaultCloudSyncProps}
+              juniorStaffMode={juniorStaffMode}
+              onToggleJuniorStaffMode={handleToggleJuniorStaffMode}
             />
           </Suspense>
         )}
@@ -6119,6 +6510,70 @@ export default function App() {
             theme={theme}
             audio={audio}
             schedule={schedule}
+            onRestoreBackup={(payload, sel) => {
+              const restoredPartsEn: string[] = [];
+              const restoredPartsBn: string[] = [];
+
+              if (sel.restoreProfiles && Array.isArray(payload.profiles) && payload.profiles.length > 0) {
+                setProfiles((prev) => {
+                  if (sel.replaceExistingProfiles) {
+                    const demoKeep = prev.filter((p) => p.isDemo || p.id === DEMO_PROFILE_ID);
+                    const incoming = payload.profiles!.filter((p) => p && typeof p.id === 'string');
+                    const hasDemo = incoming.some((p) => p.isDemo || p.id === DEMO_PROFILE_ID);
+                    return hasDemo ? incoming : [...incoming, ...demoKeep];
+                  }
+                  const map = new Map(prev.map((p) => [p.id, p]));
+                  for (const incoming of payload.profiles!) {
+                    if (incoming && typeof incoming.id === 'string') {
+                      map.set(incoming.id, incoming);
+                    }
+                  }
+                  return Array.from(map.values());
+                });
+                restoredPartsEn.push(`${payload.profiles.length} profile(s)`);
+                restoredPartsBn.push(`${payload.profiles.length}টি প্রোফাইল`);
+              }
+
+              if (sel.restoreVaultBlob && payload.credentialsMetadata?.encryptedVaultBlob) {
+                restoreRawEncryptedVaultBlob(payload.credentialsMetadata.encryptedVaultBlob);
+                setVaultInitialized(true);
+                setVaultUnlocked(false);
+                setVaultPassphrase(null);
+                setVaultCredentials([]);
+                setVaultError(null);
+                restoredPartsEn.push('encrypted vault blob');
+                restoredPartsBn.push('এনক্রিপ্টেড ভল্ট');
+              }
+
+              if (sel.restoreWebhooks && payload.webhooks) {
+                setWebhook(payload.webhooks);
+                restoredPartsEn.push('webhooks');
+                restoredPartsBn.push('ওয়েবহুক');
+              }
+
+              if (sel.restorePreferences && payload.preferences) {
+                if (payload.preferences.lang === 'en' || payload.preferences.lang === 'bn') {
+                  setLang(payload.preferences.lang);
+                }
+                if (payload.preferences.theme === 'dark' || payload.preferences.theme === 'light') {
+                  setTheme(payload.preferences.theme);
+                }
+                if (payload.preferences.audio) {
+                  setAudio(payload.preferences.audio);
+                }
+                if (payload.preferences.schedule) {
+                  setSchedule(payload.preferences.schedule);
+                }
+                restoredPartsEn.push('preferences');
+                restoredPartsBn.push('সেটিংস');
+              }
+
+              addLog(
+                'success',
+                `Restored from encrypted backup: ${restoredPartsEn.join(', ') || 'nothing'}.`,
+                `এনক্রিপ্টেড ব্যাকআপ থেকে রিস্টোর হয়েছে: ${restoredPartsBn.join(', ') || 'কিছুই না'}।`
+              );
+            }}
             onLog={(level, en, bn) => addLog(level, en, bn)}
           />
         </Suspense>

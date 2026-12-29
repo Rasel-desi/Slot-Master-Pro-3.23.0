@@ -48,14 +48,16 @@ import {
   LogOut,
   Wifi,
   WifiOff,
+  Activity,
 } from 'lucide-react';
-import {useMemo, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {AnimatePresence, motion} from 'motion/react';
 import {COPY} from '../data/i18n';
 import {IVAC_MISSIONS, PAYMENT_PROVIDERS} from '../data/ivacCatalog';
 import {matchProfileFieldsFromApplicant} from '../utils/pdfExtractor';
 import {isChromeExtension, type ExtLiveCaptchaAlert} from '../utils/extRuntime';
 import {AgencyFinanceDashboard} from './AgencyFinanceDashboard';
+import {AgencyOperatorSwitcher} from './AgencyOperatorSwitcher';
 import {BookingHistoryCard, printBookingReceiptIframe} from './BookingHistoryCard';
 import {PreDropReadinessBar, evaluateProfilesReadiness} from './PreDropReadinessBar';
 import {ProfileOtpTimerBar} from './ProfileOtpTimerBar';
@@ -63,7 +65,27 @@ import {ProfileStatusMatrix} from './ProfileStatusMatrix';
 import {ScheduleTimerBar} from './ScheduleTimerBar';
 import {SlotDropHistoryChart} from './SlotDropHistoryChart';
 import {SmartRetryBar} from './SmartRetryBar';
+import {FailoverRecoveryBadge} from './FailoverRecoveryBadge';
 import {SplitConsoleDock} from './SplitConsoleDock';
+import {OtpQueueStrip} from './OtpQueueStrip';
+import {SessionExpiryWarningBar} from './SessionExpiryWarningBar';
+import type {ConcurrentOtpQueueItem} from '../utils/otpRouting';
+import {evaluateSessionExpiryWarnings} from '../utils/sessionHealth';
+import {
+  appendLatencySample,
+  evaluateLatencyHealth,
+  type LatencySample,
+} from '../utils/latencyMonitor';
+import {
+  evaluateStrictPreUploadIdentity,
+  type FailoverRotationEvent,
+} from '../utils/runnerSafeguards';
+import {
+  AUTO_RELOAD_FROZEN_SEC,
+  DEFAULT_WATCHDOG_CONFIG,
+  detectFrozenLiveTabs,
+} from '../utils/tabHealth';
+import {TabWatchdogBar} from './TabWatchdogBar';
 import type {
   AndroidDeviceHeartbeat,
   AutomationStage,
@@ -82,6 +104,9 @@ import type {
   ScheduleConfig,
   SlotDropHistoryEntry,
   SmartRetryConfig,
+  TabWatchdogConfig,
+  TabWatchdogEvent,
+  TabWatchdogState,
   VaultCredential,
 } from '../types';
 
@@ -115,7 +140,14 @@ interface RunConsoleProps {
   onCheckLiveDateServer: () => void;
   onUpdateProfileCredentials: (
     profileId: string,
-    patch: {phone?: string; portalPassword?: string; autoFillOtp?: boolean}
+    patch: {
+      phone?: string;
+      portalPassword?: string;
+      autoFillOtp?: boolean;
+      retryIntervalSec?: number;
+      smartDateRotation?: boolean;
+      autoFailoverOnBlock?: boolean;
+    }
   ) => void;
   onUpdateProfileOtp: (profileId: string, otpCode: string, pushToLive?: boolean) => void;
   onHitProfileSignIn: (profileId: string) => void;
@@ -160,6 +192,13 @@ interface RunConsoleProps {
   liveCaptchaAlert?: ExtLiveCaptchaAlert | null;
   liveSessionLogoutAlert?: LiveSessionLogoutAlert | null;
   onFocusLiveTab?: (tabId: number) => void;
+  onReloadLiveTab?: (tabId: number) => void;
+  tabWatchdogConfig?: TabWatchdogConfig;
+  tabWatchdogState?: TabWatchdogState | null;
+  tabWatchdogEvents?: TabWatchdogEvent[];
+  onTabWatchdogConfigChange?: (next: TabWatchdogConfig) => void;
+  onTabWatchdogScanNow?: () => void;
+  onTabWatchdogClearEvents?: () => void;
   onDismissCaptchaAlert?: () => void;
   onDismissSessionLogoutAlert?: () => void;
   dropFocusMode?: boolean;
@@ -171,6 +210,12 @@ interface RunConsoleProps {
     elapsedSec: number;
     phone?: string;
   } | null;
+  otpQueue?: ConcurrentOtpQueueItem[];
+  simFilter?: string;
+  strictSimOnly?: boolean;
+  onSimFilterChange?: (value: string) => void;
+  onStrictSimOnlyChange?: (value: boolean) => void;
+  onWarmUpTabs?: () => void;
   onSendDelayedOtpTelegramAlert?: (profileId: string) => void;
   slotDropHistory?: SlotDropHistoryEntry[];
   onLogManualSlotOpening?: (missionName: string, centerName: string, dateCount: number) => void;
@@ -180,6 +225,8 @@ interface RunConsoleProps {
   onSelectActiveOperator?: (name: string) => void;
   onAddOperator?: (name: string) => void;
   onRemoveOperator?: (name: string) => void;
+  failoverHistory?: FailoverRotationEvent[];
+  onRotateFailoverNow?: () => void;
   onLog: (level: LogEntry['level'], en: string, bn: string) => void;
 }
 
@@ -389,12 +436,25 @@ export function RunConsole({
   liveCaptchaAlert = null,
   liveSessionLogoutAlert = null,
   onFocusLiveTab,
+  onReloadLiveTab,
+  tabWatchdogConfig,
+  tabWatchdogState = null,
+  tabWatchdogEvents = [],
+  onTabWatchdogConfigChange,
+  onTabWatchdogScanNow,
+  onTabWatchdogClearEvents,
   onDismissCaptchaAlert,
   onDismissSessionLogoutAlert,
   dropFocusMode = false,
   onToggleDropFocusMode,
   deviceHeartbeats = [],
   delayedOtpAlert = null,
+  otpQueue = [],
+  simFilter = '',
+  strictSimOnly = false,
+  onSimFilterChange,
+  onStrictSimOnlyChange,
+  onWarmUpTabs,
   onSendDelayedOtpTelegramAlert,
   slotDropHistory = [],
   onLogManualSlotOpening,
@@ -404,6 +464,8 @@ export function RunConsole({
   onSelectActiveOperator,
   onAddOperator,
   onRemoveOperator,
+  failoverHistory = [],
+  onRotateFailoverNow,
   onLog,
 }: RunConsoleProps) {
   const t = COPY[lang];
@@ -416,8 +478,117 @@ export function RunConsole({
   const [readinessExpanded, setReadinessExpanded] = useState(false);
   const [preStartWarningActive, setPreStartWarningActive] = useState(false);
   const [showHotkeysBar, setShowHotkeysBar] = useState(false);
+  const [sessionWarningDismissedKey, setSessionWarningDismissedKey] = useState<string>('');
+  const [autoReloadFrozen, setAutoReloadFrozen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('smp_auto_reload_frozen') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const lastReloadAtByTabRef = useRef<Record<number, number>>({});
+  const lastLatencyKeyRef = useRef<string>('');
+  const lastBlockCountRef = useRef<number>(smartRetry.consecutiveBlocks || 0);
+  const [latencySamples, setLatencySamples] = useState<LatencySample[]>([]);
   const inExt = isChromeExtension();
   const inCooldown = Boolean(smartRetry.cooldownUntil && smartRetry.cooldownUntil > otpTimerNow);
+  const phoneOnline = deviceHeartbeats.some((h) => h.online);
+
+  useEffect(() => {
+    const ms = serverSync.latencyMs;
+    const isBlockedStatus =
+      serverSync.httpStatus === 429 ||
+      serverSync.httpStatus === 403 ||
+      serverSync.httpStatus === 503;
+    const key = `${serverSync.lastCheckedAt || ''}|${ms ?? ''}|${serverSync.httpStatus ?? ''}`;
+    if (key === lastLatencyKeyRef.current) return;
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) {
+      lastLatencyKeyRef.current = key;
+      setLatencySamples((prev) => appendLatencySample(prev, ms, isBlockedStatus, Date.now()));
+    } else if (isBlockedStatus && serverSync.lastCheckedAt) {
+      lastLatencyKeyRef.current = key;
+      setLatencySamples((prev) => appendLatencySample(prev, 0, true, Date.now()));
+    }
+  }, [serverSync.lastCheckedAt, serverSync.latencyMs, serverSync.httpStatus]);
+
+  useEffect(() => {
+    const currentBlocks = smartRetry.consecutiveBlocks || 0;
+    if (currentBlocks > lastBlockCountRef.current) {
+      const now = Date.now();
+      setLatencySamples((prev) => appendLatencySample(prev, serverSync.latencyMs || 0, true, now));
+    }
+    lastBlockCountRef.current = currentBlocks;
+  }, [smartRetry.consecutiveBlocks, serverSync.latencyMs]);
+
+  const latencyHealth = useMemo(
+    () => evaluateLatencyHealth(latencySamples, otpTimerNow, smartRetry.consecutiveBlocks || 0),
+    [latencySamples, otpTimerNow, smartRetry.consecutiveBlocks]
+  );
+
+  const effectiveWatchdogConfig = tabWatchdogConfig || {
+    ...DEFAULT_WATCHDOG_CONFIG,
+    enabled: autoReloadFrozen,
+  };
+  const tabFreezeReport = detectFrozenLiveTabs(
+    liveTabStages,
+    otpTimerNow,
+    effectiveWatchdogConfig.freezeTimeoutSec
+  );
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('smp_auto_reload_frozen', autoReloadFrozen ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [autoReloadFrozen]);
+
+  useEffect(() => {
+    const shouldAuto = tabWatchdogConfig ? tabWatchdogConfig.enabled : autoReloadFrozen;
+    if (!shouldAuto || !onReloadLiveTab) return;
+    const minSec = tabWatchdogConfig?.freezeTimeoutSec ?? AUTO_RELOAD_FROZEN_SEC;
+    const cooldownMs = (tabWatchdogConfig?.reloadCooldownSec ?? 25) * 1000;
+    for (const ft of tabFreezeReport.frozenTabs) {
+      if (ft.staleSec < minSec) continue;
+      const last = lastReloadAtByTabRef.current[ft.tabId] || 0;
+      if (otpTimerNow - last >= cooldownMs) {
+        lastReloadAtByTabRef.current[ft.tabId] = otpTimerNow;
+        onReloadLiveTab(ft.tabId);
+      }
+    }
+  }, [tabWatchdogConfig, autoReloadFrozen, onReloadLiveTab, tabFreezeReport.frozenTabs, otpTimerNow]);
+
+  const sessionExpiryWarnings = evaluateSessionExpiryWarnings(
+    profiles,
+    selectedProfileIds,
+    profileStates,
+    otpTimerNow,
+    600
+  );
+  const sessionWarningKey = sessionExpiryWarnings
+    .map((w) => `${w.profileId}:${w.severity}`)
+    .join('|');
+  const showProactiveSessionWarning =
+    !liveSessionLogoutAlert?.active &&
+    sessionExpiryWarnings.length > 0 &&
+    sessionWarningDismissedKey !== sessionWarningKey;
+
+  const knownSimNumbers = profiles
+    .filter((p) => !p.isDemo && (p.simPhone || p.phone))
+    .map((p) => ({label: p.label, phone: (p.simPhone || p.phone || '').trim()}))
+    .filter((x) => x.phone.length >= 6);
+
+  const handleWarmUpTabsAction = () => {
+    if (onWarmUpTabs) {
+      onWarmUpTabs();
+      return;
+    }
+    const targets = profiles.filter((p) => !p.isDemo && selectedProfileIds.includes(p.id));
+    const list = targets.length > 0 ? targets : profiles.filter((p) => !p.isDemo).slice(0, 4);
+    for (const target of list) {
+      onLaunchProfileTab(target);
+    }
+  };
 
   const handleStartSelectedChecked = () => {
     const check = evaluateProfilesReadiness(
@@ -652,6 +823,19 @@ export function RunConsole({
                 </span>
               );
             })()}
+            <FailoverRecoveryBadge
+              lang={lang}
+              profiles={profiles}
+              profileStates={profileStates}
+              liveTabStages={liveTabStages}
+              smartRetry={smartRetry}
+              nowMs={otpTimerNow}
+              failoverHistory={failoverHistory}
+              onSelectProfile={onSelectProfile}
+              onCancelCooldown={onCancelCooldown}
+              onFocusLiveTab={onFocusLiveTab}
+              onRotateFailoverNow={onRotateFailoverNow}
+            />
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -727,9 +911,27 @@ export function RunConsole({
               type="button"
               onClick={onPauseAllRunning}
               disabled={runningCount === 0}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-amber-700 dark:text-amber-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 cursor-pointer whitespace-nowrap"
+              title={
+                lang === 'en'
+                  ? 'Emergency Pause All currently running profiles immediately'
+                  : 'চলমান সব প্রোফাইল জরুরিভাবে এক ক্লিকে পজ করুন'
+              }
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors disabled:opacity-45 cursor-pointer whitespace-nowrap ${
+                runningCount > 0
+                  ? 'border border-amber-500 bg-amber-500 text-slate-950 hover:bg-amber-400 shadow-xs'
+                  : 'border border-slate-300 dark:border-slate-700 text-amber-700 dark:text-amber-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
             >
-              <span>{lang === 'en' ? 'Pause All' : 'সব পজ'}</span>
+              <Pause className="h-3.5 w-3.5 fill-current shrink-0" />
+              <span>
+                {runningCount > 0
+                  ? lang === 'en'
+                    ? `Emergency Pause (${runningCount})`
+                    : `জরুরি সব পজ (${runningCount})`
+                  : lang === 'en'
+                  ? 'Pause All'
+                  : 'সব পজ'}
+              </span>
             </button>
             <button
               type="button"
@@ -831,32 +1033,16 @@ export function RunConsole({
             </button>
 
             {onSelectActiveOperator && operators.length > 0 && (
-              <label
-                title={
-                  lang === 'en'
-                    ? 'Active Shift Operator (stamped on confirmed bookings)'
-                    : 'সক্রিয় শিফট অপারেটর (কনফার্ম বুকিংয়ে অটো যুক্ত হবে)'
-                }
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0A1320] px-2 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
-              >
-                <User className="h-3 w-3 text-emerald-500 shrink-0" />
-                <select
-                  value={activeOperator}
-                  onChange={(e) => onSelectActiveOperator(e.target.value)}
-                  aria-label={lang === 'en' ? 'Active Operator' : 'সক্রিয় অপারেটর'}
-                  className="bg-transparent text-[11px] font-semibold text-slate-800 dark:text-slate-100 focus:outline-none cursor-pointer max-w-[110px]"
-                >
-                  {operators.map((op) => (
-                    <option
-                      key={op}
-                      value={op}
-                      className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-                    >
-                      {op}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <AgencyOperatorSwitcher
+                lang={lang}
+                operators={operators}
+                activeOperator={activeOperator}
+                records={bookingHistory}
+                profiles={profiles}
+                profileStates={profileStates}
+                onSelectActiveOperator={onSelectActiveOperator}
+                onAddOperator={onAddOperator}
+              />
             )}
 
             {onToggleDropFocusMode && (
@@ -945,6 +1131,113 @@ export function RunConsole({
           </div>
         )}
 
+        {/* Live IVAC Server Latency & Block-Spike Monitor */}
+        {(latencyHealth.sampleCount > 0 || latencyHealth.level !== 'healthy') && (
+          <div
+            className={`rounded-lg border px-3 py-2 flex flex-wrap items-center justify-between gap-2.5 transition-colors ${
+              latencyHealth.level === 'block_spike'
+                ? 'border-rose-500/60 bg-rose-500/12 text-rose-900 dark:text-rose-100'
+                : latencyHealth.level === 'high_latency'
+                ? 'border-amber-500/55 bg-amber-500/12 text-amber-900 dark:text-amber-100'
+                : latencyHealth.level === 'elevated'
+                ? 'border-cyan-500/45 bg-cyan-500/10 text-cyan-900 dark:text-cyan-100'
+                : 'border-emerald-500/35 bg-emerald-500/[0.06] text-emerald-900 dark:text-emerald-100'
+            }`}
+          >
+            <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
+              <span
+                className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${
+                  latencyHealth.level === 'block_spike'
+                    ? 'bg-rose-500/20 text-rose-600 dark:text-rose-300'
+                    : latencyHealth.level === 'high_latency'
+                    ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                    : latencyHealth.level === 'elevated'
+                    ? 'bg-cyan-500/20 text-cyan-700 dark:text-cyan-300'
+                    : 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                }`}
+              >
+                {latencyHealth.level === 'block_spike' || latencyHealth.level === 'high_latency' ? (
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                ) : (
+                  <Activity className="h-3.5 w-3.5" />
+                )}
+              </span>
+              <span className="text-xs font-bold">
+                {lang === 'en' ? latencyHealth.labelEn : latencyHealth.labelBn}
+              </span>
+              {latencyHealth.sparkline.length > 0 && (
+                <div
+                  className="inline-flex items-end gap-0.5 h-5 px-1.5 py-0.5 rounded bg-slate-950/5 dark:bg-white/5"
+                  aria-label="Latency sparkline"
+                >
+                  {latencyHealth.sparkline.map((ms, idx) => {
+                    const maxVal = Math.max(1200, latencyHealth.maxMs || 1200);
+                    const pct = Math.max(18, Math.min(100, Math.round((ms / maxVal) * 100)));
+                    const barColor =
+                      ms >= 2500
+                        ? 'bg-rose-500'
+                        : ms >= 1200
+                        ? 'bg-amber-500'
+                        : 'bg-emerald-500';
+                    return (
+                      <span
+                        key={`${idx}-${ms}`}
+                        title={`${ms}ms`}
+                        className={`w-1.5 rounded-t-xs ${barColor}`}
+                        style={{height: `${pct}%`}}
+                      />
+                    );
+                  })}
+                </div>
+              )}
+              <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums opacity-85">
+                {latencyHealth.lastMs !== null && (
+                  <span>
+                    {lang === 'en' ? 'Last:' : 'শেষ:'} <strong>{latencyHealth.lastMs}ms</strong>
+                  </span>
+                )}
+                {latencyHealth.avgMs !== null && (
+                  <span>
+                    {lang === 'en' ? 'Avg:' : 'গড়:'} <strong>{latencyHealth.avgMs}ms</strong>
+                  </span>
+                )}
+                {latencyHealth.recentBlockCount > 0 && (
+                  <span className="font-bold text-rose-700 dark:text-rose-300">
+                    {lang === 'en'
+                      ? `Blocks: ${latencyHealth.recentBlockCount}`
+                      : `ব্লক: ${latencyHealth.recentBlockCount}`}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {(latencyHealth.level === 'block_spike' || latencyHealth.level === 'high_latency') && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                {smartRetry.preset !== 'stealth' && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectRetryPreset('stealth')}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-900/20 dark:border-white/25 bg-white/85 dark:bg-slate-900/70 hover:bg-white dark:hover:bg-slate-800 px-2.5 py-1 text-[11px] font-bold text-slate-900 dark:text-slate-100 cursor-pointer whitespace-nowrap"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
+                    <span>{lang === 'en' ? 'Switch to Stealth' : 'স্টিলথ মোড'}</span>
+                  </button>
+                )}
+                {runningCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={onPauseAllRunning}
+                    className="inline-flex items-center gap-1 rounded-md bg-rose-600 hover:bg-rose-500 px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer whitespace-nowrap"
+                  >
+                    <Pause className="h-3 w-3 fill-current" />
+                    <span>{lang === 'en' ? `Pause All (${runningCount})` : `সব পজ (${runningCount})`}</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Cron-Style Scheduling Timer */}
         {!dropFocusMode && (
           <ScheduleTimerBar
@@ -953,6 +1246,7 @@ export function RunConsole({
             selectedCount={selectedProfileIds.length}
             totalProfiles={profiles.length}
             onScheduleChange={onScheduleChange}
+            onWarmUpTabs={handleWarmUpTabsAction}
           />
         )}
 
@@ -1051,6 +1345,11 @@ export function RunConsole({
             nowMs={otpTimerNow}
             expanded={readinessExpanded}
             triggeredBeforeStart={preStartWarningActive}
+            schedule={schedule}
+            phoneOnline={phoneOnline}
+            audioEnabled={audioEnabled}
+            onWarmUpTabs={handleWarmUpTabsAction}
+            onToggleAudioMute={onToggleAudioMute}
             onToggleExpanded={() => setReadinessExpanded((prev) => !prev)}
             onStartAnyway={() => {
               setPreStartWarningActive(false);
@@ -1126,29 +1425,56 @@ export function RunConsole({
           </div>
         )}
 
-        {/* 45s Delayed OTP Watchdog Bar */}
-        {delayedOtpAlert && delayedOtpAlert.elapsedSec >= 45 && (
-          <div className="rounded-xl border border-amber-500/70 bg-amber-500/12 dark:bg-amber-950/45 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <Clock className="h-4.5 w-4.5 text-amber-600 dark:text-amber-400 shrink-0 animate-pulse" />
-              <div className="min-w-0">
-                <div className="text-xs font-bold text-amber-900 dark:text-amber-200 flex flex-wrap items-center gap-1.5">
-                  <span>
-                    {lang === 'en' ? 'SMS OTP Delayed' : 'SMS OTP আসতে দেরি হচ্ছে'}
-                  </span>
-                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[11px] font-extrabold tabular-nums">
-                    {delayedOtpAlert.elapsedSec}s
-                  </span>
-                  <span className="text-[11px] font-semibold">· {delayedOtpAlert.profileLabel}</span>
+        {/* Proactive Session Expiry Warning Before Logout Occurs */}
+        {showProactiveSessionWarning && (
+          <SessionExpiryWarningBar
+            lang={lang}
+            warnings={sessionExpiryWarnings}
+            onReSignIn={(profileId) => onHitProfileSignIn(profileId)}
+            onOpenCookiesSettings={onOpenCookiesSettings}
+            onFocusTab={(profileId) => {
+              const bound = boundTabs[profileId];
+              if (bound?.tabId && onFocusLiveTab) {
+                onFocusLiveTab(bound.tabId);
+              } else {
+                const target = profiles.find((p) => p.id === profileId);
+                if (target) onLaunchProfileTab(target);
+              }
+            }}
+            onDismiss={() => setSessionWarningDismissedKey(sessionWarningKey)}
+          />
+        )}
+
+        {/* Concurrent Multi-Profile OTP Queue & SIM-Number Auto Routing Filter */}
+        {!dropFocusMode || otpQueue.length > 0 ? (
+          onSimFilterChange && onStrictSimOnlyChange ? (
+            <OtpQueueStrip
+              lang={lang}
+              queue={otpQueue}
+              simFilter={simFilter}
+              strictSimOnly={strictSimOnly}
+              knownSimNumbers={knownSimNumbers}
+              onSimFilterChange={onSimFilterChange}
+              onStrictSimOnlyChange={onStrictSimOnlyChange}
+              onResendProfileOtp={onResendProfileOtp}
+              onSendDelayedOtpTelegramAlert={onSendDelayedOtpTelegramAlert}
+            />
+          ) : delayedOtpAlert && delayedOtpAlert.elapsedSec >= 45 ? (
+            <div className="rounded-xl border border-amber-500/70 bg-amber-500/12 dark:bg-amber-950/45 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Clock className="h-4.5 w-4.5 text-amber-600 dark:text-amber-400 shrink-0 animate-pulse" />
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-amber-900 dark:text-amber-200 flex flex-wrap items-center gap-1.5">
+                    <span>
+                      {lang === 'en' ? 'SMS OTP Delayed' : 'SMS OTP আসতে দেরি হচ্ছে'}
+                    </span>
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[11px] font-extrabold tabular-nums">
+                      {delayedOtpAlert.elapsedSec}s
+                    </span>
+                    <span className="text-[11px] font-semibold">· {delayedOtpAlert.profileLabel}</span>
+                  </div>
                 </div>
-                <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90">
-                  {lang === 'en'
-                    ? 'No SMS OTP received yet. Trigger 1-click Resend OTP or send a Telegram alert to your phone.'
-                    : 'এখনো SMS OTP আসেনি। ১-ক্লিকে Resend OTP দিন অথবা টেলিগ্রামে সতর্কবার্তা পাঠান।'}
-                </p>
               </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => onResendProfileOtp(delayedOtpAlert.profileId)}
@@ -1157,19 +1483,9 @@ export function RunConsole({
                 <RefreshCw className="h-3.5 w-3.5" />
                 <span>{lang === 'en' ? 'Resend OTP' : 'OTP রিসেন্ড'}</span>
               </button>
-              {onSendDelayedOtpTelegramAlert && (
-                <button
-                  type="button"
-                  onClick={() => onSendDelayedOtpTelegramAlert(delayedOtpAlert.profileId)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/50 bg-sky-500/15 hover:bg-sky-500/25 px-3 py-1.5 text-xs font-bold text-sky-800 dark:text-sky-200 cursor-pointer"
-                >
-                  <Send className="h-3.5 w-3.5" />
-                  <span>{lang === 'en' ? 'Telegram Alert' : 'টেলিগ্রাম অ্যালার্ট'}</span>
-                </button>
-              )}
             </div>
-          </div>
-        )}
+          ) : null
+        ) : null}
 
         {/* Pulsing Live Captcha Auto-Pause Banner */}
         {liveCaptchaAlert?.active && (
@@ -1243,13 +1559,99 @@ export function RunConsole({
                 <span className="rounded bg-slate-200/80 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-mono font-bold text-slate-700 dark:text-slate-300 tabular-nums">
                   {liveTabStages.length} {lang === 'en' ? 'active' : 'ট্যাব চালু'}
                 </span>
+                {onFocusLiveTab && (() => {
+                  const firstCaptcha = liveTabStages.find((t) => t.captchaActive || t.stage === 'captcha');
+                  const firstError = liveTabStages.find((t) => Boolean(t.errorCode) || t.stage === 'error_recovery');
+                  const firstPay = liveTabStages.find((t) => t.stage === 'payment');
+                  const captchaCount = liveTabStages.filter((t) => t.captchaActive || t.stage === 'captcha').length;
+                  const errorCount = liveTabStages.filter((t) => Boolean(t.errorCode) || t.stage === 'error_recovery').length;
+                  const payCount = liveTabStages.filter((t) => t.stage === 'payment').length;
+                  return (
+                    <div className="flex flex-wrap items-center gap-1">
+                      {firstCaptcha && (
+                        <button
+                          type="button"
+                          onClick={() => onFocusLiveTab(firstCaptcha.tabId)}
+                          className="rounded border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-mono font-bold text-amber-800 dark:text-amber-300 cursor-pointer"
+                        >
+                          {lang === 'en' ? `Captcha (${captchaCount})` : `ক্যাপচা (${captchaCount})`}
+                        </button>
+                      )}
+                      {firstError && (
+                        <button
+                          type="button"
+                          onClick={() => onFocusLiveTab(firstError.tabId)}
+                          className="rounded border border-rose-500/50 bg-rose-500/15 hover:bg-rose-500/25 px-1.5 py-0.5 text-[10px] font-mono font-bold text-rose-700 dark:text-rose-300 cursor-pointer"
+                        >
+                          {lang === 'en' ? `Errors (${errorCount})` : `এরর (${errorCount})`}
+                        </button>
+                      )}
+                      {firstPay && (
+                        <button
+                          type="button"
+                          onClick={() => onFocusLiveTab(firstPay.tabId)}
+                          className="rounded border border-emerald-500/50 bg-emerald-500/15 hover:bg-emerald-500/25 px-1.5 py-0.5 text-[10px] font-mono font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer"
+                        >
+                          {lang === 'en' ? `Pay (${payCount})` : `পেমেন্ট (${payCount})`}
+                        </button>
+                      )}
+                      {tabFreezeReport.frozenTabs.length > 0 && onReloadLiveTab && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            for (const ft of tabFreezeReport.frozenTabs) {
+                              lastReloadAtByTabRef.current[ft.tabId] = Date.now();
+                              onReloadLiveTab(ft.tabId);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-rose-500/55 bg-rose-500/15 hover:bg-rose-500/25 px-1.5 py-0.5 text-[10px] font-mono font-bold text-rose-700 dark:text-rose-300 cursor-pointer"
+                        >
+                          <RefreshCw className="h-2.5 w-2.5" />
+                          <span>
+                            {lang === 'en'
+                              ? `Reload Frozen (${tabFreezeReport.frozenTabs.length})`
+                              : `ফ্রিজ রিলোড (${tabFreezeReport.frozenTabs.length})`}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
-              <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                {lang === 'en'
-                  ? 'Auto-tracks Login → Notice → PDF → Slot → Pay + 502/503 recovery'
-                  : 'লগইন → নোটিশ → পিডিএফ → স্লট → পেমেন্ট এবং ৫০২/৫০৩ অটো রিকভারি লাইভ দেখায়'}
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {onReloadLiveTab && (
+                  <label className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={autoReloadFrozen}
+                      onChange={(e) => setAutoReloadFrozen(e.target.checked)}
+                      className="accent-emerald-500 rounded"
+                    />
+                    <span>
+                      {lang === 'en' ? 'Auto-reload frozen' : 'ফ্রিজ হলে অটো-রিলোড'}
+                    </span>
+                  </label>
+                )}
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {lang === 'en'
+                    ? 'Auto-tracks Login → Notice → PDF → Slot → Pay + fast 408/502/503 recovery'
+                    : 'লগইন → নোটিশ → পিডিএফ → স্লট → পেমেন্ট এবং দ্রুত ৪০৮/৫০২/৫০৩ অটো রিকভারি'}
+                </span>
+              </div>
             </div>
+
+            {onTabWatchdogConfigChange && onTabWatchdogScanNow && onTabWatchdogClearEvents && (
+              <TabWatchdogBar
+                lang={lang}
+                config={effectiveWatchdogConfig}
+                state={tabWatchdogState}
+                events={tabWatchdogEvents}
+                frozenCount={tabFreezeReport.frozenTabs.length}
+                onConfigChange={onTabWatchdogConfigChange}
+                onScanNow={onTabWatchdogScanNow}
+                onClearEvents={onTabWatchdogClearEvents}
+              />
+            )}
 
             {liveTabStages.length === 0 ? (
               <div className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -1667,6 +2069,18 @@ export function RunConsole({
                               DEMO
                             </span>
                           )}
+                          {!p.isDemo && !evaluateStrictPreUploadIdentity(p, otpTimerNow).passed && (
+                            <span
+                              title={
+                                lang === 'en'
+                                  ? 'Blocked: Passport or DOB verification mismatch — fix before upload/start'
+                                  : 'ব্লকড: পাসপোর্ট বা জন্মতারিখ গরমিল — আপলোড/স্টার্টের আগে ঠিক করুন'
+                              }
+                              className="rounded border border-rose-500/50 bg-rose-500/15 px-1.5 py-0.5 text-[9px] font-mono font-bold uppercase leading-none text-rose-700 dark:text-rose-300 shrink-0"
+                            >
+                              {lang === 'en' ? 'ID BLOCK' : 'ID ব্লক'}
+                            </span>
+                          )}
                           <span
                             className={`text-[11px] font-bold truncate ${
                               p.isDemo
@@ -1848,12 +2262,82 @@ export function RunConsole({
                       </span>
                     </div>
 
-                    <div className="mt-0.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
-                      {pState?.currentDate || p.lastConfirmed?.date || p.preferredDates[0] || '—'} ·{' '}
-                      {Math.max(1, Number(p.retryIntervalSec) || 2)}s
-                      {(pState?.autoHealedCount || 0) > 0
-                        ? ` · ${pState?.autoHealedCount} sync`
-                        : ''}
+                    <div className="mt-0.5 flex flex-wrap items-center justify-between gap-1.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      <span className="truncate">
+                        {pState?.currentDate || p.lastConfirmed?.date || p.preferredDates[0] || '—'}
+                        {(pState?.autoHealedCount || 0) > 0
+                          ? ` · ${pState?.autoHealedCount} sync`
+                          : ''}
+                      </span>
+                      <div className="inline-flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateProfileCredentials(p.id, {
+                              retryIntervalSec: Math.max(1, (Number(p.retryIntervalSec) || 2) - 1),
+                            })
+                          }
+                          title={lang === 'en' ? 'Faster retry (-1s)' : 'দ্রুত রিট্রাই (-১সে)'}
+                          className="h-4 w-4 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] text-[10px] font-bold leading-none text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          -
+                        </button>
+                        <span className="min-w-[22px] text-center text-[10px] font-bold text-slate-700 dark:text-slate-200">
+                          {Math.max(1, Number(p.retryIntervalSec) || 2)}s
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateProfileCredentials(p.id, {
+                              retryIntervalSec: Math.min(60, (Number(p.retryIntervalSec) || 2) + 1),
+                            })
+                          }
+                          title={lang === 'en' ? 'Slower retry (+1s)' : 'ধীর রিট্রাই (+১সে)'}
+                          className="h-4 w-4 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] text-[10px] font-bold leading-none text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          +
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateProfileCredentials(p.id, {
+                              smartDateRotation: !(p.smartDateRotation !== false),
+                            })
+                          }
+                          title={
+                            lang === 'en'
+                              ? 'Auto-rotate backup preferred dates when no slot is found'
+                              : 'স্লট না পেলে বিকল্প তারিখে অটো-রোটেট চালু/বন্ধ'
+                          }
+                          className={`ml-0.5 rounded border px-1 py-0.5 text-[9px] font-sans font-bold cursor-pointer ${
+                            p.smartDateRotation !== false
+                              ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                              : 'border-slate-300 dark:border-slate-700 text-slate-400'
+                          }`}
+                        >
+                          {lang === 'en' ? 'Rotate' : 'রোটেট'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateProfileCredentials(p.id, {
+                              autoFailoverOnBlock: !(p.autoFailoverOnBlock !== false),
+                            })
+                          }
+                          title={
+                            lang === 'en'
+                              ? 'Auto-failover to next verified profile on Cloudflare block or empty cycles'
+                              : 'ক্লাউডফ্লেয়ার ব্লক বা খালি সাইকেলে পরের ভেরিফায়েড প্রোফাইলে অটো-ফেইলওভার চালু/বন্ধ'
+                          }
+                          className={`rounded border px-1 py-0.5 text-[9px] font-sans font-bold cursor-pointer ${
+                            p.autoFailoverOnBlock !== false
+                              ? 'border-cyan-500/45 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300'
+                              : 'border-slate-300 dark:border-slate-700 text-slate-400'
+                          }`}
+                        >
+                          {lang === 'en' ? 'Failover' : 'ফেইলওভার'}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -2927,6 +3411,8 @@ export function RunConsole({
           onSelectActiveOperator={onSelectActiveOperator}
           onAddOperator={onAddOperator}
           onRemoveOperator={onRemoveOperator}
+          profiles={profiles}
+          profileStates={profileStates}
         />
       )}
 

@@ -1515,7 +1515,7 @@ async function startServer() {
     walkSrc(path.resolve(__dirname, 'src'));
     walkSrc(path.resolve(__dirname, 'public/pdfjs-wasm'));
     walkSrc(path.resolve(__dirname, 'public/pdfjs-iccs'));
-    for (const rootFile of ['index.html', 'vite.config.ts']) {
+    for (const rootFile of ['index.html', 'vite.config.ts', 'server.ts', 'public/manifest.webmanifest', 'public/icon-16.png', 'public/icon-48.png', 'public/icon-128.png']) {
       const p = path.resolve(__dirname, rootFile);
       if (fs.existsSync(p)) {
         hash.update(`FILE:${rootFile}\n`);
@@ -1715,7 +1715,7 @@ async function startServer() {
     res.setHeader('Pragma', 'no-cache');
     res.json({
       ok: true,
-      rulesVersion: `rules-${SERVER_APP_VERSION}-r1`,
+      rulesVersion: `rules-${SERVER_APP_VERSION}-r2`,
       appVersion: SERVER_APP_VERSION,
       updatedAt: Date.now(),
       serverUpdatePhrases: [
@@ -1727,13 +1727,25 @@ async function startServer() {
         'please reload',
         'reload the page',
         'refresh the page',
+        'newer version',
+        'outdated version',
+        'version mismatch',
+        'service worker',
+        'hard refresh',
         'loading chunk',
         'failed to fetch dynamically imported module',
         'chunkloaderror',
         'application error: a client-side exception',
         'unexpected application error',
+        'hydration failed',
         'session updated',
         'server updated',
+        'system update',
+        'new update',
+        'something went wrong',
+        'নতুন আপডেট',
+        'রিলোড করুন',
+        'রিফ্রেশ করুন',
       ],
       extraAdvanceLabels: [
         'confirm mission & ivac center',
@@ -1741,6 +1753,11 @@ async function startServer() {
         'confirm all information is correct',
         'confirm all information',
         'confirm to continue',
+        'confirm & continue',
+        'confirm and continue',
+        'confirm & upload',
+        'proceed to upload',
+        'continue to upload',
         'confirm appointment',
         'confirm date',
         'confirm slot',
@@ -1753,14 +1770,27 @@ async function startServer() {
         'take your appointment',
         'verify & continue',
         'save & continue',
+        'agree & continue',
+        'accept & continue',
+        'verify & proceed',
+        'confirm details',
+        'কনফার্ম',
+        'নিশ্চিত করুন',
+        'পরবর্তী',
       ],
       extraNoticeDismissLabels: [
         'ok, got it',
         'i understand',
+        'i agree',
+        'agree & continue',
+        'accept & continue',
         'close notice',
         'acknowledge',
         'got it',
+        'understood',
         'understand',
+        'okay',
+        'dismiss',
       ],
       paymentHostPatterns: [
         'sslcommerz.com',
@@ -1830,9 +1860,22 @@ async function startServer() {
         ? opts.rawOriginInput.trim().replace(/\/+$/, '')
         : relayOrigin;
 
-    const rawProfiles = Array.isArray(opts.profilesInput)
+    const rawProfiles = (Array.isArray(opts.profilesInput)
       ? (opts.profilesInput as Record<string, unknown>[])
-      : [];
+      : []
+    ).filter((p) => {
+      if (!p || typeof p !== 'object') return false;
+      if (p.isDemo === true) return false;
+      const id = String(p.id || '').trim().toLowerCase();
+      if (id === 'profile-demo-sandbox' || id.startsWith('demo-')) return false;
+      const email = String(p.email || '').trim().toLowerCase();
+      if (email === 'demo.test@slotmaster.local' || email.endsWith('@example.com')) return false;
+      const phoneDigits = String(p.phone || '').replace(/\D/g, '');
+      if (phoneDigits.length >= 10 && phoneDigits.slice(-10) === '1700000000') return false;
+      const label = String(p.label || '').trim().toLowerCase();
+      if (/demo\s*test\s*profile|demo\s*sandbox/.test(label)) return false;
+      return true;
+    });
 
     const enrichedProfiles: Record<string, unknown>[] = rawProfiles.map((p) => {
       const mission = IVAC_MISSIONS.find((m) => m.id === p.missionId);

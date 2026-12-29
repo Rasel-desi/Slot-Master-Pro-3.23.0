@@ -197,7 +197,19 @@ function decodeBase64ToZipBlob(base64: string): Blob {
 
 function sanitizeProfilesForUpdateZip(profiles: ProfileSettings[]): Record<string, unknown>[] {
   if (!Array.isArray(profiles) || profiles.length === 0) return [];
-  return profiles.slice(0, 12).map((p) => {
+  const realOnly = profiles.filter((p) => {
+    if (!p || p.isDemo || p.id === 'profile-demo-sandbox') return false;
+    const id = String(p.id || '').trim().toLowerCase();
+    if (id.startsWith('demo-')) return false;
+    const email = String(p.email || '').trim().toLowerCase();
+    if (email === 'demo.test@slotmaster.local' || email.endsWith('@example.com')) return false;
+    const phoneDigits = String(p.phone || '').replace(/\D/g, '');
+    if (phoneDigits.length >= 10 && phoneDigits.slice(-10) === '1700000000') return false;
+    const label = String(p.label || '').trim().toLowerCase();
+    if (/demo\s*test\s*profile|demo\s*sandbox/.test(label)) return false;
+    return true;
+  });
+  return realOnly.slice(0, 12).map((p) => {
     const raw = p as unknown as Record<string, unknown>;
     const copy: Record<string, unknown> = {...raw};
     // Strip heavy base64 blobs/PDF slips so the update request stays tiny (<8 KB)
@@ -616,6 +628,14 @@ export async function performDirectFolderUpdate(options: {
     }
   } catch {
     // assets/ may not exist yet in an empty folder
+  }
+
+  // Remove stale legacy popup files that are not part of the React MV3 bundle
+  const entryNameSet = new Set(fileEntries.map((f) => f.name));
+  for (const legacyFile of ['popup.js', 'popup.css', 'pdfParser.js']) {
+    if (!entryNameSet.has(legacyFile)) {
+      await dirHandle.removeEntry(legacyFile).catch(() => {});
+    }
   }
 
   let written = 0;

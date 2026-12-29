@@ -1,0 +1,182 @@
+import type {AndroidOtpEvent, ProfileSettings, RoundRobinState} from '../types';
+
+export interface OtpRoutingDecision {
+  status: 'matched' | 'fallback_target' | 'blocked_mismatch' | 'blocked_sim_filter';
+  targetProfile: ProfileSettings | null;
+  reasonEn: string;
+  reasonBn: string;
+}
+
+export interface ConcurrentOtpQueueItem {
+  profileId: string;
+  profileLabel: string;
+  simPhone: string;
+  autoFillOtp: boolean;
+  startedAt: number;
+  elapsedSec: number;
+  resendThresholdSec: number;
+  remainingToResendSec: number;
+  resendRecommended: boolean;
+  hasOtpCode: boolean;
+  otpCode?: string;
+}
+
+/**
+ * Extracts up to the last 10 digits of a phone number for reliable BD/intl SIM matching.
+ */
+export function extractLast10Digits(raw?: string | null): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+}
+
+function getProfilePrimarySimDigits(p?: ProfileSettings | null): string {
+  if (!p) return '';
+  return extractLast10Digits(p.simPhone || p.phone || p.extractedApplicant?.mobileNo || '');
+}
+
+/**
+ * Routes an incoming Android SMS OTP to the matching profile while enforcing:
+ * 1) Optional console SIM-number allowlist filter (`simFilter`, e.g., "01712345678")
+ * 2) Strict primary-SIM matching (blocks mismatched SIMs targeting a different profile)
+ */
+export function evaluateSimOtpRouting(
+  evt: Pick<AndroidOtpEvent, 'otpCode' | 'simPhone'>,
+  profiles: ProfileSettings[],
+  opts: {
+    signInProfileId?: string | null;
+    pairingCode?: string | null;
+    activeProfile?: ProfileSettings | null;
+    simFilter?: string | null;
+    strictSimOnly?: boolean;
+  } = {}
+): OtpRoutingDecision {
+  const simDigits = extractLast10Digits(evt.simPhone);
+  const hasSimDigits = simDigits.length >= 10;
+
+  // 1) Optional operator SIM routing filter (comma/space-separated phone numbers or last digits)
+  const rawFilter = String(opts.simFilter || '').trim();
+  if (rawFilter) {
+    const allowedTokens = rawFilter
+      .split(/[,\s;]+/)
+      .map((t) => extractLast10Digits(t))
+      .filter((t) => t.length >= 4);
+
+    if (allowedTokens.length > 0) {
+      if (!hasSimDigits) {
+        if (opts.strictSimOnly) {
+          return {
+            status: 'blocked_sim_filter',
+            targetProfile: null,
+            reasonEn: `Blocked OTP ${evt.otpCode}: SIM filter is active and incoming SMS has no SIM number.`,
+            reasonBn: `OTP ${evt.otpCode} ব্লক করা হয়েছে: SIM ফিল্টার চালু আছে কিন্তু SMS-এ SIM নম্বর নেই।`,
+          };
+        }
+      } else {
+        const isAllowed = allowedTokens.some((tok) => simDigits.endsWith(tok) || tok.endsWith(simDigits));
+        if (!isAllowed) {
+          return {
+            status: 'blocked_sim_filter',
+            targetProfile: null,
+            reasonEn: `Filtered out OTP ${evt.otpCode} from SIM (${evt.simPhone}) — does not match SIM filter.`,
+            reasonBn: `SIM ফিল্টারের সাথে না মেলায় (${evt.simPhone}) থেকে আসা OTP ${evt.otpCode} বাদ দেওয়া হয়েছে।`,
+          };
+        }
+      }
+    }
+  }
+
+  // 2) Exact SIM match across profiles (checks both simPhone and primary phone)
+  const simTarget = hasSimDigits
+    ? profiles.find((p) => {
+        const pSim = extractLast10Digits(p.simPhone || '');
+        const pPhone = extractLast10Digits(p.phone || p.extractedApplicant?.mobileNo || '');
+        return (pSim.length >= 10 && pSim === simDigits) || (pPhone.length >= 10 && pPhone === simDigits);
+      })
+    : undefined;
+
+  if (simTarget) {
+    return {
+      status: 'matched',
+      targetProfile: simTarget,
+      reasonEn: `Matched OTP ${evt.otpCode} by SIM (${evt.simPhone}) to ${simTarget.label}.`,
+      reasonBn: `SIM নম্বর (${evt.simPhone}) মিলিয়ে OTP ${evt.otpCode} → ${simTarget.label}-এ পাঠানো হয়েছে।`,
+    };
+  }
+
+  // 3) Fallback order: recent sign-in profile -> pairing code -> active profile
+  const normalizedCode = (opts.pairingCode || '').trim().toUpperCase();
+  const signInTarget = opts.signInProfileId
+    ? profiles.find((p) => p.id === opts.signInProfileId)
+    : undefined;
+  const pairingTarget = normalizedCode
+    ? profiles.find((p) => (p.androidPairingCode || '').trim().toUpperCase() === normalizedCode)
+    : undefined;
+  const candidateProfile = signInTarget || pairingTarget || opts.activeProfile || null;
+
+  // Strict primary-SIM guard: block when incoming SMS reports a known different SIM
+  const expectedDigits = getProfilePrimarySimDigits(candidateProfile);
+  if (hasSimDigits && expectedDigits.length >= 10 && simDigits !== expectedDigits) {
+    return {
+      status: 'blocked_mismatch',
+      targetProfile: candidateProfile,
+      reasonEn: `Ignored OTP ${evt.otpCode} from mismatched mobile (${evt.simPhone}) — only ${candidateProfile?.label || 'active profile'}'s SIM/mobile is allowed.`,
+      reasonBn: `ভিন্ন মোবাইল নাম্বার (${evt.simPhone}) থেকে আসা OTP ${evt.otpCode} ব্লক করা হয়েছে — শুধুমাত্র ${candidateProfile?.label || 'প্রোফাইল'}-এর নির্ধারিত SIM কাজ করবে।`,
+    };
+  }
+
+  if (opts.strictSimOnly && !hasSimDigits) {
+    return {
+      status: 'blocked_sim_filter',
+      targetProfile: null,
+      reasonEn: `Blocked OTP ${evt.otpCode}: strict SIM-only mode requires a matching SIM number.`,
+      reasonBn: `OTP ${evt.otpCode} ব্লক করা হয়েছে: স্ট্রিক্ট SIM মোডে SIM নম্বর থাকা বাধ্যতামূলক।`,
+    };
+  }
+
+  return {
+    status: 'fallback_target',
+    targetProfile: candidateProfile,
+    reasonEn: `Routed OTP ${evt.otpCode} to ${candidateProfile?.label || 'active profile'}.`,
+    reasonBn: `OTP ${evt.otpCode} → ${candidateProfile?.label || 'সক্রিয় প্রোফাইল'}-এ পাঠানো হয়েছে।`,
+  };
+}
+
+/**
+ * Builds an ordered concurrent queue of all profiles currently waiting for SMS OTP.
+ */
+export function buildConcurrentOtpQueue(
+  otpRequestedAtByProfile: Record<string, number>,
+  profiles: ProfileSettings[],
+  profileStates: Record<string, RoundRobinState | undefined>,
+  nowMs: number,
+  resendThresholdSec = 45
+): ConcurrentOtpQueueItem[] {
+  const items: ConcurrentOtpQueueItem[] = [];
+
+  for (const [profileId, startedAt] of Object.entries(otpRequestedAtByProfile)) {
+    const prof = profiles.find((p) => p.id === profileId);
+    if (!prof || !Number.isFinite(startedAt)) continue;
+    const st = profileStates[profileId];
+    const otpCode = st?.loginOtp?.trim() || '';
+    const hasOtpCode = otpCode.length >= 4;
+    if (hasOtpCode) continue;
+
+    const elapsedSec = Math.max(0, Math.floor((nowMs - startedAt) / 1000));
+    const remainingToResendSec = Math.max(0, resendThresholdSec - elapsedSec);
+    items.push({
+      profileId,
+      profileLabel: prof.label,
+      simPhone: prof.simPhone || prof.phone || '',
+      autoFillOtp: prof.autoFillOtp !== false,
+      startedAt,
+      elapsedSec,
+      resendThresholdSec,
+      remainingToResendSec,
+      resendRecommended: elapsedSec >= resendThresholdSec,
+      hasOtpCode,
+    });
+  }
+
+  // Oldest waiting request first so operators resend the most urgent OTP right away
+  return items.sort((a, b) => b.elapsedSec - a.elapsedSec);
+}

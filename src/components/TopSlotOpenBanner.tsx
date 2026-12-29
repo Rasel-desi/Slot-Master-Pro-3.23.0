@@ -16,10 +16,122 @@ interface TopSlotOpenBannerProps {
   profileStates: Record<string, RoundRobinState>;
   selectedProfileIds: string[];
   sirenActive?: boolean;
+  audioEnabled?: boolean;
+  audioVolume?: number;
   onStopSiren?: () => void;
   onCheckLiveDateServer: () => void;
   onStartSelected: () => void;
   onOpenSlotProfile: (profileId: string) => void;
+}
+
+const EQ_BARS: Array<{dur: string; sirenDur: string; delay: string}> = [
+  {dur: '0.82s', sirenDur: '0.42s', delay: '0s'},
+  {dur: '0.68s', sirenDur: '0.38s', delay: '-0.22s'},
+  {dur: '0.94s', sirenDur: '0.46s', delay: '-0.45s'},
+  {dur: '0.72s', sirenDur: '0.36s', delay: '-0.12s'},
+  {dur: '0.88s', sirenDur: '0.44s', delay: '-0.34s'},
+  {dur: '0.74s', sirenDur: '0.40s', delay: '-0.56s'},
+];
+
+function SlotAudioVisualizer({
+  lang,
+  variant,
+  audioEnabled,
+  audioVolume,
+  sirenActive,
+}: {
+  lang: Language;
+  variant: 'emerald' | 'amber' | 'rose' | 'white';
+  audioEnabled: boolean;
+  audioVolume: number;
+  sirenActive?: boolean;
+}) {
+  const isMuted = !sirenActive && (!audioEnabled || audioVolume <= 0);
+  const barColor =
+    variant === 'white'
+      ? 'bg-white'
+      : variant === 'rose'
+      ? 'bg-rose-600 dark:bg-rose-400'
+      : variant === 'amber'
+      ? 'bg-amber-600 dark:bg-amber-400'
+      : 'bg-emerald-600 dark:bg-emerald-400';
+
+  const containerClass =
+    variant === 'white'
+      ? 'border-white/35 bg-white/15 text-white'
+      : variant === 'rose'
+      ? 'border-rose-500/40 bg-rose-500/12 text-rose-800 dark:text-rose-200'
+      : variant === 'amber'
+      ? 'border-amber-500/40 bg-amber-500/12 text-amber-900 dark:text-amber-200'
+      : 'border-emerald-500/40 bg-white/75 dark:bg-[#081A18]/80 text-emerald-800 dark:text-emerald-200';
+
+  const volumePct = Math.round(Math.max(0, Math.min(1, audioVolume)) * 100);
+
+  return (
+    <span
+      role="status"
+      aria-label={
+        isMuted
+          ? lang === 'en'
+            ? 'Slot audio alert muted'
+            : 'স্লট অডিও অ্যালার্ট মিউট'
+          : sirenActive
+          ? lang === 'en'
+            ? 'Emergency siren audio active'
+            : 'ইমারজেন্সি সাইরেন অডিও চালু'
+          : lang === 'en'
+          ? `Slot audio alert active (${volumePct}%)`
+          : `স্লট অডিও অ্যালার্ট চালু (${volumePct}%)`
+      }
+      title={
+        isMuted
+          ? lang === 'en'
+            ? 'Audio muted in Settings — visual glow remains active'
+            : 'সেটিংসে অডিও মিউট করা — ভিজ্যুয়াল গ্লো চালু আছে'
+          : sirenActive
+          ? lang === 'en'
+            ? 'Siren alert playing'
+            : 'সাইরেন অ্যালার্ট বাজছে'
+          : lang === 'en'
+          ? `Audio feedback ready · Volume ${volumePct}%`
+          : `অডিও অ্যালার্ট প্রস্তুত · ভলিউম ${volumePct}%`
+      }
+      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[9.5px] font-mono font-bold uppercase leading-none whitespace-nowrap shrink-0 ${containerClass}`}
+    >
+      <span className="inline-flex h-3.5 items-end gap-[2px]" aria-hidden="true">
+        {EQ_BARS.map((bar, idx) => (
+          <span
+            key={idx}
+            className={`w-[2.5px] h-3.5 rounded-full ${barColor} ${
+              isMuted
+                ? 'slot-eq-bar-muted'
+                : sirenActive
+                ? 'slot-eq-bar-siren'
+                : 'slot-eq-bar'
+            }`}
+            style={{
+              ['--eq-dur' as string]: sirenActive ? bar.sirenDur : bar.dur,
+              ['--eq-delay' as string]: bar.delay,
+              height: isMuted ? '100%' : `${Math.max(58, Math.round(55 + audioVolume * 45))}%`,
+            }}
+          />
+        ))}
+      </span>
+      <span>
+        {isMuted
+          ? lang === 'en'
+            ? 'MUTED'
+            : 'মিউট'
+          : sirenActive
+          ? lang === 'en'
+            ? 'SIREN'
+            : 'সাইরেন'
+          : lang === 'en'
+          ? 'AUDIO'
+          : 'অডিও'}
+      </span>
+    </span>
+  );
 }
 
 export function TopSlotOpenBanner({
@@ -30,6 +142,8 @@ export function TopSlotOpenBanner({
   profileStates,
   selectedProfileIds,
   sirenActive = false,
+  audioEnabled = true,
+  audioVolume = 0.85,
   onStopSiren,
   onCheckLiveDateServer,
   onStartSelected,
@@ -73,21 +187,29 @@ export function TopSlotOpenBanner({
               transition={{duration: 0.2}}
               role="alert"
               aria-live="assertive"
-              className="rounded-xl border-2 border-rose-500 bg-gradient-to-r from-rose-600 via-red-600 to-amber-600 px-3.5 py-2 text-white flex flex-wrap items-center justify-between gap-2.5 shadow-md shadow-rose-600/30"
+              className="slot-siren-banner-glow relative overflow-hidden rounded-xl border-2 border-rose-500 bg-gradient-to-r from-rose-600 via-red-600 to-amber-600 px-3.5 py-2 text-white flex flex-wrap items-center justify-between gap-2.5"
             >
-              <div className="flex items-center gap-2 text-xs sm:text-sm font-extrabold">
+              <span className="slot-glow-sweep" aria-hidden="true" />
+              <div className="relative z-10 flex flex-wrap items-center gap-2 text-xs sm:text-sm font-extrabold">
                 <Siren className="h-4 w-4 animate-bounce shrink-0" />
                 <span>
                   {lang === 'en'
                     ? 'EMERGENCY PAYMENT SIREN ACTIVE!'
                     : 'পেমেন্ট ইমারজেন্সি সাইরেন বাজছে!'}
                 </span>
+                <SlotAudioVisualizer
+                  lang={lang}
+                  variant="white"
+                  audioEnabled={audioEnabled}
+                  audioVolume={audioVolume}
+                  sirenActive
+                />
               </div>
               {onStopSiren && (
                 <button
                   type="button"
                   onClick={onStopSiren}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-white hover:bg-rose-50 px-3.5 py-1 text-xs font-extrabold text-rose-700 shadow-xs cursor-pointer whitespace-nowrap shrink-0"
+                  className="relative z-10 inline-flex items-center gap-1.5 rounded-full bg-white hover:bg-rose-50 px-3.5 py-1 text-xs font-extrabold text-rose-700 shadow-xs cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <VolumeX className="h-3.5 w-3.5" />
                   <span>{lang === 'en' ? 'Stop Siren' : 'সাইরেন বন্ধ করুন'}</span>
@@ -108,13 +230,14 @@ export function TopSlotOpenBanner({
               transition={{duration: 0.22}}
               role="alert"
               aria-live="assertive"
-              className={`runner-pulse-payment rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 ${
+              className={`relative overflow-hidden rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 ${
                 sirenActive
-                  ? 'border-2 border-rose-500 dark:border-rose-400 bg-gradient-to-r from-rose-50 via-amber-50 to-rose-50 dark:from-rose-950/70 dark:via-amber-950/50 dark:to-rose-950/60 shadow-md shadow-rose-500/20'
-                  : 'border border-amber-500/60 dark:border-amber-400/55 bg-gradient-to-r from-amber-50 via-yellow-50/80 to-emerald-50/70 dark:from-amber-950/55 dark:via-amber-950/35 dark:to-emerald-950/35'
+                  ? 'slot-siren-banner-glow border-2 border-rose-500 dark:border-rose-400 bg-gradient-to-r from-rose-50 via-amber-50 to-rose-50 dark:from-rose-950/75 dark:via-amber-950/55 dark:to-rose-950/65'
+                  : 'slot-captured-banner-glow border border-amber-500/65 dark:border-amber-400/60 bg-gradient-to-r from-amber-50 via-yellow-50/85 to-emerald-50/75 dark:from-amber-950/60 dark:via-amber-950/40 dark:to-emerald-950/40'
               }`}
             >
-              <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <span className="slot-glow-sweep" aria-hidden="true" />
+              <div className="relative z-10 flex items-center gap-2.5 min-w-0 flex-1">
                 <span
                   className={`flex h-8 w-8 items-center justify-center rounded-lg border shrink-0 relative ${
                     sirenActive
@@ -161,6 +284,13 @@ export function TopSlotOpenBanner({
                       {capturedSlotProfiles.length}{' '}
                       {lang === 'en' ? 'READY' : 'টি প্রস্তুত'}
                     </span>
+                    <SlotAudioVisualizer
+                      lang={lang}
+                      variant={sirenActive ? 'rose' : 'amber'}
+                      audioEnabled={audioEnabled}
+                      audioVolume={audioVolume}
+                      sirenActive={sirenActive}
+                    />
                   </div>
                   <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] font-mono text-amber-900 dark:text-amber-200/90">
                     {capturedSlotProfiles.slice(0, 3).map((p) => {
@@ -182,7 +312,7 @@ export function TopSlotOpenBanner({
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="relative z-10 flex flex-wrap items-center gap-2 shrink-0">
                 {sirenActive && onStopSiren && (
                   <button
                     type="button"
@@ -217,10 +347,11 @@ export function TopSlotOpenBanner({
               transition={{duration: 0.25}}
               role="status"
               aria-live="polite"
-              className="runner-pulse-confirmed rounded-xl border border-emerald-500/60 dark:border-emerald-400/55 bg-gradient-to-r from-emerald-50 via-teal-50/80 to-emerald-50/70 dark:from-emerald-950/55 dark:via-teal-950/40 dark:to-[#0C1C26] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
+              className="slot-open-banner-glow relative overflow-hidden rounded-xl border border-emerald-500/65 dark:border-emerald-400/60 bg-gradient-to-r from-emerald-50 via-teal-50/85 to-emerald-50/75 dark:from-emerald-950/65 dark:via-teal-950/45 dark:to-[#0C1E28] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
             >
-              <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                <div className="mt-0.5 flex items-center justify-center h-8 w-8 rounded-lg bg-emerald-500/15 dark:bg-emerald-400/15 border border-emerald-500/35 shrink-0 relative">
+              <span className="slot-glow-sweep" aria-hidden="true" />
+              <div className="relative z-10 flex items-start gap-2.5 min-w-0 flex-1">
+                <div className="mt-0.5 flex items-center justify-center h-8 w-8 rounded-lg bg-emerald-500/18 dark:bg-emerald-400/18 border border-emerald-500/45 shrink-0 relative slot-success-ring-green">
                   <Radio className="h-4 w-4 text-emerald-600 dark:text-emerald-300" />
                   <span className="absolute -top-1 -right-1 flex h-3 w-3" aria-hidden="true">
                     <span className="stage-dot-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
@@ -243,6 +374,13 @@ export function TopSlotOpenBanner({
                           : `লাইভ · ${serverSync.availableDates.length}টি তারিখ`}
                       </span>
                     </span>
+                    <SlotAudioVisualizer
+                      lang={lang}
+                      variant="emerald"
+                      audioEnabled={audioEnabled}
+                      audioVolume={audioVolume}
+                      sirenActive={sirenActive}
+                    />
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-emerald-800/90 dark:text-emerald-200/85">
@@ -279,7 +417,7 @@ export function TopSlotOpenBanner({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="relative z-10 flex items-center gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={onCheckLiveDateServer}
