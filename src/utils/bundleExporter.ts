@@ -6339,6 +6339,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 ensureAlarmAndFastPoll().catch(() => {});
 syncLiveAutomationRules().catch(() => {});
+(async () => {
+  try {
+    const st = await chrome.storage.local.get(['pendingUpdatedBuildId']);
+    if (st && st.pendingUpdatedBuildId) {
+      const updatedId = String(st.pendingUpdatedBuildId);
+      await chrome.storage.local.remove(['pendingUpdatedBuildId']).catch(() => {});
+      await syncLiveAutomationRules();
+      await injectIntoExistingPortalTabs();
+      setTimeout(() => { injectIntoExistingPortalTabs().catch(() => {}); }, 450);
+      await appendBgLog(\`Direct extension update activated (\${updatedId}) — new features live on open IVAC tabs.\`);
+    }
+  } catch (_e) {}
+})();
 `;
 }
 
@@ -9927,15 +9940,21 @@ export function getExtensionContentJs(): string {
   function isAppointmentDatePage() {
     if (!isIvacSite) return false;
     const pathLower = String(location.pathname || '').toLowerCase();
-    if (/time-slot|appointment[-_]?date|select[-_]?date|booking[-_]?date|\\bslots?\\b/i.test(pathLower)) {
+    if (/time-slot|appointment[-_]?date|select[-_]?date|date[-_]?select|booking[-_]?date|schedule|\\bslots?\\b/i.test(pathLower)) {
       return true;
     }
-    const bodyLower = String(document.body?.innerText || '').slice(0, 4000).toLowerCase();
+    const bodyLower = String(document.body?.innerText || '').slice(0, 5000).toLowerCase();
     return (
       bodyLower.includes('select an appointment date') ||
       bodyLower.includes('select appointment date') ||
+      bodyLower.includes('choose an appointment date') ||
+      bodyLower.includes('choose appointment date') ||
+      bodyLower.includes('select preferred date') ||
+      bodyLower.includes('available dates') ||
       bodyLower.includes('appointment time will be provided') ||
-      (bodyLower.includes('continue booking') && (bodyLower.includes('202') || bodyLower.includes('slot')))
+      (bodyLower.includes('select date') && (bodyLower.includes('appointment') || bodyLower.includes('slot') || bodyLower.includes('booking') || bodyLower.includes('confirm') || bodyLower.includes('continue') || bodyLower.includes('202'))) ||
+      (bodyLower.includes('appointment date') && (bodyLower.includes('continue booking') || bodyLower.includes('confirm') || bodyLower.includes('202'))) ||
+      (bodyLower.includes('continue booking') && (bodyLower.includes('202') || bodyLower.includes('slot') || bodyLower.includes('date') || bodyLower.includes('appointment')))
     );
   }
 
@@ -10415,25 +10434,21 @@ export function getExtensionContentJs(): string {
     if (!isIvacSite) return result;
 
     const bodyText = String(document.body?.innerText || '');
-    const bodyLower = bodyText.toLowerCase();
-    const isDatePage =
-      /time-slot|appointment.*date|select.*date|slot/i.test(location.pathname) ||
-      bodyLower.includes('select an appointment date') ||
-      bodyLower.includes('appointment time will be provided');
+    const isDatePage = isAppointmentDatePage();
 
-    // Read any already-displayed selected date near "Select an Appointment Date" (e.g., "28-12-2026" or "2026-12-28")
-    const selMatchDmy = bodyText.match(/select\\s+an?\\s+appointment\\s+date[\\s\\S]{0,120}?(\\d{1,2}[-/]\\d{1,2}[-/]20\\d{2})/i);
-    const selMatchIso = bodyText.match(/select\\s+an?\\s+appointment\\s+date[\\s\\S]{0,120}?(20\\d{2}[-/]\\d{1,2}[-/]\\d{1,2})/i);
+    // Read any already-displayed selected date near "Select an Appointment Date" / "Selected Date" (e.g., "28-12-2026" or "2026-12-28")
+    const selMatchDmy = bodyText.match(/(?:select(?:ed)?\\s+(?:an?\\s+)?(?:appointment\\s+)?date|appointment\\s+date)[\\s\\S]{0,140}?(\\d{1,2}[-/]\\d{1,2}[-/]20\\d{2})/i);
+    const selMatchIso = bodyText.match(/(?:select(?:ed)?\\s+(?:an?\\s+)?(?:appointment\\s+)?date|appointment\\s+date)[\\s\\S]{0,140}?(20\\d{2}[-/]\\d{1,2}[-/]\\d{1,2})/i);
     if (selMatchDmy) {
       result.displayedSelectedIso = normalizePreferredDateIso(selMatchDmy[1]);
     } else if (selMatchIso) {
       result.displayedSelectedIso = normalizePreferredDateIso(selMatchIso[1].replace(/\\//g, '-'));
     }
 
-    // Collect ALL visible Month + Year calendar panels (supports dual-month desktop views AND single-month mobile views!)
+    // Collect ALL visible Month + Year calendar panels (supports dual-month desktop views, single-month mobile views & Shadow DOM!)
     const rawPanels = [];
-    const headerNodes = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, p, span, div, button, caption')).filter(
-      (el) => isVisible(el) && !el.closest('#slot-master-pro-hud') && (!el.children || el.children.length <= 4)
+    const headerNodes = queryAllDeep('h1, h2, h3, h4, h5, p, span, div, button, caption').filter(
+      (el) => isVisible(el) && !el.closest?.('#slot-master-pro-hud') && (!el.children || el.children.length <= 4)
     );
     for (const node of headerNodes) {
       const txt = String(node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();
@@ -10767,22 +10782,38 @@ export function getExtensionContentJs(): string {
         };
       });
 
+      // Count how many calendar day cells are explicitly disabled/muted inside this panel.
+      // When the calendar uses real disabled states (>=3 disabled day buttons/cells), EVERY remaining enabled clickable day cell IS an open selectable date!
+      const disabledDayCount = Array.from(
+        calendarRoot.querySelectorAll('button, [role="button"], [role="gridcell"], td')
+      ).filter((el) => {
+        if (!el || !isVisible(el) || el.closest?.('#slot-master-pro-hud')) return false;
+        if (!extractDayNumber(el) && !extractExplicitDateFromElement(el)) return false;
+        return isDisabledCalendarAncestor(el, calendarRoot);
+      }).length;
+
       const strongCount = styledDays.filter((d) => d.hasStrongIndicator).length;
       const anyHighlightedOrBordered = styledDays.some((d) => d.hasColoredBg || d.hasVisibleBorder);
       const borderedOrColoredCount = styledDays.filter((d) => d.hasColoredBg || d.hasVisibleBorder).length;
 
-      // Avoid treating uniform subtle gray table borders across every cell as "available" when stronger orange/ringed dates exist!
-      const useStrongFilter = strongCount > 0 && strongCount < styledDays.length;
+      // Only narrow strictly by strong visual ring/fill when the calendar does NOT mark unavailable days as disabled!
+      // Otherwise (when unavailable days are disabled buttons), keep all enabled dark/clickable dates so open dates are never dropped.
+      const calendarUsesExplicitDisabled = disabledDayCount >= 3;
+      const useStrongFilter = !calendarUsesExplicitDisabled && strongCount > 0 && strongCount < styledDays.length;
 
       for (const d of styledDays) {
-        if (useStrongFilter) {
+        if (calendarUsesExplicitDisabled) {
+          if (!d.isButton && !d.isPointer && !d.hasStrongIndicator && !d.hasColoredBg && !d.isDarkText && !d.looksAvailableClass) {
+            continue;
+          }
+        } else if (useStrongFilter) {
           if (!d.hasStrongIndicator && !d.hasColoredBg) {
-            const keepDarkClickable = strongCount <= 1 && d.isButton && d.isDarkText && d.isPointer;
+            const keepDarkClickable = strongCount <= 2 && d.isButton && d.isDarkText && d.isPointer;
             if (!keepDarkClickable) continue;
           }
         } else if (anyHighlightedOrBordered) {
           if (!(d.hasColoredBg || d.hasVisibleBorder)) {
-            const keepDarkClickable = borderedOrColoredCount <= 1 && d.isButton && d.isDarkText && d.isPointer;
+            const keepDarkClickable = borderedOrColoredCount <= 2 && d.isButton && d.isDarkText && d.isPointer;
             if (!keepDarkClickable) continue;
           }
         } else {
@@ -10801,15 +10832,14 @@ export function getExtensionContentJs(): string {
     }
 
     // 2. Traditional <select> / library datepickers fallback
-    if (byIso.size === 0 && (isDatePage || document.querySelector('select[name*="date" i], select[id*="date" i], [data-date], .rdp-day, .flatpickr-day, .react-datepicker__day'))) {
-      const legacyControls = Array.from(
-        document.querySelectorAll(
-          'select[name*="date" i] option, select[id*="date" i] option, button[data-date], td[data-date], button[name="day"]:not([disabled]), .rdp-day:not([disabled]), [role="gridcell"] button:not([disabled]), .flatpickr-day:not(.flatpickr-disabled), .react-datepicker__day:not(.react-datepicker__day--disabled), .datepicker-days td.day:not(.disabled), .ant-picker-cell:not(.ant-picker-cell-disabled), [data-available="true"]'
-        )
+    if (byIso.size === 0 && (isDatePage || queryAllDeep('select[name*="date" i], select[id*="date" i], [data-date], .rdp-day, .flatpickr-day, .react-datepicker__day').length > 0)) {
+      const legacyControls = queryAllDeep(
+        'select[name*="date" i] option, select[id*="date" i] option, button[data-date], td[data-date], button[name="day"]:not([disabled]), .rdp-day:not([disabled]), [role="gridcell"] button:not([disabled]), .flatpickr-day:not(.flatpickr-disabled), .react-datepicker__day:not(.react-datepicker__day--disabled), .datepicker-days td.day:not(.disabled), .ant-picker-cell:not(.ant-picker-cell-disabled), [data-available="true"]'
       );
       for (const el of legacyControls) {
-        if (el.disabled || el.getAttribute?.('aria-disabled') === 'true' || el.classList.contains('disabled') || el.classList.contains('flatpickr-disabled')) continue;
+        if (el.disabled || el.getAttribute?.('aria-disabled') === 'true' || el.classList?.contains('disabled') || el.classList?.contains('flatpickr-disabled')) continue;
         if (el.closest && el.closest('#slot-master-pro-hud')) continue;
+        if (el.tagName !== 'OPTION' && !isVisible(el)) continue;
         const explicitIso = extractExplicitDateFromElement(el);
         const text = (explicitIso || el.getAttribute('data-date') || el.getAttribute('aria-label') || el.value || el.textContent || '').trim();
         if (!text || text.toLowerCase().includes('select') || text.toLowerCase().includes('no date')) continue;
@@ -10817,10 +10847,61 @@ export function getExtensionContentJs(): string {
         const isSel =
           (el.tagName === 'OPTION' && Boolean(el.selected)) ||
           el.getAttribute('aria-selected') === 'true' ||
-          el.classList.contains('selected') ||
-          el.classList.contains('active');
+          el.classList?.contains('selected') ||
+          el.classList?.contains('active');
         registerDayItem(el, isoGuess, text, isSel, el.tagName === 'BUTTON' ? 20 : 10, isSel);
       }
+    }
+
+    // 3. Date cards / chips / radio buttons / combobox options showing full formatted dates (e.g., "29 Dec 2026", "29-12-2026")
+    if (byIso.size === 0 && isDatePage) {
+      const dateCards = queryAllDeep('button, [role="button"], [role="option"], [role="radio"], label, div[class*="cursor-pointer"]').filter((el) => {
+        if (!el || !isVisible(el) || el.closest?.('#slot-master-pro-hud')) return false;
+        if (el.disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
+        if (el.tagName === 'DIV' && el.querySelector('button, [role="button"], a')) return false;
+        const st = window.getComputedStyle(el);
+        if (st.pointerEvents === 'none' || st.cursor === 'not-allowed' || parseFloat(st.opacity || '1') < 0.45) return false;
+        const raw = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (!raw || raw.length > 64) return false;
+        const low = raw.toLowerCase();
+        if (/full|booked|unavailable|sold out|0 slot|closed|continue|confirm|cancel|back|next|prev/.test(low)) return false;
+        return Boolean(
+          extractExplicitDateFromElement(el) ||
+          /\\b20\\d{2}[-/]\\d{1,2}[-/]\\d{1,2}\\b/.test(raw) ||
+          /\\b\\d{1,2}[-/]\\d{1,2}[-/]20\\d{2}\\b/.test(raw) ||
+          /\\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\s+\\d{1,2}(?:st|nd|rd|th)?,?\\s+20\\d{2}\\b/i.test(raw) ||
+          /\\b\\d{1,2}(?:st|nd|rd|th)?\\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*,?\\s+20\\d{2}\\b/i.test(raw)
+        );
+      });
+      for (const el of dateCards) {
+        const raw = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        let iso = extractExplicitDateFromElement(el);
+        if (!iso) {
+          const isoM = raw.match(/(20\\d{2})[-/](\\d{1,2})[-/](\\d{1,2})/);
+          const dmyM = raw.match(/\\b(\\d{1,2})[-/](\\d{1,2})[-/](20\\d{2})\\b/);
+          const mdyM = raw.match(/\\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\s+(\\d{1,2})(?:st|nd|rd|th)?,?\\s+(20\\d{2})\\b/i);
+          const dMonY = raw.match(/\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*,?\\s+(20\\d{2})\\b/i);
+          if (isoM) iso = \`\${isoM[1]}-\${isoM[2].padStart(2, '0')}-\${isoM[3].padStart(2, '0')}\`;
+          else if (dmyM) iso = \`\${dmyM[3]}-\${dmyM[2].padStart(2, '0')}-\${dmyM[1].padStart(2, '0')}\`;
+          else if (mdyM) {
+            const my = parseMonthYearLabel(\`\${mdyM[1]} \${mdyM[3]}\`);
+            if (my) iso = \`\${my.year}-\${String(my.month).padStart(2, '0')}-\${String(parseInt(mdyM[2], 10)).padStart(2, '0')}\`;
+          } else if (dMonY) {
+            const my = parseMonthYearLabel(\`\${dMonY[2]} \${dMonY[3]}\`);
+            if (my) iso = \`\${my.year}-\${String(my.month).padStart(2, '0')}-\${String(parseInt(dMonY[1], 10)).padStart(2, '0')}\`;
+          }
+        }
+        if (!iso) continue;
+        const isSel =
+          el.getAttribute('aria-selected') === 'true' ||
+          el.getAttribute('aria-checked') === 'true' ||
+          el.getAttribute('aria-pressed') === 'true' ||
+          el.getAttribute('data-state') === 'checked' ||
+          el.getAttribute('data-state') === 'selected' ||
+          Boolean(result.displayedSelectedIso && result.displayedSelectedIso === iso);
+        registerDayItem(el, iso, raw, isSel, 18, isSel);
+      }
+      if (byIso.size > 0) result.hasCalendar = true;
     }
 
     result.items = Array.from(byIso.values())
@@ -10854,6 +10935,122 @@ export function getExtensionContentJs(): string {
     return ordered;
   }
 
+  function handleDatePageConfirmModal(profile) {
+    if (!appEnabled || !isTopFrame) return false;
+    if (hasUnsolvedCaptcha() || hasEmptyOtpField()) return false;
+    const rawModals = queryAllDeep(
+      '[role="dialog"], [aria-modal="true"], dialog[open], .modal.show, .swal2-popup, [class*="modal" i], [class*="dialog" i], div[class*="fixed"][class*="inset-0"]'
+    ).filter((el) => {
+      if (!isVisible(el) || el.closest?.('#slot-master-pro-hud') || el.closest?.('#slot-master-pro-login-bar')) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 180 || r.height < 80) return false;
+      const isExplicit = el.matches?.('[role="dialog"], [aria-modal="true"], dialog[open], .modal.show, .swal2-popup');
+      if (!isExplicit && getEffectiveZIndex(el) < 20) return false;
+      const txt = String(el.innerText || el.textContent || '').trim();
+      if (!txt || txt.length < 4 || txt.length > 2500) return false;
+      const low = txt.toLowerCase();
+      if (low.includes('captcha') || low.includes('verify you are human') || low.includes('enter otp') || low.includes('verification code')) return false;
+      return true;
+    });
+    if (rawModals.length === 0) return false;
+
+    const leaf = rawModals.filter((m) => !rawModals.some((o) => o !== m && m.contains(o)));
+    leaf.sort((a, b) => getEffectiveZIndex(b) - getEffectiveZIndex(a));
+    const modal = leaf[0];
+    if (!modal) return false;
+
+    const modalTextLower = String(modal.innerText || modal.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+    // If this is a "No slot / Full" alert modal, dismiss it immediately so we rotate to the next date
+    if (NO_SLOT_ERROR_REGEX.test(modalTextLower)) {
+      const okBtn = Array.from(modal.querySelectorAll('button, [role="button"], a')).find((b) => {
+        if (!isVisible(b) || b.disabled) return false;
+        const t = normalizeModalBtnText(b);
+        return t === 'ok' || t === 'okay' || t === 'close' || t === 'dismiss' || t === 'got it' || t === '×' || t === 'x' || t === 'try again';
+      });
+      if (okBtn) {
+        lastDismissedNoSlotAt = Date.now();
+        lastDismissedNoSlotText = modalTextLower.slice(0, 140);
+        smartClickElement(okBtn);
+        setTimeout(() => runAutoAssistPass(true).catch(() => {}), 35);
+        return true;
+      }
+      return false;
+    }
+
+    // Check any consent/declaration checkboxes inside the Date Confirm modal first
+    if (checkUncheckedConsentBoxesInside(modal) > 0) {
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 140);
+      return true;
+    }
+
+    const confirmKeywords = [
+      'confirm booking',
+      'confirm appointment',
+      'confirm date',
+      'confirm slot',
+      'confirm & continue',
+      'confirm and continue',
+      'confirm to continue',
+      'confirm & proceed',
+      'confirm and proceed',
+      'confirm & pay',
+      'confirm and pay',
+      'continue booking',
+      'yes, confirm',
+      'yes',
+      'confirm',
+      'proceed',
+      'continue',
+      'কনফার্ম',
+      'নিশ্চিত করুন',
+    ];
+    const btns = Array.from(modal.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"], a[role="button"], a')).filter((b) => {
+      if (!isVisible(b) || b.disabled || b.getAttribute?.('aria-disabled') === 'true') return false;
+      const st = window.getComputedStyle(b);
+      if (st.pointerEvents === 'none' || st.cursor === 'not-allowed' || parseFloat(st.opacity || '1') < 0.35) return false;
+      const t = normalizeModalBtnText(b);
+      if (!t || t.length > 52) return false;
+      if (/cancel|back|close|no|dismiss|edit|delete|remove|download|print/.test(t)) return false;
+      if ((t.includes('pay') || t.includes('payment')) && profile && profile.autoJumpToPayment === false) return false;
+      return confirmKeywords.some((kw) => t === kw || t.includes(kw));
+    });
+    if (btns.length === 0) return false;
+
+    btns.sort((a, b) => {
+      const ta = normalizeModalBtnText(a);
+      const tb = normalizeModalBtnText(b);
+      const ia = confirmKeywords.findIndex((kw) => ta === kw || ta.includes(kw));
+      const ib = confirmKeywords.findIndex((kw) => tb === kw || tb.includes(kw));
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+
+    const target = btns[0];
+    const lbl = normalizeModalBtnText(target) || 'confirm';
+    lastAdvanceAt = Date.now();
+    activeDateContinueClickedAt = Date.now();
+    smartClickElement(target);
+    try {
+      target.focus?.();
+      target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+      target.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+    } catch (_e2) {}
+    flashHud('CONFIRMED!');
+    setHudHint(\`Auto-clicked modal "\${lbl}"\`);
+    reportLiveStep(
+      'date_confirm_modal',
+      \`Auto-clicked "\${lbl}" inside Date Confirmation modal for \${activeHuntedDateIso || 'selected date'}.\`,
+      \`ডেট কনফার্মেশন পপআপে স্বয়ংক্রিয়ভাবে "\${lbl}" ক্লিক করা হয়েছে।\`,
+      'slot'
+    );
+    for (const ms of [140, 420, 900]) {
+      setTimeout(() => {
+        if (contextAlive && appEnabled) scanAndNotifyPaymentLink(profile);
+      }, ms);
+    }
+    setTimeout(() => runAutoAssistPass(true).catch(() => {}), 220);
+    return true;
+  }
+
   function findBookingActionButton() {
     const priorityKeywords = [
       'continue booking',
@@ -10877,12 +11074,15 @@ export function getExtensionContentJs(): string {
       'confirm and proceed',
       'confirm & continue',
       'confirm and continue',
+      'confirm to continue',
       'save & continue',
       'save and continue',
       'continue to payment',
+      'confirm',
       'continue',
       'proceed',
-      'confirm',
+      'কনফার্ম',
+      'নিশ্চিত করুন',
     ];
     const negativeKeywords = [
       'cancel',
@@ -10902,43 +11102,73 @@ export function getExtensionContentJs(): string {
       'resend',
     ];
 
-    const candidates = Array.from(
-      document.querySelectorAll('button, input[type="submit"], input[type="button"], a[role="button"], a[href], [role="button"], div[class*="cursor-pointer"]')
+    const candidates = queryAllDeep(
+      'button, input[type="submit"], input[type="button"], a[role="button"], a[href], [role="button"], div[class*="cursor-pointer"]'
     ).filter((el) => {
-      if (!el || el.closest('#slot-master-pro-hud')) return false;
-      if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
-      if (el.hasAttribute('download') || el.querySelector('input[type="file"]')) return false;
+      if (!el || el.closest?.('#slot-master-pro-hud') || el.closest?.('#slot-master-pro-login-bar')) return false;
+      if (el.disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
+      if (el.hasAttribute?.('download') || el.querySelector?.('input[type="file"]')) return false;
       const tag = String(el.tagName || '').toLowerCase();
       if (tag === 'div' && el.querySelector('button, [role="button"], a')) return false;
       const st = window.getComputedStyle(el);
       if (st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none' || st.cursor === 'not-allowed') return false;
-      if (parseFloat(st.opacity || '1') < 0.55) return false;
+      if (parseFloat(st.opacity || '1') < 0.35) return false;
       const rect = el.getBoundingClientRect();
-      if (rect.width < 40 || rect.height < 20) return false;
-      // Note: Do NOT reject below-the-fold buttons — smartClickElement scrolls them into view first!
+      if (rect.width < 30 || rect.height < 20) return false;
       return true;
     });
 
-    for (const kw of priorityKeywords) {
-      for (const btn of candidates) {
-        const txt = String(btn.innerText || btn.textContent || btn.value || btn.getAttribute('aria-label') || '')
-          .replace(/[→➜➔⟶▶►»›•·]+/g, ' ')
-          .replace(/\\s+/g, ' ')
-          .trim()
-          .toLowerCase();
-        if (!txt || txt.length > 56) continue;
-        if (negativeKeywords.some((neg) => txt.includes(neg))) continue;
+    const matches = [];
+    for (const btn of candidates) {
+      const txt = normalizeModalBtnText(btn);
+      if (!txt || txt.length > 60) continue;
+      if (/^\\d{1,2}$/.test(txt)) continue;
+      if (negativeKeywords.some((neg) => txt.includes(neg))) continue;
+      let bestKwIdx = -1;
+      for (let i = 0; i < priorityKeywords.length; i++) {
+        const kw = priorityKeywords[i];
         if (txt === kw || txt.includes(kw)) {
-          return { btn, label: txt };
+          bestKwIdx = i;
+          break;
         }
       }
+      if (bestKwIdx === -1) continue;
+      const inModal = Boolean(
+        btn.closest?.('[role="dialog"], [aria-modal="true"], dialog[open], .modal, [class*="modal" i], [class*="dialog" i]') ||
+        getEffectiveZIndex(btn) >= 20
+      );
+      const isExact = txt === priorityKeywords[bestKwIdx];
+      matches.push({
+        btn,
+        label: txt,
+        inModal,
+        z: getEffectiveZIndex(btn),
+        kwIdx: bestKwIdx,
+        isExact,
+        isButtonTag: btn.tagName === 'BUTTON' || btn.tagName === 'INPUT',
+      });
     }
-    return null;
+    if (matches.length === 0) return null;
+
+    matches.sort((a, b) => {
+      // 1. Buttons inside an open topmost modal/dialog ALWAYS win over underlying page buttons
+      if (a.inModal !== b.inModal) return a.inModal ? -1 : 1;
+      if (a.inModal && b.z !== a.z) return b.z - a.z;
+      // 2. Keyword priority ("continue booking" > "confirm booking" > "confirm date" > "confirm" > "continue")
+      if (a.kwIdx !== b.kwIdx) return a.kwIdx - b.kwIdx;
+      // 3. Exact label match & native <button>
+      if (a.isExact !== b.isExact) return a.isExact ? -1 : 1;
+      if (a.isButtonTag !== b.isButtonTag) return a.isButtonTag ? -1 : 1;
+      return 0;
+    });
+    return { btn: matches[0].btn, label: matches[0].label, inModal: matches[0].inModal };
   }
 
   function clickContinueBookingButton(profile) {
     if (!appEnabled || !isTopFrame) return false;
     if (hasUnsolvedCaptcha()) return false;
+    // Always handle any open Date Confirmation modal first
+    if (handleDatePageConfirmModal(profile)) return true;
     const bookingBtn = findBookingActionButton();
     if (!bookingBtn) return false;
     if ((bookingBtn.label.includes('pay') || bookingBtn.label.includes('payment')) && profile && profile.autoJumpToPayment === false) {
@@ -10948,6 +11178,20 @@ export function getExtensionContentJs(): string {
     activeDateContinueClickedAt = Date.now();
     activeDateContinueClickCount += 1;
     smartClickElement(bookingBtn.btn);
+    // Enter key & form submit fallback for React/Radix/Next buttons
+    try {
+      bookingBtn.btn.focus?.();
+      bookingBtn.btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+      bookingBtn.btn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+    } catch (_e2) {}
+    if (bookingBtn.btn.getAttribute?.('type') === 'submit' && bookingBtn.btn.form && typeof bookingBtn.btn.form.requestSubmit === 'function') {
+      const targetBtn = bookingBtn.btn;
+      setTimeout(() => {
+        if (contextAlive && appEnabled && document.contains(targetBtn) && isVisible(targetBtn) && !targetBtn.disabled && isAppointmentDatePage()) {
+          try { targetBtn.form.requestSubmit(targetBtn); } catch (_e3) {}
+        }
+      }, 280);
+    }
     flashHud('BOOKING!');
     setHudHint(\`Booked \${activeHuntedDateIso || 'date'} → "\${bookingBtn.label}"\`);
     reportLiveStep(
@@ -10956,11 +11200,13 @@ export function getExtensionContentJs(): string {
       \`তারিখ \${activeHuntedDateIso || 'নির্বাচিত'} এর জন্য দ্রুত "\${bookingBtn.label}" ক্লিক করা হয়েছে — পেমেন্ট পেজে নেওয়া হচ্ছে।\`,
       'slot'
     );
-    // Immediately check for payment gateway link right after clicking Continue Booking
-    const fastDelays = slotLockConfig?.enabled !== false ? [120, 320, 750] : [320, 850];
+    // Immediately check for newly opened Confirm modal OR payment gateway link right after clicking Continue Booking
+    const fastDelays = slotLockConfig?.enabled !== false ? [120, 320, 750, 1300] : [260, 700, 1300];
     for (const ms of fastDelays) {
       setTimeout(() => {
-        if (contextAlive && appEnabled) scanAndNotifyPaymentLink(profile);
+        if (!contextAlive || !appEnabled) return;
+        handleDatePageConfirmModal(profile);
+        scanAndNotifyPaymentLink(profile);
       }, ms);
     }
     return true;
@@ -10971,7 +11217,7 @@ export function getExtensionContentJs(): string {
     continueBookingRetryTimers = [];
     const startPath = location.pathname;
     const startDate = activeHuntedDateIso;
-    const delays = [25, 85, 175, 320, 560, 860];
+    const delays = [40, 140, 320, 620, 1050, 1650];
     for (const ms of delays) {
       const tid = setTimeout(() => {
         if (!contextAlive || !appEnabled) return;
@@ -10988,6 +11234,8 @@ export function getExtensionContentJs(): string {
           runAutoAssistPass(true).catch(() => {});
           return;
         }
+        // Re-try time slot selection in case time slots loaded asynchronously after date click
+        selectAvailableTimeSlot(slotLockConfig?.preferredTimeWindow);
         if (clickContinueBookingButton(profile)) {
           for (const rem of continueBookingRetryTimers) clearTimeout(rem);
           continueBookingRetryTimers = [];
@@ -11041,8 +11289,43 @@ export function getExtensionContentJs(): string {
     if (now - lastDateHuntStepAt < minStepGap) return { handled: true };
     lastDateHuntStepAt = now;
 
+    // 0. If a Date Confirmation modal or No-Slot modal is currently open on top, handle it FIRST!
+    if (handleDatePageConfirmModal(profile)) {
+      return { handled: true, date: activeHuntedDateIso || 'confirmed' };
+    }
+
+    const canAutoBook = Boolean(autoAdvanceSteps || currentState === 'running' || autoFillOnLoad);
     const cal = scanAppointmentCalendarDates();
     if (!cal.hasCalendar && cal.items.length === 0) {
+      // Fallback: if on a Date page with a native <input type="date"> or unopened date dropdown trigger, fill/open it!
+      if (isAppointmentDatePage()) {
+        const nativeDateInput = queryAllDeep('input[type="date"]').find((el) => isVisible(el) && !el.disabled && !el.closest?.('#slot-master-pro-hud'));
+        const prefIso = normalizePreferredDateIso((profile?.preferredDates || [])[0] || '');
+        if (nativeDateInput && prefIso && nativeDateInput.value !== prefIso) {
+          setNativeValue(nativeDateInput, prefIso);
+          activeHuntedDateIso = prefIso;
+          if (canAutoBook && profile?.autoJumpToPayment !== false) {
+            scheduleContinueBookingRetries(profile);
+          }
+          return { handled: true, date: prefIso };
+        }
+        const dateDropdownTrigger = queryAllDeep('button[role="combobox"], [role="combobox"], button[aria-haspopup="listbox"]').find((el) => {
+          if (!isVisible(el) || el.disabled || el.closest?.('#slot-master-pro-hud')) return false;
+          const ctx = \`\${getFieldContext(el)} \${el.innerText || ''}\`.toLowerCase();
+          return ctx.includes('date') && el.getAttribute('aria-expanded') !== 'true';
+        });
+        if (dateDropdownTrigger) {
+          smartClickElement(dateDropdownTrigger);
+          setTimeout(() => runAutoAssistPass(true).catch(() => {}), 180);
+          return { handled: true, waiting: true };
+        }
+        // If a Confirm / Continue Booking button is already enabled on the Date page, still click it!
+        if (canAutoBook && profile?.autoJumpToPayment !== false && now - activeDateContinueClickedAt >= 750) {
+          if (clickContinueBookingButton(profile)) {
+            return { handled: true, date: activeHuntedDateIso || 'selected' };
+          }
+        }
+      }
       return { handled: false };
     }
 
@@ -11070,8 +11353,9 @@ export function getExtensionContentJs(): string {
       hasMutatedError ||
       hasDismissedModalError
     );
-    const failWaitMs = turboMode ? 550 : 850;
-    const noBtnWaitMs = turboMode ? 750 : 1100;
+    // Rotate INSTANTLY on an explicit No-Slot error; otherwise give IVAC's server realistic time to load slots / advance!
+    const failWaitMs = turboMode ? 2800 : 4000;
+    const noBtnWaitMs = turboMode ? 2200 : 3200;
     const clickedContinueTimedOut =
       Boolean(activeHuntedDateIso) &&
       activeDateContinueClickedAt > 0 &&
@@ -11083,8 +11367,7 @@ export function getExtensionContentJs(): string {
       now - activeHuntedDateClickedAt >= noBtnWaitMs;
 
     // 1. If our currently hunted date showed "No slot / Full / Try another date" (even identical toast text!),
-    //    OR Continue Booking didn't advance in time, OR Continue Booking stayed disabled/missing ->
-    //    mark it exhausted IMMEDIATELY and jump straight to the NEXT available date (or next month)!
+    //    OR Continue Booking didn't advance after realistic server wait -> mark exhausted and jump to NEXT date!
     const canRotate = allCandidates.length > 1 || Boolean(cal.nextMonthBtn && calendarNavCount < 3);
     if (activeHuntedDateIso && canRotate && (hasFreshNoSlotError || clickedContinueTimedOut || clickedDateTimedOut)) {
       const failReason = hasDismissedModalError
@@ -11172,25 +11455,25 @@ export function getExtensionContentJs(): string {
         availablePool = allCandidates;
       }
 
-      // If currently actively booking a valid non-exhausted date, finish time-slot + Continue Booking before rotating
+      // If currently actively booking a valid non-exhausted date, finish time-slot + Confirm / Continue Booking before rotating
       if (activeHuntedDateIso && !exhaustedDates.has(activeHuntedDateIso)) {
         const currentCand = availablePool.find((it) => it.isoDate === activeHuntedDateIso);
         if (currentCand) {
-          // If the calendar still highlights a different date after 240ms and Continue Booking wasn't clicked yet, re-click once!
+          // If the calendar still highlights a different date after 300ms and Continue Booking wasn't clicked yet, re-click once!
           if (
             !activeDateRetryClickDone &&
             activeDateContinueClickedAt === 0 &&
-            now - activeHuntedDateClickedAt >= 240 &&
+            now - activeHuntedDateClickedAt >= 300 &&
             cal.displayedSelectedIso &&
             cal.displayedSelectedIso !== currentCand.isoDate
           ) {
             activeDateRetryClickDone = true;
             clickCalendarDateCandidate(currentCand);
           }
-          const timeChosen = selectAvailableTimeSlot();
-          if (timeChosen || now - activeHuntedDateClickedAt >= 35) {
-            if (profile?.autoJumpToPayment !== false && autoAdvanceSteps && activeDateContinueClickCount < 2) {
-              const btnGap = activeDateContinueClickCount === 0 ? 0 : (turboMode ? 180 : 280);
+          const timeChosen = selectAvailableTimeSlot(slotLockConfig?.preferredTimeWindow);
+          if (timeChosen || now - activeHuntedDateClickedAt >= 50) {
+            if (profile?.autoJumpToPayment !== false && canAutoBook && activeDateContinueClickCount < 3) {
+              const btnGap = activeDateContinueClickCount === 0 ? 0 : (turboMode ? 280 : 420);
               if (now - activeDateContinueClickedAt >= btnGap) {
                 if (!clickContinueBookingButton(profile)) {
                   scheduleContinueBookingRetries(profile);
@@ -11259,8 +11542,8 @@ export function getExtensionContentJs(): string {
         );
       }
 
-      // Click Continue Booking almost instantly after date click
-      if (profile?.autoJumpToPayment !== false && autoAdvanceSteps) {
+      // Click Confirm / Continue Booking right after date click (with automatic retries while IVAC loads time slots)
+      if (profile?.autoJumpToPayment !== false && canAutoBook) {
         if (alreadySelected || timeChosen) {
           if (!clickContinueBookingButton(profile)) {
             scheduleContinueBookingRetries(profile);
@@ -11274,7 +11557,7 @@ export function getExtensionContentJs(): string {
         if (contextAlive && appEnabled && isAppointmentDatePage() && activeHuntedDateIso === chosen.isoDate) {
           runAutoAssistPass(true).catch(() => {});
         }
-      }, turboMode ? 180 : 280);
+      }, turboMode ? 220 : 340);
       return { handled: true, date: label, newlySelected };
     }
 
@@ -11306,8 +11589,8 @@ export function getExtensionContentJs(): string {
       }
     }
 
-    // 4. Calendar already displays a selected date header (e.g. "28-12-2026") — still trigger Continue Booking!
-    if (cal.displayedSelectedIso && cal.hasCalendar && profile?.autoJumpToPayment !== false && autoAdvanceSteps) {
+    // 4. Calendar already displays a selected date header (e.g. "28-12-2026") — still trigger Confirm / Continue Booking!
+    if (cal.displayedSelectedIso && cal.hasCalendar && profile?.autoJumpToPayment !== false && canAutoBook) {
       activeHuntedDateIso = cal.displayedSelectedIso;
       if (now - activeDateContinueClickedAt >= (turboMode ? 320 : 520)) {
         if (!clickContinueBookingButton(profile)) {
@@ -12378,11 +12661,13 @@ export function getExtensionContentJs(): string {
     if (Date.now() - lastUnknownModalHealAt < 900) return false;
 
     const modalNodes = queryAllDeep(
-      '[role="dialog"], [aria-modal="true"], dialog[open], .modal.show, .swal2-popup, [class*="modal" i], [class*="dialog" i]'
+      '[role="dialog"], [aria-modal="true"], dialog[open], .modal.show, .swal2-popup, [class*="modal" i], [class*="dialog" i], div[class*="fixed"][class*="inset-0"]'
     ).filter((el) => {
       if (!isVisible(el) || el.closest?.('#slot-master-pro-hud') || el.closest?.('#slot-master-pro-login-bar')) return false;
       const r = el.getBoundingClientRect();
       if (r.width < 180 || r.height < 80) return false;
+      const isExplicit = el.matches?.('[role="dialog"], [aria-modal="true"], dialog[open], .modal.show, .swal2-popup');
+      if (!isExplicit && getEffectiveZIndex(el) < 20) return false;
       const txt = String(el.innerText || el.textContent || '').trim();
       if (!txt || txt.length < 4 || txt.length > 2500) return false;
       // Never auto-dismiss Captcha, OTP, or file-picker modals
@@ -13048,6 +13333,15 @@ export function getExtensionContentJs(): string {
         return;
       }
 
+      // 1.55 ULTRA-FAST PATH on Appointment Date / Time-Slot Page:
+      //      Handles Date Confirmation modals, selects open/preferred dates, picks time slot, and clicks Confirm / Continue Booking!
+      if (isAppointmentDatePage()) {
+        const huntRes = huntAndBookAvailableSlot(prof);
+        if (huntRes && huntRes.handled) {
+          return;
+        }
+      }
+
       // 1.6 Auto-click "Confirm to continue" tab/modal (pre-upload confirmation)
       if (handleIvacConfirmContinueModal()) {
         return;
@@ -13061,15 +13355,6 @@ export function getExtensionContentJs(): string {
       // 1.65 Autonomous unknown server-update popup/dialog resolver (handles newly introduced popups & consent modals automatically)
       if (resolveUnknownServerUpdateModal(prof)) {
         return;
-      }
-
-      // 1.7 ULTRA-FAST PATH on Appointment Date / Time-Slot Page:
-      //     Skip unnecessary form/PDF checks and immediately sweep every open date until Continue Booking succeeds!
-      if (isAppointmentDatePage()) {
-        const huntRes = huntAndBookAvailableSlot(prof);
-        if (huntRes && huntRes.handled) {
-          return;
-        }
       }
 
       // 2. Auto-fill visible post-login form/cascading dropdowns & checkboxes

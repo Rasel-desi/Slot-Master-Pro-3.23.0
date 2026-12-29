@@ -1715,7 +1715,7 @@ async function startServer() {
     res.setHeader('Pragma', 'no-cache');
     res.json({
       ok: true,
-      rulesVersion: `rules-${SERVER_APP_VERSION}-r2`,
+      rulesVersion: `rules-${SERVER_APP_VERSION}-r3`,
       appVersion: SERVER_APP_VERSION,
       updatedAt: Date.now(),
       serverUpdatePhrases: [
@@ -1748,6 +1748,14 @@ async function startServer() {
         'রিফ্রেশ করুন',
       ],
       extraAdvanceLabels: [
+        'continue booking',
+        'proceed to booking',
+        'confirm booking',
+        'confirm & book',
+        'confirm and book',
+        'book appointment',
+        'book now',
+        'book slot',
         'confirm mission & ivac center',
         'confirm mission',
         'confirm all information is correct',
@@ -1770,10 +1778,12 @@ async function startServer() {
         'take your appointment',
         'verify & continue',
         'save & continue',
+        'save and continue',
         'agree & continue',
         'accept & continue',
         'verify & proceed',
         'confirm details',
+        'confirm',
         'কনফার্ম',
         'নিশ্চিত করুন',
         'পরবর্তী',

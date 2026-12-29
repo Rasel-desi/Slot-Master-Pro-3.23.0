@@ -797,7 +797,10 @@ export default function App() {
   });
 
   const [extUpdateInfo, setExtUpdateInfo] = useState<ExtensionUpdateInfo | null>(null);
-  const [quickUpdaterOpen, setQuickUpdaterOpen] = useState(false);
+  const [quickUpdaterOpen, setQuickUpdaterOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('autoUpdate') === '1';
+  });
   const [lastSeenAppVersion, setLastSeenAppVersion] = useState<string>(() =>
     getLastSeenAppVersion()
   );
@@ -1003,13 +1006,21 @@ export default function App() {
     []
   );
 
-  // Non-blocking background update check 1.2s after mount (0ms impact on popup First Paint)
+  // Non-blocking background update check 1.2s after mount + every 3 minutes in extension mode
   useEffect(() => {
     if (!isOnline) return;
     const timer = window.setTimeout(() => {
       void handleCheckExtensionUpdate(true);
     }, 1200);
-    return () => window.clearTimeout(timer);
+    const interval = isChromeExtension()
+      ? window.setInterval(() => {
+          void handleCheckExtensionUpdate(true);
+        }, 180_000)
+      : null;
+    return () => {
+      window.clearTimeout(timer);
+      if (interval !== null) window.clearInterval(interval);
+    };
   }, [isOnline, handleCheckExtensionUpdate]);
 
   const lastExtAssistantSyncRef = useRef<string>('');

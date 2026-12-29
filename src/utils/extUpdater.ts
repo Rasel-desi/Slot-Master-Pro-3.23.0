@@ -124,6 +124,57 @@ export function isDirectFolderUpdateSupported(): boolean {
   return typeof (window as unknown as {showDirectoryPicker?: unknown}).showDirectoryPicker === 'function';
 }
 
+export function isNarrowExtensionPopup(): boolean {
+  if (!isChromeExtension() || typeof window === 'undefined') return false;
+  try {
+    const mode = new URLSearchParams(window.location.search).get('mode') || '';
+    return mode !== 'sidepanel' && mode !== 'tab' && mode !== 'window';
+  } catch {
+    return false;
+  }
+}
+
+export async function hasRememberedDirPermission(): Promise<{
+  saved: boolean;
+  granted: boolean;
+  folderName: string;
+}> {
+  const handle = await loadRememberedExtensionDir();
+  if (!handle) return {saved: false, granted: false, folderName: ''};
+  try {
+    const perm = await handle.queryPermission?.({mode: 'readwrite'});
+    return {
+      saved: true,
+      granted: perm === 'granted',
+      folderName: handle.name || '',
+    };
+  } catch {
+    return {saved: true, granted: false, folderName: handle.name || ''};
+  }
+}
+
+export function openExtensionUpdaterTab(): boolean {
+  if (!isChromeExtension()) return false;
+  try {
+    const ch = (globalThis as unknown as {
+      chrome?: {
+        runtime?: {getURL?: (path: string) => string; lastError?: unknown};
+        tabs?: {create?: (opts: {url: string; active?: boolean}, cb?: () => void) => void};
+      };
+    }).chrome;
+    const url = ch?.runtime?.getURL?.('popup.html?mode=tab&autoUpdate=1');
+    if (url && typeof ch?.tabs?.create === 'function') {
+      ch.tabs.create({url, active: true}, () => {
+        void ch.runtime?.lastError;
+      });
+      return true;
+    }
+  } catch {
+    // Ignore
+  }
+  return false;
+}
+
 interface BgRuntimeApi {
   runtime?: {
     id?: string;

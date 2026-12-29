@@ -17,8 +17,11 @@ import {
   checkExtensionUpdate,
   ExtensionUpdateFetchError,
   fetchLatestExtensionZipBlob,
+  hasRememberedDirPermission,
   isDirectFolderUpdateSupported,
+  isNarrowExtensionPopup,
   loadRememberedExtensionDir,
+  openExtensionUpdaterTab,
   performDirectFolderUpdate,
   type DirectUpdateProgress,
   type ExtensionUpdateInfo,
@@ -151,6 +154,26 @@ export function ExtensionQuickUpdaterModal({
   };
 
   const handleDirectFolderUpdate = async (forceRepick = false) => {
+    // In a narrow Chrome Extension popup (not sidepanel/tab), showDirectoryPicker closes the popup window.
+    // Open the full extension updater tab automatically when a folder pick or permission prompt is required.
+    if (inExtension && isNarrowExtensionPopup()) {
+      const permInfo = forceRepick
+        ? {saved: false, granted: false, folderName: ''}
+        : await hasRememberedDirPermission();
+      if (!permInfo.granted) {
+        if (openExtensionUpdaterTab()) {
+          setStatusMsg({
+            kind: 'info',
+            text:
+              lang === 'en'
+                ? 'Opened full extension updater tab so folder selection stays open.'
+                : 'ফোল্ডার বাছাই করার জন্য এক্সটেনশন আপডেটার ট্যাব খোলা হয়েছে।',
+          });
+          return;
+        }
+      }
+    }
+
     setUpdatingFolder(true);
     setStatusMsg(null);
     setProgress({phase: 'picking', written: 0, total: 0});
@@ -170,30 +193,19 @@ export function ExtensionQuickUpdaterModal({
       );
 
       if (inExtension) {
-        if (result.folderMismatchWarning) {
-          setStatusMsg({
-            kind: 'error',
-            text:
-              lang === 'en'
-                ? `Updated "${result.folderName}" (${result.writtenCount} files), but Chrome may be loaded from a different folder. Pick the exact folder shown in chrome://extensions or reload from there.`
-                : `"${result.folderName}" ফোল্ডারে ${result.writtenCount}টি ফাইল আপডেট হয়েছে, তবে Chrome সম্ভবত অন্য ফোল্ডার থেকে লোড করা। chrome://extensions-এ দেখানো ফোল্ডারটি বাছাই করুন।`,
-          });
-          setUpdatingFolder(false);
-          setProgress(null);
-          return;
-        }
         setStatusMsg({
           kind: 'success',
           text:
             lang === 'en'
-              ? `Updated ${result.writtenCount} files (${result.buildId}) in "${result.folderName}"! Reloading extension automatically...`
-              : `"${result.folderName}" ফোল্ডারে ${result.writtenCount}টি ফাইল (${result.buildId}) আপডেট সম্পন্ন! এক্সটেনশন স্বয়ংক্রিয়ভাবে রিলোড হচ্ছে...`,
+              ? `Updated ${result.writtenCount} files (${result.buildId}) in "${result.folderName}"! Reloading extension & activating new features...`
+              : `"${result.folderName}" ফোল্ডারে ${result.writtenCount}টি ফাইল (${result.buildId}) আপডেট সম্পন্ন! এক্সটেনশন অটো-রিলোড হয়ে নতুন ফিচার চালু হচ্ছে...`,
         });
         setProgress({phase: 'reloading', written: result.writtenCount, total: result.writtenCount});
+        requestExtSyncLiveRules();
         sendExtMessage({type: 'PREPARE_EXT_RELOAD_AFTER_UPDATE', buildId: result.buildId});
         window.setTimeout(() => {
           reloadChromeExtension();
-        }, 900);
+        }, 700);
       } else {
         setStatusMsg({
           kind: 'success',
