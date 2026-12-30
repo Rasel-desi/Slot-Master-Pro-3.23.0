@@ -136,8 +136,67 @@ export function isChromeExtensionToolbarPopup(): boolean {
   return mode !== 'window' && mode !== 'tab' && mode !== 'sidepanel';
 }
 
+const CUSTOM_RELAY_URL_KEY = 'smp_custom_relay_base_url_v1';
+
+export function normalizeRelayBaseUrlInput(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (/^(javascript|data|vbscript|file|blob):/i.test(trimmed)) return '';
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (!parsed.hostname) return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+export function getSavedRelayBaseUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_RELAY_URL_KEY) || '';
+    return normalizeRelayBaseUrlInput(raw);
+  } catch {
+    return '';
+  }
+}
+
+export function saveCustomRelayBaseUrl(rawUrl: string): string {
+  const normalized = normalizeRelayBaseUrlInput(rawUrl);
+  if (typeof window !== 'undefined') {
+    try {
+      if (normalized) {
+        window.localStorage.setItem(CUSTOM_RELAY_URL_KEY, normalized);
+      } else {
+        window.localStorage.removeItem(CUSTOM_RELAY_URL_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    if (normalized) {
+      resolvedApiBase = normalized;
+      window.__SLOT_MASTER_API_BASE__ = normalized;
+    }
+  }
+  if (isChromeExtension() && isExtContextValid()) {
+    const ch = getChrome();
+    const targetUrl = normalized || DEFAULT_PUBLIC_API_BASE;
+    try {
+      ch?.storage?.local?.set?.({relayBaseUrl: targetUrl});
+      sendExtMessage({type: 'SET_RELAY_BASE_URL', relayBaseUrl: targetUrl});
+    } catch {
+      // Ignore invalidated context
+    }
+  }
+  return normalized;
+}
+
 export function getPublicOrigin(): string {
   if (typeof window === 'undefined') return DEFAULT_PUBLIC_API_BASE;
+  const saved = getSavedRelayBaseUrl();
+  if (saved) return saved;
   if (isChromeExtension()) {
     return (window.__SLOT_MASTER_API_BASE__ || resolvedApiBase || DEFAULT_PUBLIC_API_BASE).replace(
       /\/+$/,
@@ -146,6 +205,26 @@ export function getPublicOrigin(): string {
   }
   const origin = window.location.origin.replace(/\/+$/, '');
   return origin.includes('ais-dev-') ? origin.replace('ais-dev-', 'ais-pre-') : origin;
+}
+
+export function getActiveApiBaseForBrowserFetch(customRelayUrl?: string): string {
+  const explicit = normalizeRelayBaseUrlInput(customRelayUrl || '') || getSavedRelayBaseUrl();
+  if (typeof window === 'undefined') return explicit || DEFAULT_PUBLIC_API_BASE;
+  if (isChromeExtension()) {
+    return explicit || getPublicOrigin();
+  }
+  const currentOrigin = window.location.origin.replace(/\/+$/, '');
+  // On the web app (including ais-dev-*.run.app), always use same-origin relative path unless
+  // the user explicitly configured a distinct external relay server (not just ais-dev -> ais-pre).
+  if (explicit && explicit !== currentOrigin) {
+    const isSiblingPreview =
+      currentOrigin.includes('ais-dev-') &&
+      explicit === currentOrigin.replace('ais-dev-', 'ais-pre-');
+    if (!isSiblingPreview) {
+      return explicit;
+    }
+  }
+  return '';
 }
 
 export function getPreferredUpdateOrigin(): string {
@@ -1200,6 +1279,51 @@ export async function openExtUrlNewTab(targetUrl: string): Promise<{
   });
 }
 
+export async function openExtUrlWithCookies(targetUrl: string): Promise<{
+  ok: boolean;
+  tabId?: number;
+  restoredCookies?: number;
+  url?: string;
+  error?: string;
+}> {
+  if (!isChromeExtension() || !isExtContextValid()) {
+    return {ok: false, error: 'not_extension'};
+  }
+  const ch = getChrome();
+  if (!ch?.runtime?.sendMessage) {
+    return {ok: false, error: 'no_runtime'};
+  }
+  return new Promise((resolve) => {
+    try {
+      ch.runtime?.sendMessage?.(
+        {type: 'OPEN_URL_WITH_COOKIES', url: String(targetUrl || '').trim()},
+        (resp?: unknown) => {
+          try {
+            void ch.runtime?.lastError;
+          } catch {
+            // Ignore
+          }
+          const data = resp as
+            | {ok?: boolean; tabId?: number; restoredCookies?: number; url?: string; error?: string}
+            | undefined;
+          if (data?.ok) {
+            resolve({
+              ok: true,
+              tabId: data.tabId,
+              restoredCookies: Number(data.restoredCookies || 0),
+              url: data.url,
+            });
+          } else {
+            resolve({ok: false, error: data?.error || 'open_with_cookies_failed'});
+          }
+        }
+      );
+    } catch {
+      resolve({ok: false, error: 'send_failed'});
+    }
+  });
+}
+
 export interface ExtAutoStuckPageInfo {
   url: string;
   reason: string;
@@ -1211,17 +1335,35 @@ export interface ExtAutoStuckPageInfo {
   capturedAt: number;
 }
 
+function normalizeStuckHistoryList(raw: unknown): ExtAutoStuckPageInfo[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (item): item is ExtAutoStuckPageInfo =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as ExtAutoStuckPageInfo).url === 'string' &&
+        (item as ExtAutoStuckPageInfo).url.length > 0
+    )
+    .slice(0, 5);
+}
+
 export async function readExtAutoStuckPage(): Promise<{
   lastUrl: string;
   info: ExtAutoStuckPageInfo | null;
+  history: ExtAutoStuckPageInfo[];
 }> {
   if (!isChromeExtension() || !isExtContextValid()) {
-    return {lastUrl: '', info: null};
+    return {lastUrl: '', info: null, history: []};
   }
   const ch = getChrome();
-  if (!ch?.storage?.local?.get) return {lastUrl: '', info: null};
+  if (!ch?.storage?.local?.get) return {lastUrl: '', info: null, history: []};
   try {
-    const res = await ch.storage.local.get(['lastStuckPageUrl', 'autoStuckPageInfo']);
+    const res = await ch.storage.local.get([
+      'lastStuckPageUrl',
+      'autoStuckPageInfo',
+      'stuckUrlHistory',
+    ]);
     const rawInfo = res?.autoStuckPageInfo as ExtAutoStuckPageInfo | undefined;
     const validInfo =
       rawInfo &&
@@ -1234,9 +1376,10 @@ export async function readExtAutoStuckPage(): Promise<{
       typeof res?.lastStuckPageUrl === 'string'
         ? res.lastStuckPageUrl
         : validInfo?.url || '';
-    return {lastUrl, info: validInfo};
+    const history = normalizeStuckHistoryList(res?.stuckUrlHistory);
+    return {lastUrl, info: validInfo, history};
   } catch {
-    return {lastUrl: '', info: null};
+    return {lastUrl: '', info: null, history: []};
   }
 }
 
@@ -1257,6 +1400,7 @@ export function saveExtStuckPageUrl(url: string, clearAutoInfo = false): void {
 export function subscribeExtAutoStuckPage(handlers: {
   onAutoCaptured?: (info: ExtAutoStuckPageInfo | null) => void;
   onManualUrlChange?: (url: string) => void;
+  onHistoryChange?: (history: ExtAutoStuckPageInfo[]) => void;
 }): () => void {
   if (!isChromeExtension() || !isExtContextValid()) return () => {};
   const ch = getChrome();
@@ -1278,6 +1422,9 @@ export function subscribeExtAutoStuckPage(handlers: {
       handlers.onAutoCaptured(valid);
     } else if (changes.lastStuckPageUrl && handlers.onManualUrlChange) {
       handlers.onManualUrlChange(String(changes.lastStuckPageUrl.newValue || ''));
+    }
+    if (changes.stuckUrlHistory && handlers.onHistoryChange) {
+      handlers.onHistoryChange(normalizeStuckHistoryList(changes.stuckUrlHistory.newValue));
     }
   };
   try {
@@ -1353,6 +1500,337 @@ export async function readExtLatestOtp(): Promise<ExtOtpRecord | null> {
 
 export function requestExtPollOtpNow(): void {
   sendExtMessage({type: 'POLL_OTP_NOW'});
+}
+
+export interface SmsOtpBridgeCheckResult {
+  ok: boolean;
+  inExtension: boolean;
+  pairingCode: string;
+  relayBaseUrl?: string;
+  relayReachable: boolean;
+  relayError?: string;
+  latencyMs: number;
+  appEnabled: boolean;
+  autoSyncEnabled: boolean;
+  pairingCodeConfigured: boolean;
+  lastOtpPollAt: number;
+  smsAppOnline: boolean;
+  device: {
+    online: boolean;
+    deviceName: string;
+    simPhone: string;
+    batteryLevel: number | null;
+    lastSeenMs: number;
+    lastSeenSecAgo: number | null;
+  };
+  serverRecentCount: number;
+  serverLatestOtp: {
+    id: string;
+    otpCode: string;
+    sender: string;
+    kind: 'login' | 'payment';
+    simPhone: string;
+    source: string;
+    preview: string;
+    receivedAt: number;
+    ageSec: number;
+    consumed: boolean;
+  } | null;
+  extensionReceived: boolean;
+  extLatestOtp: {
+    id: string;
+    otpCode: string;
+    sender: string;
+    kind: 'login' | 'payment';
+    simPhone: string;
+    targetProfileLabel: string;
+    routeReason: string;
+    receivedAt: number;
+    ageSec: number;
+    consumed: boolean;
+  } | null;
+  lastBlockedOtp: {
+    id: string;
+    otpCode: string;
+    sender: string;
+    simPhone: string;
+    reason: string;
+    blockedAt: number;
+  } | null;
+  checkedAt: number;
+  error?: string;
+}
+
+export async function checkExtSmsOtpBridge(
+  pairingCode: string,
+  relayBaseUrlOverride?: string
+): Promise<SmsOtpBridgeCheckResult> {
+  const cleanCode = String(pairingCode || '').trim().toUpperCase();
+  const cleanOverride = normalizeRelayBaseUrlInput(relayBaseUrlOverride || '');
+  const emptyDevice = {
+    online: false,
+    deviceName: '',
+    simPhone: '',
+    batteryLevel: null,
+    lastSeenMs: 0,
+    lastSeenSecAgo: null,
+  };
+
+  if (isChromeExtension() && isExtContextValid()) {
+    const ch = getChrome();
+    if (ch?.runtime?.sendMessage) {
+      return new Promise((resolve) => {
+        try {
+          ch.runtime?.sendMessage?.(
+            {
+              type: 'CHECK_SMS_OTP_BRIDGE',
+              pairingCode: cleanCode,
+              ...(cleanOverride ? {relayBaseUrl: cleanOverride} : {}),
+            },
+            (resp?: unknown) => {
+              try {
+                void ch.runtime?.lastError;
+              } catch {
+                // Ignore
+              }
+              if (resp && typeof resp === 'object') {
+                resolve(resp as SmsOtpBridgeCheckResult);
+              } else {
+                resolve({
+                  ok: false,
+                  inExtension: true,
+                  pairingCode: cleanCode,
+                  relayReachable: false,
+                  latencyMs: 0,
+                  appEnabled: true,
+                  autoSyncEnabled: true,
+                  pairingCodeConfigured: false,
+                  lastOtpPollAt: 0,
+                  smsAppOnline: false,
+                  device: emptyDevice,
+                  serverRecentCount: 0,
+                  serverLatestOtp: null,
+                  extensionReceived: false,
+                  extLatestOtp: null,
+                  lastBlockedOtp: null,
+                  checkedAt: Date.now(),
+                  error: 'Extension background did not respond.',
+                });
+              }
+            }
+          );
+        } catch {
+          resolve({
+            ok: false,
+            inExtension: true,
+            pairingCode: cleanCode,
+            relayReachable: false,
+            latencyMs: 0,
+            appEnabled: true,
+            autoSyncEnabled: true,
+            pairingCodeConfigured: false,
+            lastOtpPollAt: 0,
+            smsAppOnline: false,
+            device: emptyDevice,
+            serverRecentCount: 0,
+            serverLatestOtp: null,
+            extensionReceived: false,
+            extLatestOtp: null,
+            lastBlockedOtp: null,
+            checkedAt: Date.now(),
+            error: 'Could not reach Extension background worker.',
+          });
+        }
+      });
+    }
+  }
+
+  // Web Dashboard mode: use same-origin relative /api/otp/diagnostic (avoids cross-origin ais-dev -> ais-pre Failed to fetch)
+  const apiBase = getActiveApiBaseForBrowserFetch(cleanOverride);
+  const displayBase =
+    apiBase || (typeof window !== 'undefined' ? window.location.origin.replace(/\/+$/, '') : getPublicOrigin());
+  const t0 = Date.now();
+  try {
+    const res = await fetch(
+      `${apiBase}/api/otp/diagnostic?pairingCode=${encodeURIComponent(cleanCode)}`,
+      {cache: 'no-store'}
+    );
+    const latencyMs = Math.max(1, Date.now() - t0);
+    const data = await res.json();
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        inExtension: false,
+        pairingCode: cleanCode,
+        relayBaseUrl: displayBase,
+        relayReachable: false,
+        relayError: data?.error || `HTTP ${res.status}`,
+        latencyMs,
+        appEnabled: true,
+        autoSyncEnabled: true,
+        pairingCodeConfigured: true,
+        lastOtpPollAt: 0,
+        smsAppOnline: false,
+        device: emptyDevice,
+        serverRecentCount: 0,
+        serverLatestOtp: null,
+        extensionReceived: false,
+        extLatestOtp: null,
+        lastBlockedOtp: null,
+        checkedAt: Date.now(),
+        error: data?.error || `HTTP ${res.status}`,
+      };
+    }
+    const serverLatestOtp = data.latestOtp || null;
+    const smsAppOnline = Boolean(
+      data.device?.online ||
+        (serverLatestOtp && Number(serverLatestOtp.ageSec || 9999) <= 180)
+    );
+    return {
+      ok: true,
+      inExtension: false,
+      pairingCode: data.pairingCode || cleanCode,
+      relayBaseUrl: displayBase,
+      relayReachable: true,
+      latencyMs,
+      appEnabled: true,
+      autoSyncEnabled: true,
+      pairingCodeConfigured: true,
+      lastOtpPollAt: 0,
+      smsAppOnline,
+      device: data.device || emptyDevice,
+      serverRecentCount: Number(data.recentCount || 0),
+      serverLatestOtp,
+      extensionReceived: Boolean(serverLatestOtp?.consumed),
+      extLatestOtp: serverLatestOtp?.consumed
+        ? {
+            id: serverLatestOtp.id,
+            otpCode: serverLatestOtp.otpCode,
+            sender: serverLatestOtp.sender,
+            kind: serverLatestOtp.kind,
+            simPhone: serverLatestOtp.simPhone || '',
+            targetProfileLabel: '',
+            routeReason: 'server_ack',
+            receivedAt: serverLatestOtp.receivedAt,
+            ageSec: serverLatestOtp.ageSec,
+            consumed: true,
+          }
+        : null,
+      lastBlockedOtp: null,
+      checkedAt: Date.now(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      inExtension: false,
+      pairingCode: cleanCode,
+      relayBaseUrl: displayBase,
+      relayReachable: false,
+      relayError: err instanceof Error ? err.message : 'Network error',
+      latencyMs: Math.max(1, Date.now() - t0),
+      appEnabled: true,
+      autoSyncEnabled: true,
+      pairingCodeConfigured: false,
+      lastOtpPollAt: 0,
+      smsAppOnline: false,
+      device: emptyDevice,
+      serverRecentCount: 0,
+      serverLatestOtp: null,
+      extensionReceived: false,
+      extLatestOtp: null,
+      lastBlockedOtp: null,
+      checkedAt: Date.now(),
+      error: err instanceof Error ? err.message : 'Network error',
+    };
+  }
+}
+
+export async function pushExtTestOtpBridge(params: {
+  pairingCode: string;
+  otpCode: string;
+  simPhone?: string;
+  relayBaseUrl?: string;
+}): Promise<{ok: boolean; id?: string; otpCode?: string; relayBaseUrl?: string; error?: string}> {
+  const cleanCode = String(params.pairingCode || '').trim().toUpperCase();
+  const cleanOtp = String(params.otpCode || '').trim();
+  const cleanSim = String(params.simPhone || '').replace(/[^\d+]/g, '').slice(0, 20);
+  const cleanOverride = normalizeRelayBaseUrlInput(params.relayBaseUrl || '');
+
+  if (isChromeExtension() && isExtContextValid()) {
+    const ch = getChrome();
+    if (ch?.runtime?.sendMessage) {
+      return new Promise((resolve) => {
+        try {
+          ch.runtime?.sendMessage?.(
+            {
+              type: 'PUSH_TEST_OTP_BRIDGE',
+              pairingCode: cleanCode,
+              otpCode: cleanOtp,
+              simPhone: cleanSim,
+              ...(cleanOverride ? {relayBaseUrl: cleanOverride} : {}),
+            },
+            (resp?: unknown) => {
+              try {
+                void ch.runtime?.lastError;
+              } catch {
+                // Ignore
+              }
+              const data = resp as
+                | {ok?: boolean; id?: string; otpCode?: string; relayBaseUrl?: string; error?: string}
+                | undefined;
+              if (data?.ok) {
+                resolve({
+                  ok: true,
+                  id: data.id,
+                  otpCode: data.otpCode || cleanOtp,
+                  relayBaseUrl: data.relayBaseUrl,
+                });
+              } else {
+                resolve({
+                  ok: false,
+                  error: data?.error || 'Extension test push failed',
+                  relayBaseUrl: data?.relayBaseUrl,
+                });
+              }
+            }
+          );
+        } catch {
+          resolve({ok: false, error: 'Could not reach Extension background worker.'});
+        }
+      });
+    }
+  }
+
+  const apiBase = getActiveApiBaseForBrowserFetch(cleanOverride);
+  try {
+    const res = await fetch(`${apiBase}/api/otp/push`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        pairingCode: cleanCode,
+        sender: 'SMS-CHECK',
+        message: `Slot Master SMS-to-Extension live check OTP is ${cleanOtp}.`,
+        kind: 'login',
+        simPhone: cleanSim,
+        deviceName: 'OTP Arrival Checker',
+      }),
+    });
+    const data = await res.json();
+    if (res.ok && data?.ok) {
+      return {
+        ok: true,
+        id: String(data.id || ''),
+        otpCode: String(data.otpCode || cleanOtp),
+        relayBaseUrl: apiBase || window.location.origin,
+      };
+    }
+    return {ok: false, error: data?.error || `HTTP ${res.status}`};
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error',
+    };
+  }
 }
 
 export async function readExtLivePaymentLinkAlert(): Promise<LivePaymentLinkAlert | null> {
@@ -1599,6 +2077,7 @@ export function subscribeExtStorageEvents(handlers: {
   onLiveCaptchaAlert?: (alert: ExtLiveCaptchaAlert) => void;
   onLiveSessionLogoutAlert?: (alert: LiveSessionLogoutAlert) => void;
   onLivePaymentLinkAlert?: (alert: LivePaymentLinkAlert) => void;
+  onStopPaymentAlarm?: () => void;
   onLivePaymentFailAlert?: (alert: LivePaymentFailAlert) => void;
   onLivePaymentSlipCaptured?: (slip: LivePaymentSlipCapturedEvent) => void;
   onTabWatchdogState?: (state: TabWatchdogState) => void;
@@ -1650,6 +2129,9 @@ export function subscribeExtStorageEvents(handlers: {
     const payLinkVal = changes.livePaymentLinkAlert?.newValue as LivePaymentLinkAlert | undefined;
     if (payLinkVal && typeof payLinkVal === 'object' && handlers.onLivePaymentLinkAlert) {
       handlers.onLivePaymentLinkAlert(payLinkVal);
+    }
+    if (changes.stopPaymentAlarmNonce?.newValue && handlers.onStopPaymentAlarm) {
+      handlers.onStopPaymentAlarm();
     }
     const payFailVal = changes.livePaymentFailAlert?.newValue as LivePaymentFailAlert | undefined;
     if (payFailVal && typeof payFailVal === 'object' && handlers.onLivePaymentFailAlert) {

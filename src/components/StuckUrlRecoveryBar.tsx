@@ -1,10 +1,11 @@
 import {useEffect, useRef, useState} from 'react';
-import {Check, Cookie, ExternalLink, Link2, Sparkles, X} from 'lucide-react';
+import {Check, Cookie, ExternalLink, History, KeyRound, Link2, Sparkles, X} from 'lucide-react';
 import type {Language} from '../types';
 import {
   captureExtUrlCookies,
   isChromeExtension,
   openExtUrlNewTab,
+  openExtUrlWithCookies,
   readExtAutoStuckPage,
   saveExtStuckPageUrl,
   subscribeExtAutoStuckPage,
@@ -12,6 +13,8 @@ import {
 } from '../utils/extRuntime';
 
 const STORAGE_KEY = 'smp_stuck_page_url_v1';
+const HISTORY_STORAGE_KEY = 'smp_stuck_url_history_v1';
+const MAX_STUCK_HISTORY = 5;
 
 interface StuckUrlRecoveryBarProps {
   lang: Language;
@@ -36,6 +39,62 @@ export function normalizeSafeHttpUrl(raw: string): string | null {
   }
 }
 
+function readLocalHistory(): ExtAutoStuckPageInfo[] {
+  try {
+    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is ExtAutoStuckPageInfo =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof (item as ExtAutoStuckPageInfo).url === 'string' &&
+          Boolean(normalizeSafeHttpUrl((item as ExtAutoStuckPageInfo).url))
+      )
+      .slice(0, MAX_STUCK_HISTORY);
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalHistory(list: ExtAutoStuckPageInfo[]): void {
+  try {
+    window.localStorage.setItem(
+      HISTORY_STORAGE_KEY,
+      JSON.stringify(list.slice(0, MAX_STUCK_HISTORY))
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function mergeHistoryEntry(
+  prev: ExtAutoStuckPageInfo[],
+  entry: ExtAutoStuckPageInfo
+): ExtAutoStuckPageInfo[] {
+  const safe = normalizeSafeHttpUrl(entry.url);
+  if (!safe) return prev;
+  const normalized: ExtAutoStuckPageInfo = {...entry, url: safe};
+  const deduped = prev.filter((item) => normalizeSafeHttpUrl(item.url) !== safe);
+  return [normalized, ...deduped].slice(0, MAX_STUCK_HISTORY);
+}
+
+function formatHistoryChipLabel(item: ExtAutoStuckPageInfo): string {
+  try {
+    const u = new URL(item.url);
+    const shortHost = u.hostname.replace(/^www\./, '');
+    const pathSeg =
+      u.pathname && u.pathname !== '/'
+        ? u.pathname.slice(0, 18) + (u.pathname.length > 18 ? '…' : '')
+        : '';
+    return `${shortHost}${pathSeg}`;
+  } catch {
+    return item.url.slice(0, 26);
+  }
+}
+
 export function StuckUrlRecoveryBar({
   lang,
   suggestedUrl = '',
@@ -50,8 +109,10 @@ export function StuckUrlRecoveryBar({
       return '';
     }
   });
+  const [history, setHistory] = useState<ExtAutoStuckPageInfo[]>(() => readLocalHistory());
   const [copyState, setCopyState] = useState<'idle' | 'copying' | 'copied'>('idle');
   const [copiedCount, setCopiedCount] = useState<number>(0);
+  const [openCookiesBusy, setOpenCookiesBusy] = useState<boolean>(false);
   const [autoCapturedInfo, setAutoCapturedInfo] = useState<ExtAutoStuckPageInfo | null>(null);
   const lastAutoCapturedAtRef = useRef<number>(0);
   const lastAppliedSuggestedRef = useRef<string>('');
@@ -61,6 +122,14 @@ export function StuckUrlRecoveryBar({
   const inExt = isChromeExtension();
   const safeUrl = normalizeSafeHttpUrl(urlInput);
   const safeSuggestedUrl = normalizeSafeHttpUrl(suggestedUrl);
+
+  const pushHistory = (entry: ExtAutoStuckPageInfo) => {
+    setHistory((prev) => {
+      const next = mergeHistoryEntry(prev, entry);
+      writeLocalHistory(next);
+      return next;
+    });
+  };
 
   const persistLocalUrl = (val: string) => {
     try {
@@ -85,7 +154,7 @@ export function StuckUrlRecoveryBar({
     }
   };
 
-  // Auto-hydrate & subscribe to extension's auto-detected stuck page URLs
+  // Auto-hydrate & subscribe to extension's auto-detected stuck page URLs + last 5 history
   useEffect(() => {
     if (!inExt) return;
     let active = true;
@@ -101,6 +170,7 @@ export function StuckUrlRecoveryBar({
       const isFresh = Date.now() - Number(info.capturedAt || 0) < 30 * 60 * 1000;
       if (!isFresh) return;
       setAutoCapturedInfo(info);
+      pushHistory({...info, url: safeAuto});
       if (info.capturedAt > lastAutoCapturedAtRef.current) {
         lastAutoCapturedAtRef.current = info.capturedAt;
         setUrlInput(safeAuto);
@@ -117,8 +187,15 @@ export function StuckUrlRecoveryBar({
       }
     };
 
-    void readExtAutoStuckPage().then(({lastUrl, info}) => {
+    void readExtAutoStuckPage().then(({lastUrl, info, history: extHistory}) => {
       if (!active) return;
+      if (extHistory.length > 0) {
+        const sanitized = extHistory
+          .filter((item) => Boolean(normalizeSafeHttpUrl(item.url)))
+          .slice(0, MAX_STUCK_HISTORY);
+        setHistory(sanitized);
+        writeLocalHistory(sanitized);
+      }
       if (info) {
         applyAutoInfo(info, false);
       } else if (lastUrl) {
@@ -137,6 +214,14 @@ export function StuckUrlRecoveryBar({
         persistLocalUrl(nextUrl);
         if (!nextUrl.trim()) setAutoCapturedInfo(null);
       },
+      onHistoryChange: (nextHistory) => {
+        if (!active) return;
+        const sanitized = nextHistory
+          .filter((item) => Boolean(normalizeSafeHttpUrl(item.url)))
+          .slice(0, MAX_STUCK_HISTORY);
+        setHistory(sanitized);
+        writeLocalHistory(sanitized);
+      },
     });
 
     return () => {
@@ -152,17 +237,15 @@ export function StuckUrlRecoveryBar({
     lastAppliedSuggestedRef.current = safeSuggestedUrl;
     setUrlInput(safeSuggestedUrl);
     persistLocalUrl(safeSuggestedUrl);
-    setAutoCapturedInfo((prev) =>
-      prev && prev.url === safeSuggestedUrl
-        ? prev
-        : {
-            url: safeSuggestedUrl,
-            reason: 'payment_page',
-            reasonEn: 'Payment Page',
-            reasonBn: 'পেমেন্ট পেজ',
-            capturedAt: Date.now(),
-          }
-    );
+    const entry: ExtAutoStuckPageInfo = {
+      url: safeSuggestedUrl,
+      reason: 'payment_page',
+      reasonEn: 'Payment Page',
+      reasonBn: 'পেমেন্ট পেজ',
+      capturedAt: Date.now(),
+    };
+    pushHistory(entry);
+    setAutoCapturedInfo((prev) => (prev && prev.url === safeSuggestedUrl ? prev : entry));
   }, [safeSuggestedUrl]);
 
   const handleOpenInExtensionTab = async () => {
@@ -174,6 +257,13 @@ export function StuckUrlRecoveryBar({
       );
       return;
     }
+    pushHistory({
+      url: safeUrl,
+      reason: 'manual_open',
+      reasonEn: 'Manual',
+      reasonBn: 'ম্যানুয়াল',
+      capturedAt: Date.now(),
+    });
     const res = await openExtUrlNewTab(safeUrl);
     if (res.ok) {
       onLog(
@@ -187,6 +277,53 @@ export function StuckUrlRecoveryBar({
         `Could not open new tab (${res.error || 'unknown error'}).`,
         'নতুন ট্যাব খোলা যায়নি, লিংকটি যাচাই করুন।'
       );
+    }
+  };
+
+  const handleOpenWithCookies = async () => {
+    if (openCookiesBusy) return;
+    if (!safeUrl) {
+      onLog(
+        'warn',
+        'Enter a valid http(s) page URL first before opening with cookies.',
+        'কুকিসহ ওপেন করার আগে সঠিক পেজের লিংক (URL) দিন।'
+      );
+      return;
+    }
+    pushHistory({
+      url: safeUrl,
+      reason: 'cookie_open',
+      reasonEn: 'Cookie Open',
+      reasonBn: 'কুকিসহ ওপেন',
+      capturedAt: Date.now(),
+    });
+    if (!inExt) {
+      onLog(
+        'warn',
+        '1-Click Open + Cookies requires the Chrome Extension. Use Copy Cookies + New Tab in web mode.',
+        '১-ক্লিক কুকিসহ ওপেন সুবিধাটি ক্রোম এক্সটেনশনে কাজ করে। ওয়েব মোডে কুকি কপি + নিউ ট্যাব ব্যবহার করুন।'
+      );
+      return;
+    }
+    setOpenCookiesBusy(true);
+    try {
+      const res = await openExtUrlWithCookies(safeUrl);
+      if (res.ok) {
+        const count = Number(res.restoredCookies || 0);
+        onLog(
+          'success',
+          `Injected ${count} session cookie(s) and opened page in a new tab: ${safeUrl}`,
+          `${count}টি সেশন কুকি অটো-বসিয়ে নতুন ট্যাবে পেজ ওপেন হয়েছে: ${safeUrl}`
+        );
+      } else {
+        onLog(
+          'error',
+          `Could not open with cookies (${res.error || 'unknown error'}).`,
+          'কুকিসহ নতুন ট্যাব ওপেন করা যায়নি, লিংকটি যাচাই করুন।'
+        );
+      }
+    } finally {
+      setOpenCookiesBusy(false);
     }
   };
 
@@ -302,7 +439,7 @@ export function StuckUrlRecoveryBar({
             onKeyDown={(e) => {
               if (e.key === 'Enter' && safeUrl && inExt) {
                 e.preventDefault();
-                void handleOpenInExtensionTab();
+                void handleOpenWithCookies();
               }
             }}
             placeholder={
@@ -327,7 +464,7 @@ export function StuckUrlRecoveryBar({
           )}
         </div>
 
-        {/* Action Buttons: Quick Use Last Link (when available) + New Tab + Copy Cookies */}
+        {/* Action Buttons: Open + Cookies + New Tab + Copy Cookies */}
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           {safeSuggestedUrl && safeSuggestedUrl !== safeUrl && (
             <button
@@ -339,6 +476,35 @@ export function StuckUrlRecoveryBar({
               <span>{lang === 'en' ? 'Use Pay URL' : 'পেমেন্ট লিংক'}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            disabled={!safeUrl || openCookiesBusy}
+            onClick={() => {
+              void handleOpenWithCookies();
+            }}
+            title={
+              inExt
+                ? lang === 'en'
+                  ? 'Auto-inject live session cookies and open this URL in a new tab in 1 click'
+                  : '১-ক্লিকে সেশন কুকি অটো-বসিয়ে নতুন ট্যাবে এই লিংকটি ওপেন করুন'
+                : lang === 'en'
+                ? 'Requires Chrome Extension to inject session cookies automatically'
+                : 'অটো কুকি বসিয়ে ওপেন করতে ক্রোম এক্সটেনশন ব্যবহার করুন'
+            }
+            className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/60 bg-amber-500 hover:bg-amber-400 disabled:opacity-45 disabled:cursor-not-allowed px-2.5 py-1.5 text-[11px] font-bold text-slate-950 cursor-pointer whitespace-nowrap transition-colors"
+          >
+            <KeyRound className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              {openCookiesBusy
+                ? lang === 'en'
+                  ? 'Opening...'
+                  : 'খুলছে...'
+                : lang === 'en'
+                ? 'Open + Cookies'
+                : 'কুকিসহ ওপেন'}
+            </span>
+          </button>
 
           {inExt || !safeUrl ? (
             <button
@@ -362,13 +528,20 @@ export function StuckUrlRecoveryBar({
               href={safeUrl}
               target="_blank"
               rel="noopener noreferrer"
-              onClick={() =>
+              onClick={() => {
+                pushHistory({
+                  url: safeUrl,
+                  reason: 'manual_open',
+                  reasonEn: 'Manual',
+                  reasonBn: 'ম্যানুয়াল',
+                  capturedAt: Date.now(),
+                });
                 onLog(
                   'info',
                   `Opened stuck page URL in a new tab: ${safeUrl}`,
                   `আটকে যাওয়া পেজ নতুন ট্যাবে খোলা হয়েছে: ${safeUrl}`
-                )
-              }
+                );
+              }}
               title={
                 lang === 'en'
                   ? 'Open this URL in a new browser tab'
@@ -419,6 +592,41 @@ export function StuckUrlRecoveryBar({
           </button>
         </div>
       </div>
+
+      {/* Last 5 Stuck URLs History Strip */}
+      {history.length > 0 && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-slate-200/70 dark:border-slate-800/80 pt-1.5">
+          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap">
+            <History className="h-3 w-3 shrink-0" />
+            <span>{lang === 'en' ? 'Recent (5):' : 'শেষ ৫টি:'}</span>
+          </span>
+          {history.slice(0, MAX_STUCK_HISTORY).map((item, idx) => {
+            const isSelected = normalizeSafeHttpUrl(item.url) === safeUrl;
+            const reasonTag =
+              lang === 'en'
+                ? item.reasonEn || item.reason || ''
+                : item.reasonBn || item.reasonEn || '';
+            return (
+              <button
+                key={`${item.url}-${idx}`}
+                type="button"
+                onClick={() => {
+                  updateUrl(item.url);
+                  setAutoCapturedInfo(item);
+                }}
+                title={`${item.url}${reasonTag ? ` (${reasonTag})` : ''}`}
+                className={`inline-flex items-center gap-1 max-w-[200px] truncate rounded border px-2 py-0.5 font-mono text-[10px] font-medium cursor-pointer transition-colors ${
+                  isSelected
+                    ? 'border-cyan-500 bg-cyan-500/18 text-cyan-900 dark:text-cyan-200'
+                    : 'border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-[#0C1829] text-slate-700 dark:text-slate-300 hover:border-cyan-500/60'
+                }`}
+              >
+                <span className="truncate">{formatHistoryChipLabel(item)}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

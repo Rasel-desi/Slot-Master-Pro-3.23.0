@@ -5783,6 +5783,9 @@ export default function App() {
           }
         }
       },
+      onStopPaymentAlarm: () => {
+        stopPaymentEmergencySiren();
+      },
       onLivePaymentFailAlert: (alert) => {
         if (!alert.active) {
           setLivePaymentFailAlert(null);

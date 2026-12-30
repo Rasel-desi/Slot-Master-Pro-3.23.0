@@ -47,6 +47,7 @@ interface StoredOtpMessage {
   preview: string;
   receivedAt: number; // epoch ms
   consumed: boolean;
+  source?: 'push' | 'webhook';
 }
 
 interface DeviceHeartbeatRecord {
@@ -385,6 +386,7 @@ async function startServer() {
       preview: safePreview,
       receivedAt: Date.now(),
       consumed: false,
+      source: 'push',
     };
 
     pruneExpired();
@@ -703,6 +705,7 @@ async function startServer() {
       preview: safePreview,
       receivedAt: Date.now(),
       consumed: false,
+      source: 'webhook',
     };
 
     pruneExpired();
@@ -729,6 +732,59 @@ async function startServer() {
   app.post('/api/otp/receive/:pairingCode', handleUniversalOtpReceive);
   app.get('/api/otp/receive', handleUniversalOtpReceive);
   app.post('/api/otp/receive', handleUniversalOtpReceive);
+
+  // 4c. Live SMS Sender App -> Relay -> Extension Arrival Diagnostic Endpoint (read-only)
+  app.get('/api/otp/diagnostic', (req: Request, res: Response) => {
+    const pairingCode = normalizePairingCode(req.query.pairingCode);
+    if (!pairingCode) {
+      res.status(400).json({ok: false, error: 'Valid pairingCode query parameter required.'});
+      return;
+    }
+
+    pruneExpired();
+    const now = Date.now();
+    const hb = deviceHeartbeats.get(pairingCode);
+    const deviceOnline = Boolean(hb && now - hb.lastSeenMs <= HEARTBEAT_ONLINE_WINDOW_MS);
+    const list = otpStore.get(pairingCode) || [];
+    const recentOtps = list.slice(0, 5).map((m) => ({
+      id: m.id,
+      otpCode: m.otpCode,
+      sender: m.sender,
+      kind: m.kind,
+      simPhone: m.simPhone || '',
+      source: m.source || 'push',
+      preview: m.preview,
+      receivedAt: m.receivedAt,
+      ageSec: Math.max(0, Math.floor((now - m.receivedAt) / 1000)),
+      consumed: m.consumed,
+    }));
+
+    res.json({
+      ok: true,
+      pairingCode,
+      serverTime: now,
+      device: hb
+        ? {
+            online: deviceOnline,
+            deviceName: hb.deviceName,
+            simPhone: hb.simPhone,
+            batteryLevel: hb.batteryLevel,
+            lastSeenMs: hb.lastSeenMs,
+            lastSeenSecAgo: Math.max(0, Math.floor((now - hb.lastSeenMs) / 1000)),
+          }
+        : {
+            online: false,
+            deviceName: '',
+            simPhone: '',
+            batteryLevel: null,
+            lastSeenMs: 0,
+            lastSeenSecAgo: null,
+          },
+      recentCount: list.length,
+      latestOtp: recentOtps[0] || null,
+      recentOtps,
+    });
+  });
 
   // ---- Date Server Auto-Sync & Update Detection State ----
   interface DateServerState {

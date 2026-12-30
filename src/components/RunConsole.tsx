@@ -81,6 +81,7 @@ import {DateAvailabilityHeatmap} from './DateAvailabilityHeatmap';
 import {SlotDropHistoryChart} from './SlotDropHistoryChart';
 import {SlotLockControlBar} from './SlotLockControlBar';
 import {StuckUrlRecoveryBar} from './StuckUrlRecoveryBar';
+import {SmsOtpArrivalChecker} from './SmsOtpArrivalChecker';
 import {SmartRetryBar} from './SmartRetryBar';
 import {FailoverRecoveryBadge} from './FailoverRecoveryBadge';
 import {
@@ -1472,6 +1473,16 @@ export function RunConsole({
           }
           fallbackCookieString={profile.cookieString || ''}
           onCopyFallbackCookies={onCopyPaymentSessionCookies}
+          onLog={onLog}
+        />
+
+        {/* SMS Sender App -> Chrome Extension Live OTP Arrival Checker */}
+        <SmsOtpArrivalChecker
+          lang={lang}
+          pairingCode={profile.androidPairingCode}
+          profileLabel={profile.label}
+          simPhone={profile.phone}
+          variant="compact"
           onLog={onLog}
         />
 

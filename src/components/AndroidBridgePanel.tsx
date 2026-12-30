@@ -22,6 +22,7 @@ import type {AndroidDeviceHeartbeat, AndroidOtpEvent, Language, ProfileSettings}
 import {getPublicOrigin} from '../utils/extRuntime';
 import {usePWAInstall} from '../hooks/usePWAInstall';
 import {normalizeDirectApkUrl} from '../utils/subscriptionService';
+import {SmsOtpArrivalChecker} from './SmsOtpArrivalChecker';
 
 interface AndroidBridgePanelProps {
   lang: Language;
@@ -738,8 +739,17 @@ export function AndroidBridgePanel({
           )}
         </section>
 
-        {/* Right: Live Relay Tester & Bridged OTP Events */}
+        {/* Right: SMS Sender -> Extension Checker + Live Relay Tester & Bridged OTP Events */}
         <section className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-6 space-y-5">
+          <SmsOtpArrivalChecker
+            lang={lang}
+            pairingCode={activeProfile.androidPairingCode}
+            profileLabel={activeProfile.label}
+            simPhone={activeProfile.phone}
+            variant="full"
+            onLog={onLog}
+          />
+
           <div className="flex items-center gap-2">
             <MessageSquare className="h-5 w-5 text-cyan-500" />
             <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
