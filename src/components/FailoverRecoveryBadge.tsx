@@ -471,7 +471,7 @@ export function FailoverRecoveryBadge({
                       </span>
                       <span
                         className={`rounded px-1 py-0.5 text-[9px] font-bold uppercase shrink-0 ${
-                          ev.reason === 'cloudflare_block'
+                          ev.reason === 'cloudflare_block' || ev.reason === 'identity_mismatch'
                             ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
                             : ev.reason === 'tab_error'
                             ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
@@ -480,6 +480,8 @@ export function FailoverRecoveryBadge({
                       >
                         {ev.reason === 'cloudflare_block'
                           ? 'CF Block'
+                          : ev.reason === 'identity_mismatch'
+                          ? 'ID Block'
                           : ev.reason === 'tab_error'
                           ? 'Tab Err'
                           : 'Empty'}

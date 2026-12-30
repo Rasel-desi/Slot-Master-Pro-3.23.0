@@ -23,7 +23,11 @@ export interface StrictIdentityResult {
   blockers: StrictIdentityIssue[];
 }
 
-export type FailoverReason = 'cloudflare_block' | 'tab_error' | 'empty_cycles';
+export type FailoverReason =
+  | 'cloudflare_block'
+  | 'tab_error'
+  | 'empty_cycles'
+  | 'identity_mismatch';
 
 export interface FailoverEvaluation {
   shouldFailover: boolean;

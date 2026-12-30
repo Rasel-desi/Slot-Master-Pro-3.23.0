@@ -4419,6 +4419,173 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }, sendResponse);
   }
 
+  if (msg.type === 'LIVE_IDENTITY_MISMATCH_BLOCK') {
+    return runMessageAsync(async () => {
+      const ts = Date.now();
+      const tabId = sender?.tab?.id || 0;
+      const alertObj = {
+        id: `idblock-${ts}-${Math.random().toString(36).slice(2, 6)}`,
+        active: true,
+        tabId,
+        profileId: String(msg.profileId || tabProfileMap.get(tabId) || ''),
+        profileLabel: String(msg.profileLabel || 'IVAC Profile'),
+        source: msg.source === 'live_dom' ? 'live_dom' : 'profile_check',
+        mismatches: Array.isArray(msg.mismatches) ? msg.mismatches.map((s) => String(s)).slice(0, 6) : [],
+        expectedPassport: String(msg.expectedPassport || ''),
+        detectedPassport: String(msg.detectedPassport || ''),
+        expectedDob: String(msg.expectedDob || ''),
+        detectedDob: String(msg.detectedDob || ''),
+        url: String(msg.url || sender?.tab?.url || ''),
+        ts,
+      };
+      await chrome.storage.local.set({ liveIdentityMismatchAlert: alertObj }).catch(() => {});
+      await appendBgLog(
+        `Identity Mismatch BLOCKED (${alertObj.profileLabel}): ${alertObj.mismatches.join(' | ') || 'Passport/DOB mismatch'}`
+      );
+      return { ok: true, alert: alertObj };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'CLEAR_LIVE_IDENTITY_MISMATCH') {
+    return runMessageAsync(async () => {
+      await chrome.storage.local.set({
+        liveIdentityMismatchAlert: {
+          id: `idclear-${Date.now()}`,
+          active: false,
+          tabId: sender?.tab?.id || 0,
+          profileId: String(msg.profileId || ''),
+          profileLabel: String(msg.profileLabel || ''),
+          source: 'profile_check',
+          mismatches: [],
+          url: String(msg.url || sender?.tab?.url || ''),
+          ts: Date.now(),
+        },
+      }).catch(() => {});
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'REQUEST_LIVE_AUTO_FAILOVER') {
+    return runMessageAsync(async () => {
+      const now = Date.now();
+      if (!globalThis.__smpFailoverCooldownMap) globalThis.__smpFailoverCooldownMap = new Map();
+      if (!globalThis.__smpLastFailoverReqAt) globalThis.__smpLastFailoverReqAt = new Map();
+      const cooldownMap = globalThis.__smpFailoverCooldownMap;
+      const lastReqMap = globalThis.__smpLastFailoverReqAt;
+
+      const store = await chrome.storage.local.get(['profiles', 'savedProfiles', 'activeProfile', 'activeProfileId']);
+      const allList = (Array.isArray(store.profiles) && store.profiles.length > 0
+        ? store.profiles
+        : Array.isArray(store.savedProfiles)
+        ? store.savedProfiles
+        : []
+      ).filter((p) => p && typeof p === 'object' && p.id);
+
+      const senderTabId = sender?.tab?.id || 0;
+      const fromId = String(msg.profileId || tabProfileMap.get(senderTabId) || store.activeProfileId || store.activeProfile?.id || '');
+      const fromProfile = allList.find((p) => String(p.id) === fromId) || store.activeProfile || null;
+      const fromLabel = String(msg.profileLabel || fromProfile?.label || fromProfile?.applicantName || 'Active Profile');
+
+      if (fromProfile && fromProfile.autoFailoverOnBlock === false) {
+        return { ok: true, switched: false, reason: 'failover_disabled' };
+      }
+
+      const prevTriggerAt = Number(lastReqMap.get(fromId || '__any__') || 0);
+      if (now - prevTriggerAt < 12000) {
+        return { ok: true, switched: false, reason: 'throttled' };
+      }
+
+      const isDemoP = (p) => {
+        if (!p) return true;
+        if (p.isDemo === true) return true;
+        const id = String(p.id || '').toLowerCase();
+        const email = String(p.email || '').toLowerCase();
+        const lbl = String(p.label || '').toLowerCase();
+        return id === 'demo-sandbox' || id.startsWith('demo-') || email.endsWith('@demo.local') || /demo\s*test\s*profile|demo\s*sandbox/.test(lbl);
+      };
+      const priorityRank = (p) => {
+        const tag = String(p?.priorityTag || '').toLowerCase();
+        if (tag === 'urgent') return 0;
+        if (tag === 'medical') return 1;
+        if (tag === 'family') return 2;
+        if (tag === 'tourist') return 3;
+        const vc = String(p?.visaCategory || '').toLowerCase();
+        if (vc.includes('medical')) return 1;
+        if (vc.includes('tourist')) return 3;
+        return 4;
+      };
+
+      const baseCandidates = allList.filter((cand) => {
+        if (String(cand.id) === fromId) return false;
+        if (isDemoP(cand)) return false;
+        if (cand.hasLastConfirmed) return false;
+        if (!Array.isArray(cand.preferredDates) || cand.preferredDates.length === 0) return false;
+        return true;
+      });
+
+      const verified = [];
+      let skippedForIdentityCount = 0;
+      for (const cand of baseCandidates) {
+        if (cand.identityMismatchBlocked === true) {
+          skippedForIdentityCount += 1;
+        } else {
+          verified.push(cand);
+        }
+      }
+
+      verified.sort((a, b) => priorityRank(a) - priorityRank(b));
+      const cooledDown = verified.filter((c) => Number(cooldownMap.get(String(c.id)) || 0) <= now);
+      const candidate = (cooledDown.length > 0 ? cooledDown : verified)[0] || null;
+
+      if (!candidate) {
+        await appendBgLog(
+          `Live Auto-Failover skipped for ${fromLabel}: no verified standby profile (${skippedForIdentityCount} blocked for Passport/DOB mismatch).`
+        );
+        return { ok: true, switched: false, skippedForIdentityCount, reason: 'no_standby' };
+      }
+
+      lastReqMap.set(fromId || '__any__', now);
+      if (fromId) cooldownMap.set(fromId, now + 90000);
+
+      const safeReason = ['cloudflare_block', 'tab_error', 'empty_cycles', 'identity_mismatch'].includes(String(msg.reason || ''))
+        ? String(msg.reason)
+        : 'tab_error';
+      const detailEn = String(msg.detailEn || 'Live IVAC block detected — switched to standby profile');
+      const detailBn = String(msg.detailBn || 'লাইভ IVAC ব্লক শনাক্ত হয়েছে — স্ট্যান্ডবাই প্রোফাইলে সুইচ করা হয়েছে');
+      const evt = {
+        id: `live-rot-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        at: now,
+        tabId: senderTabId,
+        fromId,
+        fromLabel,
+        toId: String(candidate.id),
+        toLabel: String(candidate.label || candidate.applicantName || candidate.id),
+        reason: safeReason,
+        detailEn,
+        detailBn,
+        skippedForIdentityCount,
+        url: String(msg.url || sender?.tab?.url || ''),
+      };
+
+      if (senderTabId) {
+        tabProfileMap.set(senderTabId, String(candidate.id));
+      }
+      await chrome.storage.local.set({
+        activeProfile: candidate,
+        activeProfileId: String(candidate.id),
+        pairingCode: String(candidate.androidPairingCode || '').trim().toUpperCase(),
+        ivacState: 'running',
+        liveFailoverEvent: evt,
+      }).catch(() => {});
+
+      await broadcastToPortalTabs({ type: 'EXT_PROFILE_UPDATED', profile: candidate });
+      await appendBgLog(
+        `Live Auto-Failover (${safeReason}): ${fromLabel} → ${evt.toLabel} (${detailEn})`
+      );
+      return { ok: true, switched: true, candidate, event: evt };
+    }, sendResponse);
+  }
+
   if (msg.type === 'RETRY_CURRENT_STEP') {
     return runMessageAsync(async () => {
       const tabs = await chrome.tabs.query({});

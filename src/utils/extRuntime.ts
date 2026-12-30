@@ -19,11 +19,43 @@ import type {
 } from '../types';
 import {IVAC_MISSIONS} from '../data/ivacCatalog';
 import {getPdfFile} from './pdfStore';
+import {evaluateStrictPreUploadIdentity, type FailoverReason} from './runnerSafeguards';
 import type {
   PaymentSessionRecoverySnapshot,
   SlotLockClaim,
   SlotLockConfig,
 } from './slotLock';
+
+export interface LiveIdentityMismatchAlert {
+  id: string;
+  active: boolean;
+  tabId: number;
+  profileId: string;
+  profileLabel: string;
+  source: 'profile_check' | 'live_dom';
+  mismatches: string[];
+  expectedPassport?: string;
+  detectedPassport?: string;
+  expectedDob?: string;
+  detectedDob?: string;
+  url: string;
+  ts: number;
+}
+
+export interface LiveFailoverEvent {
+  id: string;
+  at: number;
+  tabId: number;
+  fromId: string;
+  fromLabel: string;
+  toId: string;
+  toLabel: string;
+  reason: FailoverReason;
+  detailEn: string;
+  detailBn: string;
+  skippedForIdentityCount?: number;
+  url?: string;
+}
 
 interface ChromeWindowBounds {
   id?: number;
@@ -352,9 +384,23 @@ export function buildExtProfilePayload(profile: ProfileSettings): Record<string,
     .slice(1)
     .map((slot) => slot.extractedApplicant?.bgdrNo || '')
     .filter(Boolean);
+  const additionalPassports = profile.webfiles
+    .slice(1)
+    .map((slot) => slot.extractedApplicant?.passportNo || '')
+    .filter(Boolean);
+  const strictIdentity = evaluateStrictPreUploadIdentity(profile);
+  const extractedPassportNo =
+    profile.webfiles?.[0]?.extractedApplicant?.passportNo ||
+    profile.extractedApplicant?.passportNo ||
+    '';
+  const extractedDateOfBirth =
+    profile.webfiles?.[0]?.extractedApplicant?.dateOfBirth ||
+    profile.extractedApplicant?.dateOfBirth ||
+    '';
   return {
     id: profile.id,
     label: profile.label,
+    priorityTag: profile.priorityTag || 'normal',
     missionId: profile.missionId,
     missionName: mission?.nameEn || profile.missionId,
     centerId: profile.centerId,
@@ -362,9 +408,16 @@ export function buildExtProfilePayload(profile: ProfileSettings): Record<string,
     visaCategory: profile.visaCategory,
     bgdrNo: profile.extractedApplicant?.bgdrNo || '',
     additionalBgdrNos,
-    passportNo: profile.extractedApplicant?.passportNo || '',
+    additionalPassports,
+    passportNo: extractedPassportNo,
+    extractedPassportNo,
     applicantName: profile.applicantName,
-    dateOfBirth: profile.dateOfBirth || profile.extractedApplicant?.dateOfBirth || '',
+    dateOfBirth: profile.dateOfBirth || extractedDateOfBirth || '',
+    profileDateOfBirth: profile.dateOfBirth || '',
+    extractedDateOfBirth,
+    identityMismatchBlocked: !profile.isDemo && !strictIdentity.passed,
+    identityMismatchReasons: strictIdentity.blockers.map((b) => b.reasonEn),
+    identityMismatchReasonsBn: strictIdentity.blockers.map((b) => b.reasonBn),
     email: profile.email,
     phone: profile.phone,
     primaryApplicantPhone: profile.extractedApplicant?.mobileNo || '',
@@ -373,6 +426,10 @@ export function buildExtProfilePayload(profile: ProfileSettings): Record<string,
     portalUserNote: profile.portalUserNote || '',
     preferredDates: profile.preferredDates,
     retryIntervalSec: profile.retryIntervalSec,
+    maxAttemptsPerDate: Math.max(1, Math.min(10, Number(profile.maxAttemptsPerDate) || 3)),
+    smartDateRotation: profile.smartDateRotation !== false,
+    autoFailoverOnBlock: profile.autoFailoverOnBlock !== false,
+    hasLastConfirmed: Boolean(profile.lastConfirmed),
     paymentProvider: profile.paymentProvider,
     autoSelectMission: profile.autoSelectMission !== false,
     autoFillOtp: profile.autoFillOtp !== false,
@@ -2085,6 +2142,8 @@ export function subscribeExtStorageEvents(handlers: {
   onLiveSlotLockHold?: (hold: SlotLockClaim | null) => void;
   onSlotLockClaims?: (claims: Record<string, SlotLockClaim>) => void;
   onLivePaymentRecoverySnapshot?: (snap: PaymentSessionRecoverySnapshot | null) => void;
+  onLiveIdentityMismatchBlock?: (alert: LiveIdentityMismatchAlert) => void;
+  onLiveFailoverEvent?: (evt: LiveFailoverEvent) => void;
 }): () => void {
   if (!isChromeExtension() || !isExtContextValid()) return () => {};
   const ch = getChrome();
@@ -2170,6 +2229,16 @@ export function subscribeExtStorageEvents(handlers: {
           ? (snapVal as PaymentSessionRecoverySnapshot)
           : null
       );
+    }
+    const mismatchVal = changes.liveIdentityMismatchAlert?.newValue as
+      | LiveIdentityMismatchAlert
+      | undefined;
+    if (mismatchVal && typeof mismatchVal === 'object' && mismatchVal.id && handlers.onLiveIdentityMismatchBlock) {
+      handlers.onLiveIdentityMismatchBlock(mismatchVal);
+    }
+    const failoverVal = changes.liveFailoverEvent?.newValue as LiveFailoverEvent | undefined;
+    if (failoverVal && typeof failoverVal === 'object' && failoverVal.id && handlers.onLiveFailoverEvent) {
+      handlers.onLiveFailoverEvent(failoverVal);
     }
   };
 

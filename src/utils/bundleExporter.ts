@@ -292,15 +292,23 @@ export async function exportChromeExtensionZip(
           extractedName: '',
           extractedBgdr: '',
         }));
+    const extractedPassportNo =
+      p.webfiles?.[0]?.extractedApplicant?.passportNo || p.extractedApplicant?.passportNo || '';
+    const extractedDateOfBirth =
+      p.webfiles?.[0]?.extractedApplicant?.dateOfBirth || p.extractedApplicant?.dateOfBirth || '';
     return {
       id: p.id,
       label: p.label,
+      priorityTag: p.priorityTag || 'normal',
       applicantName: p.extractedApplicant?.fullName || p.applicantName || '',
-      dateOfBirth: p.dateOfBirth || p.extractedApplicant?.dateOfBirth || '',
+      dateOfBirth: p.dateOfBirth || extractedDateOfBirth || '',
+      profileDateOfBirth: p.dateOfBirth || '',
+      extractedDateOfBirth,
       email: p.extractedApplicant?.email || p.email || '',
       phone: p.extractedApplicant?.mobileNo || p.phone || '',
       bgdrNo: p.extractedApplicant?.bgdrNo || '',
-      passportNo: p.extractedApplicant?.passportNo || '',
+      passportNo: extractedPassportNo,
+      extractedPassportNo,
       missionId: p.missionId,
       missionName: mission?.nameEn || p.missionId,
       centerId: p.centerId,
@@ -308,6 +316,9 @@ export async function exportChromeExtensionZip(
       visaCategory: p.visaCategory,
       preferredDates: Array.isArray(p.preferredDates) ? p.preferredDates : [],
       retryIntervalSec: Math.max(1, Math.min(60, Number(p.retryIntervalSec) || 2)),
+      maxAttemptsPerDate: Math.max(1, Math.min(10, Number(p.maxAttemptsPerDate) || 3)),
+      smartDateRotation: p.smartDateRotation !== false,
+      autoFailoverOnBlock: p.autoFailoverOnBlock !== false,
       maxPdfRetries: p.maxPdfRetries || 3,
       paymentProvider: p.paymentProvider || 'bkash',
       androidPairingCode: p.androidPairingCode || '',
@@ -8471,6 +8482,173 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }, sendResponse);
   }
 
+  if (msg.type === 'LIVE_IDENTITY_MISMATCH_BLOCK') {
+    return runMessageAsync(async () => {
+      const ts = Date.now();
+      const tabId = sender?.tab?.id || 0;
+      const alertObj = {
+        id: \`idblock-\${ts}-\${Math.random().toString(36).slice(2, 6)}\`,
+        active: true,
+        tabId,
+        profileId: String(msg.profileId || tabProfileMap.get(tabId) || ''),
+        profileLabel: String(msg.profileLabel || 'IVAC Profile'),
+        source: msg.source === 'live_dom' ? 'live_dom' : 'profile_check',
+        mismatches: Array.isArray(msg.mismatches) ? msg.mismatches.map((s) => String(s)).slice(0, 6) : [],
+        expectedPassport: String(msg.expectedPassport || ''),
+        detectedPassport: String(msg.detectedPassport || ''),
+        expectedDob: String(msg.expectedDob || ''),
+        detectedDob: String(msg.detectedDob || ''),
+        url: String(msg.url || sender?.tab?.url || ''),
+        ts,
+      };
+      await chrome.storage.local.set({ liveIdentityMismatchAlert: alertObj }).catch(() => {});
+      await appendBgLog(
+        \`Identity Mismatch BLOCKED (\${alertObj.profileLabel}): \${alertObj.mismatches.join(' | ') || 'Passport/DOB mismatch'}\`
+      );
+      return { ok: true, alert: alertObj };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'CLEAR_LIVE_IDENTITY_MISMATCH') {
+    return runMessageAsync(async () => {
+      await chrome.storage.local.set({
+        liveIdentityMismatchAlert: {
+          id: \`idclear-\${Date.now()}\`,
+          active: false,
+          tabId: sender?.tab?.id || 0,
+          profileId: String(msg.profileId || ''),
+          profileLabel: String(msg.profileLabel || ''),
+          source: 'profile_check',
+          mismatches: [],
+          url: String(msg.url || sender?.tab?.url || ''),
+          ts: Date.now(),
+        },
+      }).catch(() => {});
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'REQUEST_LIVE_AUTO_FAILOVER') {
+    return runMessageAsync(async () => {
+      const now = Date.now();
+      if (!globalThis.__smpFailoverCooldownMap) globalThis.__smpFailoverCooldownMap = new Map();
+      if (!globalThis.__smpLastFailoverReqAt) globalThis.__smpLastFailoverReqAt = new Map();
+      const cooldownMap = globalThis.__smpFailoverCooldownMap;
+      const lastReqMap = globalThis.__smpLastFailoverReqAt;
+
+      const store = await chrome.storage.local.get(['profiles', 'savedProfiles', 'activeProfile', 'activeProfileId']);
+      const allList = (Array.isArray(store.profiles) && store.profiles.length > 0
+        ? store.profiles
+        : Array.isArray(store.savedProfiles)
+        ? store.savedProfiles
+        : []
+      ).filter((p) => p && typeof p === 'object' && p.id);
+
+      const senderTabId = sender?.tab?.id || 0;
+      const fromId = String(msg.profileId || tabProfileMap.get(senderTabId) || store.activeProfileId || store.activeProfile?.id || '');
+      const fromProfile = allList.find((p) => String(p.id) === fromId) || store.activeProfile || null;
+      const fromLabel = String(msg.profileLabel || fromProfile?.label || fromProfile?.applicantName || 'Active Profile');
+
+      if (fromProfile && fromProfile.autoFailoverOnBlock === false) {
+        return { ok: true, switched: false, reason: 'failover_disabled' };
+      }
+
+      const prevTriggerAt = Number(lastReqMap.get(fromId || '__any__') || 0);
+      if (now - prevTriggerAt < 12000) {
+        return { ok: true, switched: false, reason: 'throttled' };
+      }
+
+      const isDemoP = (p) => {
+        if (!p) return true;
+        if (p.isDemo === true) return true;
+        const id = String(p.id || '').toLowerCase();
+        const email = String(p.email || '').toLowerCase();
+        const lbl = String(p.label || '').toLowerCase();
+        return id === 'demo-sandbox' || id.startsWith('demo-') || email.endsWith('@demo.local') || /demo\\s*test\\s*profile|demo\\s*sandbox/.test(lbl);
+      };
+      const priorityRank = (p) => {
+        const tag = String(p?.priorityTag || '').toLowerCase();
+        if (tag === 'urgent') return 0;
+        if (tag === 'medical') return 1;
+        if (tag === 'family') return 2;
+        if (tag === 'tourist') return 3;
+        const vc = String(p?.visaCategory || '').toLowerCase();
+        if (vc.includes('medical')) return 1;
+        if (vc.includes('tourist')) return 3;
+        return 4;
+      };
+
+      const baseCandidates = allList.filter((cand) => {
+        if (String(cand.id) === fromId) return false;
+        if (isDemoP(cand)) return false;
+        if (cand.hasLastConfirmed) return false;
+        if (!Array.isArray(cand.preferredDates) || cand.preferredDates.length === 0) return false;
+        return true;
+      });
+
+      const verified = [];
+      let skippedForIdentityCount = 0;
+      for (const cand of baseCandidates) {
+        if (cand.identityMismatchBlocked === true) {
+          skippedForIdentityCount += 1;
+        } else {
+          verified.push(cand);
+        }
+      }
+
+      verified.sort((a, b) => priorityRank(a) - priorityRank(b));
+      const cooledDown = verified.filter((c) => Number(cooldownMap.get(String(c.id)) || 0) <= now);
+      const candidate = (cooledDown.length > 0 ? cooledDown : verified)[0] || null;
+
+      if (!candidate) {
+        await appendBgLog(
+          \`Live Auto-Failover skipped for \${fromLabel}: no verified standby profile (\${skippedForIdentityCount} blocked for Passport/DOB mismatch).\`
+        );
+        return { ok: true, switched: false, skippedForIdentityCount, reason: 'no_standby' };
+      }
+
+      lastReqMap.set(fromId || '__any__', now);
+      if (fromId) cooldownMap.set(fromId, now + 90000);
+
+      const safeReason = ['cloudflare_block', 'tab_error', 'empty_cycles', 'identity_mismatch'].includes(String(msg.reason || ''))
+        ? String(msg.reason)
+        : 'tab_error';
+      const detailEn = String(msg.detailEn || 'Live IVAC block detected — switched to standby profile');
+      const detailBn = String(msg.detailBn || 'লাইভ IVAC ব্লক শনাক্ত হয়েছে — স্ট্যান্ডবাই প্রোফাইলে সুইচ করা হয়েছে');
+      const evt = {
+        id: \`live-rot-\${now}-\${Math.random().toString(36).slice(2, 6)}\`,
+        at: now,
+        tabId: senderTabId,
+        fromId,
+        fromLabel,
+        toId: String(candidate.id),
+        toLabel: String(candidate.label || candidate.applicantName || candidate.id),
+        reason: safeReason,
+        detailEn,
+        detailBn,
+        skippedForIdentityCount,
+        url: String(msg.url || sender?.tab?.url || ''),
+      };
+
+      if (senderTabId) {
+        tabProfileMap.set(senderTabId, String(candidate.id));
+      }
+      await chrome.storage.local.set({
+        activeProfile: candidate,
+        activeProfileId: String(candidate.id),
+        pairingCode: String(candidate.androidPairingCode || '').trim().toUpperCase(),
+        ivacState: 'running',
+        liveFailoverEvent: evt,
+      }).catch(() => {});
+
+      await broadcastToPortalTabs({ type: 'EXT_PROFILE_UPDATED', profile: candidate });
+      await appendBgLog(
+        \`Live Auto-Failover (\${safeReason}): \${fromLabel} → \${evt.toLabel} (\${detailEn})\`
+      );
+      return { ok: true, switched: true, candidate, event: evt };
+    }, sendResponse);
+  }
+
   if (msg.type === 'RETRY_CURRENT_STEP') {
     return runMessageAsync(async () => {
       const tabs = await chrome.tabs.query({});
@@ -8672,12 +8850,286 @@ export function getExtensionContentJs(): string {
   let activeDateContinueClickCount = 0;
   let activeDateToastBaseline = '';
   let activeDateCycleCount = 0;
+  let consecutiveEmptyDateCycles = 0;
   let lastDateHuntStepAt = 0;
   let lastOtpWakePingAt = 0;
   let lastNoPdfHintAt = 0;
+  let identityMismatchOverrideSig = '';
+  let lastIdentityMismatchReportedSig = '';
+  let activeIdentityMismatchState = null;
+  let lastLiveFailoverRequestAt = 0;
   let captchaPaused = false;
   let captchaSoundMuted = false;
   let masterSoundEnabled = true;
+
+  function normalizePassportLive(raw) {
+    return String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  }
+
+  function isValidPassportLive(code) {
+    if (!/^[A-Z0-9]{6,15}$/.test(code)) return false;
+    if (!/\\d/.test(code)) return false;
+    if (/^([A-Z0-9])\\1{5,}$/.test(code)) return false;
+    if (['000000', '0000000', '00000000', '123456', '1234567', '12345678', 'SAMPLE', 'TEST123', 'TEST1234'].includes(code)) {
+      return false;
+    }
+    return true;
+  }
+
+  function normalizeIsoDateLive(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    let y = 0, m = 0, d = 0;
+    let match = /^(\\d{4})[\\/\\-.](\\d{1,2})[\\/\\-.](\\d{1,2})$/.exec(s);
+    if (match) {
+      y = Number(match[1]); m = Number(match[2]); d = Number(match[3]);
+    } else {
+      match = /^(\\d{1,2})[\\/\\-.](\\d{1,2})[\\/\\-.](\\d{4})$/.exec(s);
+      if (match) {
+        d = Number(match[1]); m = Number(match[2]); y = Number(match[3]);
+      } else {
+        const months = {
+          jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+          may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
+          sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+        };
+        const m1 = /^(\\d{1,2})[\\s\\-,]+([A-Za-z]{3,9})[\\s\\-,]+(\\d{4})$/.exec(s);
+        const m2 = /^([A-Za-z]{3,9})[\\s\\-,]+(\\d{1,2})[\\s\\-,]+(\\d{4})$/.exec(s);
+        if (m1 && months[m1[2].toLowerCase()]) {
+          d = Number(m1[1]); m = months[m1[2].toLowerCase()]; y = Number(m1[3]);
+        } else if (m2 && months[m2[1].toLowerCase()]) {
+          m = months[m2[1].toLowerCase()]; d = Number(m2[2]); y = Number(m2[3]);
+        } else {
+          return '';
+        }
+      }
+    }
+    if (y < 1900 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return '';
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return '';
+    return \`\${String(y).padStart(4, '0')}-\${String(m).padStart(2, '0')}-\${String(d).padStart(2, '0')}\`;
+  }
+
+  function requestLiveAutoFailover(prof, reason, detailEn, detailBn, forceManual) {
+    if (!prof || isDemoAccountProfile(prof) || !isContextValid()) return false;
+    if (!forceManual && prof.autoFailoverOnBlock === false) return false;
+    const now = Date.now();
+    if (!forceManual && now - lastLiveFailoverRequestAt < 15000) return false;
+    lastLiveFailoverRequestAt = now;
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: 'REQUEST_LIVE_AUTO_FAILOVER',
+          profileId: prof.id || '',
+          profileLabel: prof.label || prof.applicantName || '',
+          reason: reason || 'tab_error',
+          detailEn: detailEn || 'Auto-failover triggered on live IVAC tab',
+          detailBn: detailBn || 'লাইভ IVAC ট্যাবে অটো-ফেইলওভার চালু হয়েছে',
+          url: location.href,
+        },
+        (resp) => {
+          void chrome.runtime.lastError;
+          if (resp && resp.ok && resp.switched && resp.candidate) {
+            const nextProf = resp.candidate;
+            activeProfile = nextProf;
+            upsertCachedProfile(nextProf);
+            exhaustedDates.clear();
+            exhaustedDateHits.clear();
+            activeDateCycleCount = 0;
+            consecutiveEmptyDateCycles = 0;
+            activeHuntedDateIso = '';
+            identityMismatchOverrideSig = '';
+            activeIdentityMismatchState = null;
+            attachedPdfKeys.clear();
+            webfileRetryCount = 0;
+            flashHud(\`FAILOVER → \${String(nextProf.label || 'STANDBY').slice(0, 14)}\`);
+            setHudHint(\`Auto-Failover switched to \${nextProf.label || nextProf.applicantName || 'standby profile'}\`);
+            updateHud();
+            setTimeout(() => runAutoAssistPass(true).catch(() => {}), 260);
+          } else if (forceManual) {
+            const skipped = Number(resp?.skippedForIdentityCount || 0);
+            flashHud('NO STANDBY');
+            setHudHint(
+              skipped > 0
+                ? \`No verified standby profile (\${skipped} blocked for Passport/DOB mismatch)\`
+                : 'No standby profile available for failover'
+            );
+          }
+        }
+      );
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function scanLiveDomIdentityValues() {
+    const result = { passports: [], dobs: [] };
+    if (!isIvacSite || !isTopFrame || isSignInScreen()) return result;
+    const seenPass = new Set();
+    const seenDob = new Set();
+    try {
+      // 1. Check visible Passport / DOB form inputs that already contain a non-empty value
+      const inputs = queryAllDeep('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="submit"]):not([type="button"])').filter(
+        (el) => isVisible(el) && !el.closest?.('#slot-master-pro-hud') && !el.closest?.('#slot-master-pro-login-bar')
+      );
+      for (const el of inputs) {
+        const val = String(el.value || '').trim();
+        if (!val) continue;
+        const ctx = getFieldContext(el);
+        if (ctx.includes('passport') && !ctx.includes('issue') && !ctx.includes('expir')) {
+          const normP = normalizePassportLive(val);
+          if (isValidPassportLive(normP) && !seenPass.has(normP)) {
+            seenPass.add(normP);
+            result.passports.push(normP);
+          }
+        } else if (ctx.includes('birth') || /\\bdob\\b/.test(ctx)) {
+          const normD = normalizeIsoDateLive(val);
+          if (normD && !seenDob.has(normD)) {
+            seenDob.add(normD);
+            result.dobs.push(normD);
+          }
+        }
+      }
+
+      // 2. Check post-upload confirmation / applicant review text ("Please confirm your details", summary rows)
+      const bodyText = String(document.body?.innerText || '').slice(0, 12000);
+      if (/confirm your details|applicant details|passport\\s*(no|number|#)|date of birth|\\bdob\\b/i.test(bodyText)) {
+        const passRe = /passport(?:\\s*(?:no\\.?|number|#))?\\s*[:\\-#]?\\s*([A-Z]{1,3}[0-9]{6,9}|[A-Z0-9]{7,12})/gi;
+        let pm;
+        while ((pm = passRe.exec(bodyText)) !== null) {
+          const normP = normalizePassportLive(pm[1]);
+          if (isValidPassportLive(normP) && !seenPass.has(normP)) {
+            seenPass.add(normP);
+            result.passports.push(normP);
+          }
+        }
+        const dobRe = /(?:date\\s*of\\s*birth|\\bdob\\b|birth\\s*date)\\s*[:\\-#]?\\s*(\\d{4}[\\/\\-.]\\d{1,2}[\\/\\-.]\\d{1,2}|\\d{1,2}[\\/\\-.]\\d{1,2}[\\/\\-.]\\d{4}|\\d{1,2}[\\s\\-,]+[A-Za-z]{3,9}[\\s\\-,]+\\d{4}|[A-Za-z]{3,9}[\\s\\-,]+\\d{1,2}[\\s\\-,]+\\d{4})/gi;
+        let dm;
+        while ((dm = dobRe.exec(bodyText)) !== null) {
+          const normD = normalizeIsoDateLive(dm[1]);
+          if (normD && !seenDob.has(normD)) {
+            seenDob.add(normD);
+            result.dobs.push(normD);
+          }
+        }
+      }
+    } catch (_e) {}
+    return result;
+  }
+
+  function checkLivePassportDobMismatch(prof) {
+    if (!prof || isDemoAccountProfile(prof) || !isIvacSite || !isTopFrame) {
+      activeIdentityMismatchState = null;
+      return { blocked: false, mismatches: [] };
+    }
+    const mismatches = [];
+    let source = 'profile_check';
+    const expectedPassport = normalizePassportLive(prof.extractedPassportNo || prof.passportNo);
+    const expectedDob = normalizeIsoDateLive(prof.extractedDateOfBirth || prof.dateOfBirth);
+    const profDob = normalizeIsoDateLive(prof.profileDateOfBirth || prof.dateOfBirth);
+    const allowedPassports = new Set(
+      [expectedPassport, ...(Array.isArray(prof.additionalPassports) ? prof.additionalPassports : []).map(normalizePassportLive)].filter(Boolean)
+    );
+    let detectedPassport = '';
+    let detectedDob = '';
+
+    // Layer 1: Profile vs PDF pre-upload mismatch blocker
+    if (prof.identityMismatchBlocked === true) {
+      const reasons = Array.isArray(prof.identityMismatchReasons) && prof.identityMismatchReasons.length > 0
+        ? prof.identityMismatchReasons
+        : ['Profile Passport / Date of Birth mismatch with uploaded Webfile PDF'];
+      for (const r of reasons) {
+        if (r && !mismatches.includes(r)) mismatches.push(String(r));
+      }
+    } else if (profDob && expectedDob && profDob !== expectedDob) {
+      mismatches.push(\`Date of Birth mismatch: Profile has \${profDob} vs PDF has \${expectedDob}\`);
+    }
+
+    // Layer 2: Live IVAC DOM cross-check on post-login form/review screens
+    if (!isSignInScreen() && !isPaymentGatewaySite) {
+      const domId = scanLiveDomIdentityValues();
+      if (isValidPassportLive(expectedPassport) && domId.passports.length > 0) {
+        const foreignPass = domId.passports.find((p) => !allowedPassports.has(p));
+        if (foreignPass) {
+          source = 'live_dom';
+          detectedPassport = foreignPass;
+          mismatches.push(\`Live IVAC Passport mismatch: Portal shows \${foreignPass} vs Profile \${expectedPassport}\`);
+        }
+      }
+      if (expectedDob && domId.dobs.length > 0) {
+        const foreignDob = domId.dobs.find((d) => d !== expectedDob);
+        if (foreignDob) {
+          source = 'live_dom';
+          detectedDob = foreignDob;
+          mismatches.push(\`Live IVAC DOB mismatch: Portal shows \${foreignDob} vs Profile \${expectedDob}\`);
+        }
+      }
+    }
+
+    if (mismatches.length === 0) {
+      if (activeIdentityMismatchState) {
+        activeIdentityMismatchState = null;
+        updateHud();
+      }
+      return { blocked: false, mismatches: [] };
+    }
+
+    const sig = \`\${prof.id || ''}|\${mismatches.join('||')}\`;
+    if (identityMismatchOverrideSig && identityMismatchOverrideSig === sig) {
+      activeIdentityMismatchState = null;
+      return { blocked: false, overridden: true, mismatches };
+    }
+
+    activeIdentityMismatchState = {
+      sig,
+      profileId: prof.id || '',
+      profileLabel: prof.label || prof.applicantName || 'IVAC Profile',
+      source,
+      mismatches,
+      expectedPassport,
+      detectedPassport,
+      expectedDob,
+      detectedDob,
+    };
+
+    flashHud('ID MISMATCH!');
+    setHudHint(\`BLOCKED: \${mismatches[0].slice(0, 72)}\`);
+    updateHud();
+
+    if (lastIdentityMismatchReportedSig !== sig) {
+      lastIdentityMismatchReportedSig = sig;
+      safeSendMessage({
+        type: 'LIVE_IDENTITY_MISMATCH_BLOCK',
+        profileId: prof.id || '',
+        profileLabel: prof.label || prof.applicantName || '',
+        source,
+        mismatches,
+        expectedPassport,
+        detectedPassport,
+        expectedDob,
+        detectedDob,
+        url: location.href,
+      });
+      reportLiveStep(
+        'identity_mismatch_blocked',
+        \`HARD-BLOCKED auto-submit for \${prof.label || 'profile'}: \${mismatches[0]}\`,
+        \`পাসপোর্ট/জন্মতারিখ গরমিল শনাক্ত — \${prof.label || 'প্রোফাইল'} এর অটো-সাবমিট ব্লক করা হয়েছে: \${mismatches[0]}\`,
+        'error'
+      );
+      if (currentState === 'running' && prof.autoFailoverOnBlock !== false) {
+        requestLiveAutoFailover(
+          prof,
+          'identity_mismatch',
+          \`Passport/DOB mismatch blocked (\${mismatches[0].slice(0, 64)})\`,
+          \`পাসপোর্ট/জন্মতারিখ গরমিলের কারণে ব্লক হয়েছে (\${mismatches[0].slice(0, 64)})\`,
+          false
+        );
+      }
+    }
+
+    return { blocked: true, mismatches, sig };
+  }
   let masterSoundVolume = 0.8;
   let lastCaptchaBeepAt = 0;
   let continueBookingRetryTimers = [];
@@ -11803,10 +12255,12 @@ export function getExtensionContentJs(): string {
     }
   }
 
-  function handleConfirmDetailsSaveAndContinue() {
+  function handleConfirmDetailsSaveAndContinue(prof) {
     if (!isIvacSite || !isTopFrame || !appEnabled) return false;
     if (!(autoAdvanceSteps || autoFillOnLoad || currentState === 'running')) return false;
     if (isSignInScreen() || hasEmptyOtpField() || hasUnsolvedCaptcha()) return false;
+    const idCheck = checkLivePassportDobMismatch(prof || activeProfile);
+    if (idCheck.blocked) return false;
     if (Date.now() - lastConfirmDetailsClickAt < 1100) return false;
     if (!isConfirmDetailsScreenPresent()) return false;
     if (tryClickCustomMappedSelector('confirm_details_save', 'Save & Continue')) {
@@ -12049,6 +12503,12 @@ export function getExtensionContentJs(): string {
     }
     if (!forceManual && (!appEnabled || !(autoFillOnLoad || autoAdvanceSteps || currentState === 'running'))) {
       return { attached: 0, hasInputs: false, incomplete: false };
+    }
+    if (!forceManual) {
+      const idGuard = checkLivePassportDobMismatch(profile);
+      if (idGuard.blocked) {
+        return { attached: 0, hasInputs: true, incomplete: false, blockedByIdentity: true };
+      }
     }
 
     let pool = findPdfFileInputs();
@@ -12454,6 +12914,23 @@ export function getExtensionContentJs(): string {
         : \`IVAC সার্ভারে \${code} এরর এসেছে — \${delaySec} সেকেন্ডে জিটার অটো রিলোড হচ্ছে (চেষ্টা #\${nextRetries}/১৮)।\`,
       'warn'
     );
+    // Live Auto-Failover on repeated Cloudflare / 403 / 429 / 503 / server errors (never during active payment)
+    const isCfOrRateBlock = code === '403' || code === '429' || code === '503' || code === 'CF-WAIT';
+    if (
+      !isPaymentContext &&
+      activeProfile &&
+      activeProfile.autoFailoverOnBlock !== false &&
+      currentState === 'running' &&
+      ((isCfOrRateBlock && nextRetries >= 2) || nextRetries >= 4)
+    ) {
+      requestLiveAutoFailover(
+        activeProfile,
+        isCfOrRateBlock ? 'cloudflare_block' : 'tab_error',
+        \`Live IVAC error \${code} (#\${nextRetries}) — auto-switching to verified standby profile\`,
+        \`লাইভ IVAC ত্রুটি \${code} (#\${nextRetries}) — ভেরিফায়েড স্ট্যান্ডবাই প্রোফাইলে অটো-সুইচ হচ্ছে\`,
+        false
+      );
+    }
     serverErrorReloadTimer = setTimeout(() => {
       serverErrorReloadTimer = null;
       try {
@@ -14452,6 +14929,7 @@ export function getExtensionContentJs(): string {
   function buildPrioritizedDateCandidates(calItems, profile) {
     const preferredRaw = Array.isArray(profile?.preferredDates) ? profile.preferredDates : [];
     const preferredIso = preferredRaw.map((d) => normalizePreferredDateIso(d)).filter(Boolean);
+    const smartRotationEnabled = profile?.smartDateRotation !== false;
     const ordered = [];
     const seen = new Set();
 
@@ -14460,28 +14938,39 @@ export function getExtensionContentJs(): string {
       const exact = calItems.find((it) => it.isoDate === pref || it.labelText.includes(pref));
       if (exact && !seen.has(exact.isoDate)) {
         seen.add(exact.isoDate);
-        ordered.push({ ...exact, isPreferred: true });
+        const knownCount = Number(latestDateSlotCountsMap?.[exact.isoDate] || latestDateSlotCountsMap?.[exact.labelText] || 0);
+        const recentHits = Number(exhaustedDateHits.get(exact.isoDate)?.count || 0);
+        ordered.push({ ...exact, isPreferred: true, knownSlotCount: knownCount, recentFailHits: recentHits });
       }
     }
-    // 2. Remaining open dates in this calendar view.
-    // During the critical 12:00-12:20 BST rush, prefer dates with higher known open slot counts (>= 2)
-    // so we lock onto real headroom instead of losing seconds on a 1-slot date that fills mid-click.
+
+    // Strictly honor Smart Date Rotation = OFF when user specified preferred dates
+    if (!smartRotationEnabled && preferredIso.length > 0) {
+      return ordered;
+    }
+
+    // 2. Smart Date Rotation backup pool: prioritize higher known open slot counts and fewer recent misses
     const rest = [];
     for (const it of calItems) {
       if (!seen.has(it.isoDate)) {
         seen.add(it.isoDate);
         const knownCount = Number(latestDateSlotCountsMap?.[it.isoDate] || latestDateSlotCountsMap?.[it.labelText] || 0);
-        rest.push({ ...it, isPreferred: false, knownSlotCount: knownCount });
+        const recentHits = Number(exhaustedDateHits.get(it.isoDate)?.count || 0);
+        rest.push({ ...it, isPreferred: false, knownSlotCount: knownCount, recentFailHits: recentHits });
       }
     }
-    if (getBstDropWindowPhase() === 'golden_rush') {
-      rest.sort((a, b) => {
+    const inGoldenRush = getBstDropWindowPhase() === 'golden_rush';
+    rest.sort((a, b) => {
+      if (inGoldenRush || a.knownSlotCount !== b.knownSlotCount) {
         const ac = a.knownSlotCount >= 2 ? a.knownSlotCount : 0;
         const bc = b.knownSlotCount >= 2 ? b.knownSlotCount : 0;
         if (bc !== ac) return bc - ac;
-        return String(a.isoDate || '').localeCompare(String(b.isoDate || ''));
-      });
-    }
+      }
+      if (a.recentFailHits !== b.recentFailHits) {
+        return a.recentFailHits - b.recentFailHits;
+      }
+      return String(a.isoDate || '').localeCompare(String(b.isoDate || ''));
+    });
     for (const it of rest) ordered.push(it);
     return ordered;
   }
@@ -14908,6 +15397,10 @@ export function getExtensionContentJs(): string {
   }
 
   function huntAndBookAvailableSlot(profile) {
+    const idGuard = checkLivePassportDobMismatch(profile);
+    if (idGuard.blocked) {
+      return { handled: true, blockedByIdentity: true };
+    }
     const now = Date.now();
     const minStepGap = turboMode || slotLockConfig?.enabled !== false ? 12 : 28;
     if (now - lastDateHuntStepAt < minStepGap) return { handled: true };
@@ -14919,6 +15412,7 @@ export function getExtensionContentJs(): string {
     }
 
     const canAutoBook = Boolean(autoAdvanceSteps || currentState === 'running' || autoFillOnLoad);
+    const smartRotationEnabled = profile?.smartDateRotation !== false;
     const cal = scanAppointmentCalendarDates();
     if (!cal.hasCalendar && cal.items.length === 0) {
       // Fallback: if on a Date page with a native <input type="date"> or unopened date dropdown trigger, fill/open it!
@@ -14996,7 +15490,7 @@ export function getExtensionContentJs(): string {
 
     // 1. If our currently hunted date showed "No slot / Full / Try another date" (even identical toast text!),
     //    OR Continue Booking didn't advance after realistic server wait -> mark exhausted and jump to NEXT date!
-    const canRotate = allCandidates.length > 1 || Boolean(cal.nextMonthBtn && calendarNavCount < 3);
+    const canRotate = allCandidates.length > 1 || (smartRotationEnabled && Boolean(cal.nextMonthBtn && calendarNavCount < 3));
     if (activeHuntedDateIso && canRotate && (hasFreshNoSlotError || clickedContinueTimedOut || clickedDateTimedOut)) {
       const failReason = hasDismissedModalError
         ? lastDismissedNoSlotText || 'No slot popup'
@@ -15018,14 +15512,33 @@ export function getExtensionContentJs(): string {
       continueBookingRetryTimers = [];
       reportLiveStep(
         'date_skip_no_slot',
-        \`No open slot on \${skippedIso} (\${String(failReason).slice(0, 60)}) — jumping to next date immediately.\`,
-        \`\${skippedIso} তারিখে ফাঁকা স্লট নেই — সাথে সাথেই পরবর্তী তারিখে খোঁজা হচ্ছে।\`,
+        \`No open slot on \${skippedIso} (\${String(failReason).slice(0, 60)}) — \${smartRotationEnabled ? 'Smart Date Rotation jumping to next date immediately.' : 'rotating to next preferred date.'}\`,
+        \`\${skippedIso} তারিখে ফাঁকা স্লট নেই — \${smartRotationEnabled ? 'স্মার্ট ডেট রোটেশনে পরবর্তী তারিখে যাওয়া হচ্ছে।' : 'পরবর্তী পছন্দের তারিখে যাওয়া হচ্ছে।'}\`,
         'warn'
       );
       setTimeout(() => runAutoAssistPass(true).catch(() => {}), 25);
     }
 
-    // 2. If there are available calendar dates, hunt strictly through every non-exhausted date in priority order!
+    // 2. If Smart Date Rotation is OFF and none of the user's preferred dates are open in this calendar view:
+    if (allCandidates.length === 0 && !smartRotationEnabled && cal.items.length > 0) {
+      const prefList = Array.isArray(profile?.preferredDates) ? profile.preferredDates.map((d) => normalizePreferredDateIso(d)).filter(Boolean) : [];
+      const curYm = cal.monthYear ? \`\${cal.monthYear.year}-\${String(cal.monthYear.month).padStart(2, '0')}\` : '';
+      const hasFuturePref = Boolean(curYm && prefList.some((p) => p.slice(0, 7) > curYm));
+      if (hasFuturePref && cal.nextMonthBtn && calendarNavCount < 3 && now - lastCalendarNavAt > 650) {
+        calendarNavCount += 1;
+        lastCalendarNavAt = now;
+        smartClickElement(cal.nextMonthBtn);
+        flashHud('PREF MONTH →');
+        setHudHint('Preferred Only: advancing to preferred date month...');
+        setTimeout(() => runAutoAssistPass(true).catch(() => {}), 180);
+        return { handled: true, waiting: true };
+      }
+      flashHud('PREF ONLY');
+      setHudHint(\`Preferred Only (Smart Rotate OFF) — waiting for \${prefList.slice(0, 2).join(', ') || 'preferred date'}\`);
+      return { handled: true, waiting: true };
+    }
+
+    // 3. If there are available calendar dates, hunt strictly through every non-exhausted date in priority order!
     if (allCandidates.length > 0) {
       let availablePool = allCandidates.filter((it) => !exhaustedDates.has(it.isoDate));
       // Multi-tab Collision Guard: prefer dates not currently claimed/locked (ANY, PAY, or specific time slot) by another own profile
@@ -15047,8 +15560,8 @@ export function getExtensionContentJs(): string {
 
       // If every open date in THIS month view was tried and failed:
       if (availablePool.length === 0) {
-        // Bi-directional continuous sweep: check up to 3 subsequent months, then cycle back so retries NEVER stall!
-        if (now - lastCalendarNavAt > 550) {
+        // Bi-directional continuous sweep across months ONLY when Smart Date Rotation is enabled
+        if (smartRotationEnabled && now - lastCalendarNavAt > 550) {
           if (calendarNavDirection === 'next' && cal.nextMonthBtn && calendarNavCount < 3) {
             calendarNavCount += 1;
             lastCalendarNavAt = now;
@@ -15058,8 +15571,8 @@ export function getExtensionContentJs(): string {
             activeHuntedDateClickedAt = 0;
             activeDateRetryClickDone = false;
             smartClickElement(cal.nextMonthBtn);
-            flashHud('NEXT MONTH');
-            setHudHint('All dates full — checking next month...');
+            flashHud('SMART NEXT MO');
+            setHudHint('Smart Rotate: all dates full — checking next month...');
             setTimeout(() => runAutoAssistPass(true).catch(() => {}), 150);
             return { handled: true, waiting: true };
           }
@@ -15074,8 +15587,8 @@ export function getExtensionContentJs(): string {
             activeHuntedDateClickedAt = 0;
             activeDateRetryClickDone = false;
             smartClickElement(cal.prevMonthBtn);
-            flashHud('PREV MONTH');
-            setHudHint('Rechecking earlier month for newly opened slots...');
+            flashHud('SMART PREV MO');
+            setHudHint('Smart Rotate: rechecking earlier month for newly opened slots...');
             setTimeout(() => runAutoAssistPass(true).catch(() => {}), 150);
             return { handled: true, waiting: true };
           }
@@ -15083,11 +15596,29 @@ export function getExtensionContentJs(): string {
             calendarNavDirection = 'prev';
           }
         }
-        // Otherwise reset exhaustion and immediately sweep ALL open dates again (new slots drop dynamically!)
+        // Reset exhaustion and immediately sweep again; count empty cycles for Auto-Failover!
         exhaustedDates.clear();
         activeDateCycleCount += 1;
+        consecutiveEmptyDateCycles += 1;
         lastSelectedSlotSig = '';
         availablePool = allCandidates;
+
+        const maxCyclesBeforeFailover = Math.max(2, Math.min(8, Number(profile?.maxAttemptsPerDate) || 3));
+        if (
+          consecutiveEmptyDateCycles >= maxCyclesBeforeFailover &&
+          profile?.autoFailoverOnBlock !== false &&
+          currentState === 'running'
+        ) {
+          const completedCycles = consecutiveEmptyDateCycles;
+          consecutiveEmptyDateCycles = 0;
+          requestLiveAutoFailover(
+            profile,
+            'empty_cycles',
+            \`Completed \${completedCycles} empty date rotation cycles — auto-switching to standby profile\`,
+            \`\${completedCycles} বার খালি ডেট রোটেশন সাইকেল শেষ — স্ট্যান্ডবাই প্রোফাইলে অটো-সুইচ হচ্ছে\`,
+            false
+          );
+        }
       }
 
       // If currently actively booking a valid non-exhausted date, finish time-slot + Confirm / Continue Booking before rotating
@@ -15120,7 +15651,7 @@ export function getExtensionContentJs(): string {
         }
       }
 
-      // Pick the NEXT best candidate date (preferred first, then earliest open date)
+      // Pick the NEXT best candidate date (preferred first, then Smart Date Rotation backup pool)
       const chosen = availablePool[0];
       const chosenIndex = allCandidates.findIndex((it) => it.isoDate === chosen.isoDate) + 1;
       const alreadySelected = Boolean(
@@ -15145,8 +15676,11 @@ export function getExtensionContentJs(): string {
       lastSelectedSlotSig = slotSig;
 
       const cycleTag = activeDateCycleCount > 0 ? \` R\${activeDateCycleCount + 1}\` : '';
-      flashHud(\`LOCK \${chosenIndex}/\${allCandidates.length}\`);
-      setHudHint(\`Locking \${chosen.isoDate} (\${chosenIndex}/\${allCandidates.length}\${cycleTag}) → Payment...\`);
+      const modeTag = smartRotationEnabled
+        ? (chosen.isPreferred ? 'SMART·PREF' : 'SMART·BACKUP')
+        : 'PREF ONLY';
+      flashHud(\`\${modeTag} \${chosenIndex}/\${allCandidates.length}\`);
+      setHudHint(\`\${modeTag}: Locking \${chosen.isoDate} (\${chosenIndex}/\${allCandidates.length}\${cycleTag}) → Payment...\`);
       reportLiveTabStage('slot_check');
 
       if (newlySelected) {
@@ -17125,6 +17659,13 @@ export function getExtensionContentJs(): string {
         return;
       }
 
+      // 1.52 STRICT PASSPORT / DOB MISMATCH BLOCKER:
+      //      Blocks auto-upload, auto-confirm ("Save & Continue"), and auto-booking if Profile/PDF/Portal identity mismatches!
+      const liveIdentityCheck = checkLivePassportDobMismatch(prof);
+      if (liveIdentityCheck.blocked) {
+        return;
+      }
+
       // 1.55 ULTRA-FAST PATH on Appointment Date / Time-Slot Page:
       //      Handles Date Confirmation modals, selects open/preferred dates, picks time slot, and clicks Confirm / Continue Booking!
       if (isAppointmentDatePage()) {
@@ -17140,7 +17681,7 @@ export function getExtensionContentJs(): string {
       }
 
       // 1.62 Auto-click "Save and Continue" on post-upload "Please confirm your details" tab
-      if (handleConfirmDetailsSaveAndContinue()) {
+      if (handleConfirmDetailsSaveAndContinue(prof)) {
         return;
       }
 
@@ -17835,6 +18376,13 @@ export function getExtensionContentJs(): string {
     if (hudRefs.captchaBanner) {
       hudRefs.captchaBanner.style.display = captchaPaused ? 'flex' : 'none';
     }
+    if (hudRefs.mismatchBanner && hudRefs.mismatchText) {
+      const hasMismatch = Boolean(activeIdentityMismatchState && activeIdentityMismatchState.mismatches?.length > 0);
+      hudRefs.mismatchBanner.style.display = hasMismatch ? 'flex' : 'none';
+      if (hasMismatch) {
+        hudRefs.mismatchText.textContent = \`🛑 ID MISMATCH: \${activeIdentityMismatchState.mismatches[0]}\`;
+      }
+    }
     if (hudRefs.captchaMuteBtn) {
       hudRefs.captchaMuteBtn.textContent = captchaSoundMuted ? '🔇' : '🔊';
     }
@@ -17918,6 +18466,9 @@ export function getExtensionContentJs(): string {
         .step.active{background:rgba(14,165,233,.22);color:#7dd3fc;border-color:#38bdf8;}
         .step.warn{background:rgba(245,158,11,.24);color:#fde68a;border-color:#f59e0b;}
         .capbar{display:none;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;padding:6px 8px;border-radius:8px;background:rgba(245,158,11,.22);border:1px solid #f59e0b;color:#fef3c7;font-size:11px;font-weight:800;animation:capPulse 1.1s infinite;}
+        .mismatchbar{display:none;flex-direction:column;gap:5px;margin-bottom:6px;padding:6px 8px;border-radius:8px;background:rgba(244,63,94,.22);border:1px solid #f43f5e;color:#ffe4e6;font-size:10.5px;font-weight:700;}
+        .mismatch-actions{display:flex;gap:5px;justify-content:flex-end;}
+        .mismatch-actions button{padding:2.5px 7px;font-size:10px;border-radius:6px;}
         @keyframes capPulse{0%,100%{box-shadow:0 0 0 0 rgba(245,158,11,.45);}50%{box-shadow:0 0 0 5px rgba(245,158,11,0);}}
         .hint{font-size:10.5px;color:#94a3b8;margin-bottom:7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
         .otpbar{display:none;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;padding:5px 8px;border-radius:8px;background:rgba(15,23,42,.85);border:1px solid #1e3a5f;}
@@ -17959,6 +18510,13 @@ export function getExtensionContentJs(): string {
         <div class="capbar" id="hudCaptchaBanner">
           <span>⚠️ CAPTCHA! Solve now · Auto-resumes</span>
           <button type="button" class="xbtn" id="hudCapMute" title="Mute Captcha beep">🔊</button>
+        </div>
+        <div class="mismatchbar" id="hudMismatchBanner">
+          <span id="hudMismatchText">🛑 Passport / DOB Mismatch Blocked</span>
+          <div class="mismatch-actions">
+            <button type="button" id="hudMismatchFailover" title="Switch to next verified standby profile">Failover →</button>
+            <button type="button" class="stop" id="hudMismatchOverride" title="Bypass once after manual check">Override Once</button>
+          </div>
         </div>
         <div class="steps" id="hudSteps">
           <span class="step" data-step="0">Login</span>
@@ -18011,6 +18569,8 @@ export function getExtensionContentJs(): string {
       turboBtn: shadow.getElementById('hudTurbo'),
       captchaBanner: shadow.getElementById('hudCaptchaBanner'),
       captchaMuteBtn: shadow.getElementById('hudCapMute'),
+      mismatchBanner: shadow.getElementById('hudMismatchBanner'),
+      mismatchText: shadow.getElementById('hudMismatchText'),
       steps: Array.from(shadow.querySelectorAll('#hudSteps .step')),
       liveOtpRow: shadow.getElementById('hudLiveOtpRow'),
       liveOtpVal: shadow.getElementById('hudLiveOtpVal'),
@@ -18053,6 +18613,33 @@ export function getExtensionContentJs(): string {
     shadow.getElementById('hudCapMute').addEventListener('click', () => {
       captchaSoundMuted = !captchaSoundMuted;
       updateHud();
+    });
+    shadow.getElementById('hudMismatchOverride')?.addEventListener('click', () => {
+      if (activeIdentityMismatchState?.sig) {
+        identityMismatchOverrideSig = activeIdentityMismatchState.sig;
+      }
+      activeIdentityMismatchState = null;
+      safeSendMessage({
+        type: 'CLEAR_LIVE_IDENTITY_MISMATCH',
+        profileId: activeProfile?.id || '',
+        profileLabel: activeProfile?.label || '',
+        url: location.href,
+      });
+      flashHud('OVERRIDE ONCE');
+      setHudHint('Identity mismatch overridden manually — resuming...');
+      updateHud();
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 150);
+    });
+    shadow.getElementById('hudMismatchFailover')?.addEventListener('click', () => {
+      if (activeProfile) {
+        requestLiveAutoFailover(
+          activeProfile,
+          'identity_mismatch',
+          'Manual failover from Passport/DOB mismatch blocker',
+          'পাসপোর্ট/জন্মতারিখ ব্লকার থেকে ম্যানুয়াল ফেইলওভার চালু হয়েছে',
+          true
+        );
+      }
     });
     shadow.getElementById('hudProfSelect').addEventListener('change', (ev) => {
       switchHudProfileById(String(ev.target.value || ''));
@@ -18585,6 +19172,10 @@ export function getExtensionContentJs(): string {
           if (nextProf.id !== activeProfile?.id) {
             attachedPdfKeys.clear();
             webfileRetryCount = 0;
+            consecutiveEmptyDateCycles = 0;
+            identityMismatchOverrideSig = '';
+            activeIdentityMismatchState = null;
+            exhaustedDates.clear();
           }
           activeProfile = nextProf;
           upsertCachedProfile(nextProf);

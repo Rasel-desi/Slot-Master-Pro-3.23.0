@@ -991,6 +991,8 @@ export default function App() {
   boundTabsRef.current = boundTabs;
   const [failoverHistory, setFailoverHistory] = useState<FailoverRotationEvent[]>([]);
   const failoverCooldownByProfileRef = useRef<Record<string, number>>({});
+  const lastLiveIdentityMismatchIdRef = useRef<string>('');
+  const lastLiveFailoverEventIdRef = useRef<string>('');
 
   // Encrypted local Vault state (passphrase kept only in memory while unlocked)
   const [vaultInitialized, setVaultInitialized] = useState<boolean>(() => hasEncryptedVault());
@@ -5841,6 +5843,81 @@ export default function App() {
         }
         setPaymentRecoverySnapshot((prev) => (prev ? {...prev, status: 'completed'} : null));
         handleCapturedLivePaymentSlip(evt);
+      },
+      onLiveIdentityMismatchBlock: (alert) => {
+        if (!alert?.active || !alert.id) return;
+        if (lastLiveIdentityMismatchIdRef.current === alert.id) return;
+        lastLiveIdentityMismatchIdRef.current = alert.id;
+        if (alert.profileId) {
+          updateProfileState(alert.profileId, (prev) => ({...prev, status: 'paused'}));
+        }
+        const summary = alert.mismatches?.[0] || 'Passport or Date of Birth mismatch detected';
+        addLog(
+          'error',
+          `Live IVAC Blocked (${alert.profileLabel || 'Profile'}): ${summary}. Auto-upload & confirmation halted.`,
+          `লাইভ IVAC ব্লক (${alert.profileLabel || 'প্রোফাইল'}): ${summary}। অটো-আপলোড ও কনফার্মেশন থামানো হয়েছে।`,
+          {id: alert.profileId || 'live-ivac', label: alert.profileLabel || 'Live IVAC'}
+        );
+      },
+      onLiveFailoverEvent: (evt) => {
+        if (!evt?.id || !evt.toId) return;
+        if (lastLiveFailoverEventIdRef.current === evt.id) return;
+        lastLiveFailoverEventIdRef.current = evt.id;
+
+        const nowMs = Number(evt.at) || Date.now();
+        if (evt.fromId) {
+          failoverCooldownByProfileRef.current[evt.fromId] = nowMs + 90_000;
+        }
+        const nextCandidate = profilesRef.current.find((p) => p.id === evt.toId);
+        if (nextCandidate) {
+          const prevFrom = evt.fromId ? profileStatesRef.current[evt.fromId] : undefined;
+          const prevTo =
+            profileStatesRef.current[evt.toId] ||
+            buildInitialProfileStates([nextCandidate])[evt.toId];
+          const nextStates = {
+            ...profileStatesRef.current,
+            ...(evt.fromId && prevFrom
+              ? {
+                  [evt.fromId]: {
+                    ...prevFrom,
+                    status: 'paused' as const,
+                  },
+                }
+              : {}),
+            [evt.toId]: {
+              ...prevTo,
+              status: 'running' as const,
+              stage: 'slot' as const,
+              currentDate: nextCandidate.preferredDates[0] || prevTo.currentDate,
+              currentDateAttempt: 1,
+              nextInSec: 1,
+            },
+          };
+          profileStatesRef.current = nextStates;
+          setProfileStates(nextStates);
+          setActiveProfileId(nextCandidate.id);
+        }
+
+        const rotEvent: FailoverRotationEvent = {
+          id: evt.id,
+          at: nowMs,
+          fromId: evt.fromId,
+          fromLabel: evt.fromLabel,
+          toId: evt.toId,
+          toLabel: evt.toLabel,
+          reason: evt.reason,
+          detailEn: evt.detailEn,
+          detailBn: evt.detailBn,
+        };
+        setFailoverHistory((prev) =>
+          prev.some((x) => x.id === rotEvent.id) ? prev : [rotEvent, ...prev].slice(0, 8)
+        );
+        addLog(
+          'warn',
+          `Live Auto-Failover: switched ${evt.fromLabel} → ${evt.toLabel} (${evt.detailEn}).`,
+          `লাইভ অটো-ফেইলওভার: ${evt.fromLabel} → ${evt.toLabel} সুইচ করা হয়েছে (${evt.detailBn})।`,
+          nextCandidate || {id: evt.toId, label: evt.toLabel}
+        );
       },
     });
   }, [addLog, applyLiveDateServerStatus, handleCapturedLivePaymentSlip, handleIncomingAndroidOtp, lockEarliestDateAndDispatchBooking, triggerNotification, triggerSlotFound, updateProfileState]);
