@@ -1,0 +1,8 @@
+{
+  "relayBaseUrl": "https://ais-dev-2dbncrn7wj7ufgxnr5pyhz-984495279464.asia-southeast1.run.app",
+  "buildId": "3.26.12-c0f7db8e",
+  "builtAt": "2026-12-30T20:29:30.350Z",
+  "defaultPairingCode": "",
+  "pollIntervalMs": 2000,
+  "profilePairingCodes": {}
+}

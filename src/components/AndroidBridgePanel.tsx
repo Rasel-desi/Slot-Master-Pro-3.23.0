@@ -13,6 +13,7 @@ import {
   MessageCircle,
   Settings,
   ShieldCheck,
+  Wand2,
 } from 'lucide-react';
 import {useState} from 'react';
 import {AdminBrandLogo} from './AdminBrandLogo';
@@ -23,6 +24,7 @@ import {getPublicOrigin} from '../utils/extRuntime';
 import {usePWAInstall} from '../hooks/usePWAInstall';
 import {normalizeDirectApkUrl} from '../utils/subscriptionService';
 import {SmsOtpArrivalChecker} from './SmsOtpArrivalChecker';
+import {AndroidSetupWizardModal} from './AndroidSetupWizardModal';
 
 interface AndroidBridgePanelProps {
   lang: Language;
@@ -112,6 +114,7 @@ export function AndroidBridgePanel({
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedWebhookUrl, setCopiedWebhookUrl] = useState(false);
   const [pushFeedback, setPushFeedback] = useState<{ok: boolean; text: string} | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
 
   const safeApkUrl = normalizeDirectApkUrl(androidApkUrl);
   const displayApkVersion = (androidApkVersion || BUILD_APP_VERSION).trim();
@@ -264,6 +267,15 @@ export function AndroidBridgePanel({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setWizardOpen(true)}
+            className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 dark:bg-indigo-500 dark:hover:bg-indigo-400 px-4 py-2 text-sm font-semibold text-white dark:text-slate-950 transition-colors cursor-pointer"
+          >
+            <Wand2 className="h-4 w-4" />
+            <span>{lang === 'en' ? 'Setup Wizard' : 'সেটআপ উইজার্ড'}</span>
+          </button>
+
           <button
             type="button"
             onClick={onOpenMobileSender}
@@ -747,6 +759,7 @@ export function AndroidBridgePanel({
             profileLabel={activeProfile.label}
             simPhone={activeProfile.phone}
             variant="full"
+            onOpenSetupWizard={() => setWizardOpen(true)}
             onLog={onLog}
           />
 
@@ -851,6 +864,20 @@ export function AndroidBridgePanel({
           </div>
         </section>
       </div>
+
+      <AndroidSetupWizardModal
+        open={wizardOpen}
+        onClose={() => setWizardOpen(false)}
+        lang={lang}
+        profiles={profiles}
+        activeProfile={activeProfile}
+        onSelectProfile={onSelectProfile}
+        onUpdateProfile={onUpdateProfile}
+        liveSyncEnabled={liveSyncEnabled}
+        onToggleLiveSync={onToggleLiveSync}
+        onOpenMobileSender={onOpenMobileSender}
+        onLog={onLog}
+      />
     </div>
   );
 }

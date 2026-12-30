@@ -18,6 +18,7 @@ import {
   Server,
   Smartphone,
   Square,
+  Wand2,
   Zap,
 } from 'lucide-react';
 import type {Language} from '../types';
@@ -38,6 +39,7 @@ interface SmsOtpArrivalCheckerProps {
   profileLabel?: string;
   simPhone?: string;
   variant?: 'full' | 'compact';
+  onOpenSetupWizard?: () => void;
   onLog?: (level: 'info' | 'success' | 'warn' | 'error', en: string, bn: string) => void;
 }
 
@@ -55,6 +57,7 @@ export function SmsOtpArrivalChecker({
   profileLabel = '',
   simPhone = '',
   variant = 'full',
+  onOpenSetupWizard,
   onLog,
 }: SmsOtpArrivalCheckerProps) {
   const [checking, setChecking] = useState(false);
@@ -990,6 +993,17 @@ export function SmsOtpArrivalChecker({
           <Link2 className="h-3.5 w-3.5" />
           <span>{lang === 'en' ? 'SMS App Links' : 'অ্যাপ লিংক দেখুন'}</span>
         </button>
+
+        {onOpenSetupWizard && (
+          <button
+            type="button"
+            onClick={onOpenSetupWizard}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/50 bg-indigo-500/12 hover:bg-indigo-500/20 px-3 py-2 text-xs font-bold text-indigo-800 dark:text-indigo-200 cursor-pointer transition-colors"
+          >
+            <Wand2 className="h-3.5 w-3.5" />
+            <span>{lang === 'en' ? 'Setup Wizard' : 'সেটআপ উইজার্ড'}</span>
+          </button>
+        )}
       </div>
 
       {verdictBanner}
