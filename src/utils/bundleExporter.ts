@@ -153,15 +153,29 @@ export async function exportChromeExtensionZip(
   const zip = new JSZip();
 
   const portalMatches = [
-    'https://*.ivacbd.com/*',
-    'https://ivacbd.com/*',
-    'https://*.indianvisa-bangladesh.nic.in/*',
+    'https://appointment.ivacbd.com/*',
+    'https://payment.ivacbd.com/*',
+    'https://bka.sh/*',
     'https://*.bka.sh/*',
+    'https://bkash.com/*',
     'https://*.bkash.com/*',
+    'https://mynagad.com/*',
     'https://*.mynagad.com/*',
+    'https://nagad.com.bd/*',
     'https://*.nagad.com.bd/*',
+    'https://sslcommerz.com/*',
     'https://*.sslcommerz.com/*',
+    'https://shurjopay.com/*',
+    'https://*.shurjopay.com/*',
+    'https://shurjopay.com.bd/*',
+    'https://*.shurjopay.com.bd/*',
+    'https://aamarpay.com/*',
+    'https://*.aamarpay.com/*',
+    'https://portwallet.com/*',
+    'https://*.portwallet.com/*',
+    'https://upaybd.com/*',
     'https://*.upaybd.com/*',
+    'https://dutchbanglabank.com/*',
     'https://*.dutchbanglabank.com/*',
   ];
 
@@ -230,7 +244,7 @@ export async function exportChromeExtensionZip(
           'presets/catalog.json',
           'icons/*.png',
         ],
-        matches: ['<all_urls>'],
+        matches: portalMatches,
       },
     ],
     options_page: 'options.html',
@@ -3560,23 +3574,48 @@ let currentPollMs = FAST_POLL_MS;
 let fastPollTimer = null;
 let isPollingNow = false;
 
+const PAYMENT_GATEWAY_DOMAINS = [
+  'payment.ivacbd.com',
+  'bka.sh',
+  'bkash.com',
+  'mynagad.com',
+  'nagad.com.bd',
+  'sslcommerz.com',
+  'shurjopay.com',
+  'shurjopay.com.bd',
+  'aamarpay.com',
+  'portwallet.com',
+  'upaybd.com',
+  'dutchbanglabank.com',
+];
+
+function parseHttpHostname(url) {
+  if (!url || typeof url !== 'string') return '';
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    return String(parsed.hostname || '').toLowerCase();
+  } catch (_e) {
+    return '';
+  }
+}
+
+function isAppointmentUrl(url) {
+  return parseHttpHostname(url) === 'appointment.ivacbd.com';
+}
+
+function isPaymentGatewayUrl(url) {
+  const host = parseHttpHostname(url);
+  if (!host) return false;
+  return PAYMENT_GATEWAY_DOMAINS.some((d) => host === d || host.endsWith('.' + d));
+}
+
 function isPortalUrl(url) {
-  if (!url || typeof url !== 'string') return false;
-  return (
-    url.includes('ivacbd.com') ||
-    url.includes('indianvisa-bangladesh.nic.in') ||
-    url.includes('bka.sh') ||
-    url.includes('bkash.com') ||
-    url.includes('mynagad.com') ||
-    url.includes('nagad.com.bd') ||
-    url.includes('sslcommerz.com') ||
-    url.includes('upaybd.com') ||
-    url.includes('dutchbanglabank.com')
-  );
+  return isAppointmentUrl(url) || isPaymentGatewayUrl(url);
 }
 
 function isInjectableUrl(url) {
-  return typeof url === 'string' && (url.startsWith('https://') || url.startsWith('http://'));
+  return isPortalUrl(url);
 }
 
 let lastNotifSig = '';
@@ -3833,6 +3872,10 @@ async function sendToTabWithAutoInject(tabId, message) {
   if (firstTry) return firstTry;
 
   try {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab?.id || !isPortalUrl(tab.url)) {
+      return { ok: false, error: 'Restricted to appointment.ivacbd.com and payment gateways' };
+    }
     await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       files: ['content.js'],
@@ -4075,24 +4118,16 @@ chrome.runtime.onStartup.addListener(() => {
   })();
 });
 
-async function findTargetWebTab(preferPortal) {
+async function findTargetWebTab(_preferPortal) {
   try {
     const curTabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (curTabs[0]?.id && isInjectableUrl(curTabs[0].url)) {
-      if (!preferPortal || isPortalUrl(curTabs[0].url)) return curTabs[0];
-    }
+    if (curTabs[0]?.id && isPortalUrl(curTabs[0].url)) return curTabs[0];
     const normalActive = await chrome.tabs.query({ active: true, windowType: 'normal' });
     const portalNormal = normalActive.find((t) => t.id && isPortalUrl(t.url));
     if (portalNormal) return portalNormal;
-    if (!preferPortal) {
-      const anyNormal = normalActive.find((t) => t.id && isInjectableUrl(t.url));
-      if (anyNormal) return anyNormal;
-    }
     const all = await chrome.tabs.query({});
     const anyPortal = all.find((t) => t.id && isPortalUrl(t.url));
-    if (anyPortal) return anyPortal;
-    if (curTabs[0]?.id && isInjectableUrl(curTabs[0].url)) return curTabs[0];
-    return normalActive.find((t) => t.id && isInjectableUrl(t.url)) || null;
+    return anyPortal || null;
   } catch (_e) {
     return null;
   }
@@ -4119,9 +4154,9 @@ async function injectOtpIntoActiveTab(otpCode, autoSubmit, options) {
   }
 
   try {
-    const tab = await findTargetWebTab(false);
-    if (!tab?.id || !isInjectableUrl(tab.url)) {
-      return { ok: false, error: 'Open IVAC or bKash/Nagad tab first' };
+    const tab = await findTargetWebTab(true);
+    if (!tab?.id || !isPortalUrl(tab.url)) {
+      return { ok: false, error: 'Open appointment.ivacbd.com or payment gateway tab first' };
     }
     await chrome.scripting.executeScript({
       target: { tabId: tab.id, allFrames: true },
@@ -4201,9 +4236,9 @@ async function injectOtpIntoActiveTab(otpCode, autoSubmit, options) {
 
 async function fillPinOnActiveTab(account, pin, expiry, cvv) {
   try {
-    const tab = await findTargetWebTab(false);
-    if (!tab?.id || !isInjectableUrl(tab.url)) {
-      return { ok: false, error: 'Open bKash / Nagad / Card Payment tab first' };
+    const tab = await findTargetWebTab(true);
+    if (!tab?.id || !isPortalUrl(tab.url)) {
+      return { ok: false, error: 'Open payment.ivacbd.com or bKash/Nagad/SSLCommerz tab first' };
     }
     await chrome.scripting.executeScript({
       target: { tabId: tab.id, allFrames: true },
@@ -4716,9 +4751,7 @@ async function runTabRecoveryWatchdog(_source) {
       if (!t || !t.id) return false;
       const u = String(t.url || t.pendingUrl || '').toLowerCase();
       return (
-        u.includes('ivacbd.com') ||
-        tabStageMap.has(t.id) ||
-        tabProfileMap.has(t.id) ||
+        isPortalUrl(t.url || t.pendingUrl || '') ||
         (tabProfileMap.has(t.id) && (u.startsWith('chrome-error://') || u.startsWith('chrome://crash')))
       );
     });
@@ -4858,7 +4891,7 @@ function findBoundTabForProfile(tabs, profileId) {
   if (!profileId) return null;
   for (const [tid, pid] of tabProfileMap.entries()) {
     if (pid === profileId) {
-      const match = tabs.find((t) => t.id === tid && t.url && t.url.includes('ivacbd.com'));
+      const match = tabs.find((t) => t.id === tid && isPortalUrl(t.url));
       if (match) return match;
       tabProfileMap.delete(tid);
     }
@@ -4895,7 +4928,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'OPEN_IVAC_TAB') {
     return runMessageAsync(async () => {
       const tabs = await chrome.tabs.query({});
-      const existing = tabs.find((t) => t.id && t.url && t.url.includes('ivacbd.com'));
+      const existing = tabs.find((t) => t.id && isPortalUrl(t.url));
       if (existing && existing.id) {
         await chrome.tabs.update(existing.id, { active: true });
       } else {
@@ -4909,7 +4942,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return runMessageAsync(async () => {
       const prof = msg.profile || null;
       const profileId = String(msg.profileId || prof?.id || '');
-      const targetUrl = String(msg.url || 'https://appointment.ivacbd.com/signin');
+      const rawTargetUrl = String(msg.url || 'https://appointment.ivacbd.com/signin');
+      const targetUrl = isPortalUrl(rawTargetUrl) ? rawTargetUrl : 'https://appointment.ivacbd.com/signin';
       if (prof || profileId) {
         await chrome.storage.local.set({
           ...(prof ? { activeProfile: prof } : {}),
@@ -4938,7 +4972,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const tabs = await chrome.tabs.query({});
       const bindings = {};
       for (const tab of tabs) {
-        if (!tab.id || !tab.url || !tab.url.includes('ivacbd.com')) continue;
+        if (!tab.id || !isPortalUrl(tab.url)) continue;
         const pid = tabProfileMap.get(tab.id);
         if (pid) {
           bindings[pid] = { tabId: tab.id, url: tab.url, active: Boolean(tab.active) };
@@ -4996,7 +5030,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const tabs = await chrome.tabs.query({});
       let targetTab = findBoundTabForProfile(tabs, profileId);
       if (!targetTab) {
-        const ivacTabs = tabs.filter((t) => t.id && t.url && t.url.includes('ivacbd.com'));
+        const ivacTabs = tabs.filter((t) => t.id && isAppointmentUrl(t.url));
         const unbound = ivacTabs.find((t) => !tabProfileMap.has(t.id) || tabProfileMap.get(t.id) === profileId);
         targetTab = unbound || (ivacTabs.length === 1 && !profileId ? ivacTabs[0] : null);
       }
@@ -5056,7 +5090,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       startFastPoll();
 
       const tabs = await chrome.tabs.query({});
-      const ivacTabs = tabs.filter((t) => t.id && t.url && t.url.includes('ivacbd.com'));
+      const ivacTabs = tabs.filter((t) => t.id && isAppointmentUrl(t.url));
       const usedTabIds = new Set();
 
       const assignments = [];
@@ -5268,11 +5302,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const boundTab = findBoundTabForProfile(tabs, String(msg.profileId || ''));
       const targetTab =
         boundTab ||
-        tabs.find((t) => t.id && t.url && t.url.includes('appointment.ivacbd.com')) ||
-        tabs.find((t) => t.id && t.url && t.url.includes('ivacbd.com')) ||
+        tabs.find((t) => t.id && isPortalUrl(t.url)) ||
         (await findTargetWebTab(true));
 
-      if (!targetTab?.id || !isInjectableUrl(targetTab.url)) {
+      if (!targetTab?.id || !isPortalUrl(targetTab.url)) {
         return { ok: false, error: 'Open IVAC tab first to resend OTP' };
       }
       const res = await sendToTabWithAutoInject(targetTab.id, {
@@ -5358,6 +5391,45 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         autoUploadQueue: Boolean(msg.autoUploadQueue),
       });
       return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'HUNT_DATE_NOW') {
+    return runMessageAsync(async () => {
+      const targetProfileId = String(msg.profileId || '');
+      const payload = {
+        type: 'EXT_HUNT_DATE_NOW',
+        profileId: targetProfileId,
+        forceBook: msg.forceBook !== false,
+      };
+      const tabs = await chrome.tabs.query({});
+      const boundTab = targetProfileId ? findBoundTabForProfile(tabs, targetProfileId) : null;
+      const dateUrlRe = /time-slot|appointment[-_]?date|select[-_]?date|booking[-_]?date|schedule|\bslots?\b/i;
+      const targetTabs = [];
+      if (boundTab?.id && isAppointmentUrl(boundTab.url)) {
+        targetTabs.push(boundTab);
+      }
+      for (const t of tabs) {
+        if (!t?.id || !isAppointmentUrl(t.url)) continue;
+        if (targetTabs.some((x) => x.id === t.id)) continue;
+        if (dateUrlRe.test(t.url)) {
+          targetTabs.push(t);
+        }
+      }
+      if (targetTabs.length > 0) {
+        let hitCount = 0;
+        await Promise.all(
+          targetTabs.map(async (t) => {
+            try {
+              const res = await sendToTabWithAutoInject(t.id, payload);
+              if (res && res.ok) hitCount += 1;
+            } catch (_e) {}
+          })
+        );
+        return { ok: true, hitCount };
+      }
+      await broadcastToPortalTabs(payload);
+      return { ok: true, hitCount: 0, broadcast: true };
     }, sendResponse);
   }
 
@@ -5968,7 +6040,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'CHECK_LIVE_DATE_SERVER') {
     return runMessageAsync(async () => {
       const tabs = await chrome.tabs.query({});
-      const ivacTabs = tabs.filter((t) => t.id && t.url && (t.url.includes('ivacbd.com') || t.url.includes('indianvisa-bangladesh.nic.in')));
+      const ivacTabs = tabs.filter((t) => t.id && isAppointmentUrl(t.url));
 
       if (ivacTabs.length > 0) {
         for (const tab of ivacTabs) {
@@ -6436,7 +6508,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'BG_MAIN_WORLD_CLICK') {
     return runMessageAsync(async () => {
       const tabId = sender?.tab?.id;
-      if (!tabId) return { ok: false, error: 'Missing sender tabId' };
+      if (!tabId || !isPortalUrl(sender?.tab?.url || '')) {
+        return { ok: false, error: 'Restricted to appointment.ivacbd.com and payment gateways' };
+      }
       const clickId = String(msg.clickId || '').trim();
       if (!clickId) return { ok: false, error: 'Missing clickId' };
       const frameId = typeof sender?.frameId === 'number' ? sender.frameId : 0;
@@ -6662,7 +6736,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'BG_MAIN_WORLD_ATTACH_PDF') {
     return runMessageAsync(async () => {
       const tabId = sender?.tab?.id;
-      if (!tabId) return { ok: false, error: 'Missing sender tabId' };
+      if (!tabId || !isPortalUrl(sender?.tab?.url || '')) {
+        return { ok: false, error: 'Restricted to appointment.ivacbd.com and payment gateways' };
+      }
       const targetId = String(msg.targetId || '').trim();
       const fileSpecs = Array.isArray(msg.files) ? msg.files.filter((f) => f && f.base64) : [];
       if (!targetId || fileSpecs.length === 0) {
@@ -6990,8 +7066,29 @@ syncLiveAutomationRules().catch(() => {});
 
 export function getExtensionContentJs(): string {
   return `// ${EXT_BRAND} Live Auto-Fill, Auto-Login, Auto-OTP & Multi-Step Content Script
-// Works on appointment.ivacbd.com/signin, payment.ivacbd.com, indianvisa-bangladesh.nic.in & BD Payment Gateways
+// Runs STRICTLY on appointment.ivacbd.com + official IVAC/BD payment gateways ONLY
 (function () {
+  const hostLower = String(location.hostname || '').toLowerCase();
+  const isAllowedAppointmentHost = hostLower === 'appointment.ivacbd.com';
+  const PAYMENT_GATEWAY_HOSTS = [
+    'payment.ivacbd.com',
+    'bka.sh',
+    'bkash.com',
+    'mynagad.com',
+    'nagad.com.bd',
+    'sslcommerz.com',
+    'shurjopay.com',
+    'shurjopay.com.bd',
+    'aamarpay.com',
+    'portwallet.com',
+    'upaybd.com',
+    'dutchbanglabank.com',
+  ];
+  const isAllowedPaymentHost = PAYMENT_GATEWAY_HOSTS.some(
+    (d) => hostLower === d || hostLower.endsWith('.' + d)
+  );
+  if (!isAllowedAppointmentHost && !isAllowedPaymentHost) return;
+
   if (window.__SLOT_MASTER_PRO_LOADED__) {
     try {
       if (typeof window.__SLOT_MASTER_PRO_IS_ALIVE__ === 'function' && window.__SLOT_MASTER_PRO_IS_ALIVE__()) {
@@ -7012,13 +7109,8 @@ export function getExtensionContentJs(): string {
   window.__SLOT_MASTER_PRO_LOADED__ = true;
 
   const isTopFrame = window === window.top;
-  const isIvacSite =
-    location.hostname.includes('ivacbd.com') ||
-    location.hostname.includes('indianvisa-bangladesh.nic.in');
-  const isPaymentGatewaySite =
-    /bka\\.sh|bkash\\.com|mynagad\\.com|nagad\\.com\\.bd|sslcommerz\\.com|upaybd\\.com|dutchbanglabank\\.com/i.test(
-      location.hostname
-    );
+  const isIvacSite = isAllowedAppointmentHost;
+  const isPaymentGatewaySite = isAllowedPaymentHost;
 
   let contextAlive = true;
   let paymentWalletFilled = false;
@@ -7788,11 +7880,51 @@ export function getExtensionContentJs(): string {
     return false;
   }
 
+  function isTurnstileUnlockedDateButtonReady() {
+    try {
+      if (!isAppointmentDatePage()) return false;
+      const btns = queryAllDeep('button, [role="button"], input[type="submit"], a[role="button"]').filter((b) => {
+        if (!b || b.disabled || b.getAttribute?.('aria-disabled') === 'true') return false;
+        if (b.closest?.('#slot-master-pro-hud') || b.closest?.('#slot-master-pro-login-bar')) return false;
+        const t = normalizeModalBtnText(b);
+        if (!t || !/(?:continue\\s+booking|confirm\\s+booking|proceed\\s+to\\s+booking|book\\s+now|proceed\\s+to\\s+payment)/.test(t)) {
+          return false;
+        }
+        const st = window.getComputedStyle(b);
+        if (st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none' || st.cursor === 'not-allowed') return false;
+        const op = parseFloat(st.opacity || '1');
+        if (op < 0.78) return false;
+        // Skip faded pale peach buttons (e.g. rgb(247, 187, 155) / low saturation) while Turnstile is verifying
+        const bgMatch = String(st.backgroundColor || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+        if (bgMatch) {
+          const r = Number(bgMatch[1]), g = Number(bgMatch[2]), bl = Number(bgMatch[3]);
+          const a = bgMatch[4] === undefined ? 1 : Number(bgMatch[4]);
+          if (a > 0 && a < 0.78) return false;
+          // Reject washed-out disabled peach (high green+blue alongside orange red)
+          if (r >= 220 && g >= 165 && bl >= 135 && bl < 220) return false;
+        }
+        const rect = b.getBoundingClientRect();
+        return rect.width >= 40 && rect.height >= 24;
+      });
+      return btns.length > 0;
+    } catch (_e) {
+      return false;
+    }
+  }
+
   function hasUnsolvedCaptcha() {
     const turnstile = document.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [data-sitekey]');
     if (turnstile && document.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile')) {
       const resp = document.querySelector('input[name="cf-turnstile-response"]');
-      if (!resp || !String(resp.value || '').trim()) return true;
+      const hasToken = Boolean(resp && String(resp.value || '').trim());
+      if (!hasToken) {
+        // On React/Next.js /appointment/time-slot, Turnstile may store token in React state without populating cf-turnstile-response;
+        // if Continue Booking is already enabled & vivid orange, treat Turnstile as solved!
+        if (isTurnstileUnlockedDateButtonReady()) {
+          return false;
+        }
+        return true;
+      }
     }
     const recaptcha = document.querySelector('iframe[src*="recaptcha/api2/anchor"], .g-recaptcha');
     if (recaptcha) {
@@ -9721,8 +9853,20 @@ export function getExtensionContentJs(): string {
   function handleIvacConfirmContinueModal(forceManualConfirm) {
     if (!isIvacSite || !isTopFrame) return false;
     if (!forceManualConfirm && !appEnabled) return false;
-    if (!forceManualConfirm && !(autoAdvanceSteps || autoFillOnLoad || currentState === 'running')) return false;
-    if (!forceManualConfirm && Date.now() - lastConfirmModalAt < 350) return false;
+    const bodyPeek = String(document.body?.innerText || '').toLowerCase();
+    const isExactFileUploadConfirmScreen =
+      /file[-_]?upload|web[-_]?file|upload/i.test(String(location.pathname || '')) &&
+      (bodyPeek.includes('confirm to continue') ||
+        bodyPeek.includes('proceed to uploading your web') ||
+        bodyPeek.includes('uploading your web files'));
+    if (
+      !forceManualConfirm &&
+      !isExactFileUploadConfirmScreen &&
+      !(autoAdvanceSteps || autoFillOnLoad || currentState === 'running')
+    ) {
+      return false;
+    }
+    if (!forceManualConfirm && Date.now() - lastConfirmModalAt < 220) return false;
     if (tryClickCustomMappedSelector('confirm_modal', 'Confirm')) {
       lastConfirmModalAt = Date.now();
       lastAdvanceAt = Date.now();
@@ -9931,10 +10075,44 @@ export function getExtensionContentJs(): string {
       }
     }
 
+    // Tier 3: Exact heading-anchored fallback for the blurred "Confirm to continue / Please confirm to proceed to uploading your web files." modal
+    if (!targetBtn && (matchModalText(bodyTextLower) || isExactFileUploadConfirmScreen)) {
+      const headings = queryAllDeep('h1, h2, h3, h4, p, div, span').filter((el) => {
+        if (!isVisible(el) || el.closest?.('#slot-master-pro-hud') || el.closest?.('#slot-master-pro-login-bar')) return false;
+        const t = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        return (
+          t === 'confirm to continue' ||
+          t.includes('please confirm to proceed to uploading') ||
+          t.includes('proceed to uploading your web files')
+        );
+      });
+      for (const h of headings) {
+        let anc = h.parentElement;
+        for (let d = 0; d < 6 && anc && anc !== document.body; d += 1) {
+          const btn = Array.from(
+            anc.querySelectorAll('button, [role="button"], a, input[type="submit"], input[type="button"]')
+          ).find((b) => {
+            if (!isVisible(b) || b.disabled || b.getAttribute?.('aria-disabled') === 'true') return false;
+            if (b.closest?.('#slot-master-pro-hud') || b.closest?.('#slot-master-pro-login-bar')) return false;
+            const bt = normalizeModalBtnText(b);
+            return /^(?:confirm|continue|proceed|yes|ok|কনফার্ম|নিশ্চিত)\\b/.test(bt) && !/cancel|close|back|download|delete|remove/.test(bt);
+          });
+          if (btn) {
+            targetBtn = btn;
+            targetInsideModal = true;
+            break;
+          }
+          anc = anc.parentElement;
+        }
+        if (targetBtn) break;
+      }
+    }
+
     if (!targetBtn) return false;
     const chosenLabel = normalizeModalBtnText(targetBtn);
     const isExplicitPreUploadConfirm =
       targetInsideModal ||
+      isExactFileUploadConfirmScreen ||
       chosenLabel.includes('confirm to continue') ||
       chosenLabel.includes('confirm & continue') ||
       chosenLabel.includes('confirm and continue') ||
@@ -9959,21 +10137,26 @@ export function getExtensionContentJs(): string {
     lastAdvanceAt = nowTs;
     lastAdvanceSig = '';
     try {
-      // Execute in MAIN world so React 18/Next.js __reactProps$ onClick receives isTrusted:true & closes the modal cleanly
+      // Escalate immediately (full pointer/mouse sequence + React onClick + native el.click() + form requestSubmit)
+      // so Radix/Next.js/Tailwind "Confirm →" modals on /appointment/file-upload always fire on the VERY first pass!
       triggerMainWorldClick(clickTarget, {
         forceReact: true,
-        escalateAll: confirmModalRetryCount >= 2,
+        escalateAll: true,
       });
-      if (confirmModalRetryCount >= 2) {
-        if (clickTarget !== targetBtn) {
-          triggerMainWorldClick(targetBtn, { forceReact: true, escalateAll: true });
-        }
-        try {
-          clickTarget.focus?.();
-          clickTarget.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true, composed: true }));
-          clickTarget.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true, composed: true }));
-        } catch (_e3) {}
+      if (clickTarget !== targetBtn) {
+        triggerMainWorldClick(targetBtn, { forceReact: true, escalateAll: true });
       }
+      // Fast safety native click + Enter if the modal is still visible 160ms later
+      setTimeout(() => {
+        try {
+          if (document.contains(clickTarget) && isVisible(clickTarget) && !clickTarget.disabled) {
+            smartClickElement(clickTarget);
+            clickTarget.focus?.();
+            clickTarget.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true, composed: true }));
+            clickTarget.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true, composed: true }));
+          }
+        } catch (_e3) {}
+      }, 160);
       flashHud(confirmModalRetryCount > 1 ? \`CONFIRM #\${confirmModalRetryCount}\` : 'CONFIRMED');
       setHudHint(\`Auto-clicked "\${chosenLabel || 'Confirm to continue'}"\`);
       reportLiveStep(
@@ -9982,8 +10165,8 @@ export function getExtensionContentJs(): string {
         \`"\${chosenLabel || 'Confirm to continue'}" বাটনে স্বয়ংক্রিয়ভাবে ক্লিক করা হয়েছে।\`,
         'success'
       );
-      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 260);
-      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 720);
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 180);
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 450);
       return true;
     } catch (_e) {
       return false;
@@ -10335,21 +10518,22 @@ export function getExtensionContentJs(): string {
       !pool[0].multiple &&
       confirmedCount > 0 &&
       pool.length < pdfItems.length &&
-      Date.now() - lastAddMemberClickAt > 2000
+      Date.now() - lastAddMemberClickAt > 750
     ) {
       const addBtn = findAddApplicantSlotButton();
       if (addBtn) {
         lastAddMemberClickAt = Date.now();
-        triggerMainWorldClick(addBtn, { forceReact: true });
+        triggerMainWorldClick(addBtn, { forceReact: true, escalateAll: true });
         setHudHint(\`Adding slot for PDF \${confirmedCount + 1}/\${pdfItems.length}...\`);
-        setTimeout(() => runAutoAssistPass(true).catch(() => {}), 350);
+        setTimeout(() => runAutoAssistPass(true).catch(() => {}), 150);
         return { attached: 0, hasInputs: true, incomplete: true, confirmedCount, expectedCount: pdfItems.length };
       }
     }
 
     const now = Date.now();
-    const baseRetryWaitMs = hasUploadErrorMsg ? 1500 : 2800;
-    const retryWaitMs = Math.max(900, Math.round(baseRetryWaitMs * (0.82 + Math.random() * 0.36)));
+    // Ultra-fast PDF upload retry/advance pacing (zero sluggish 3s stalls!)
+    const baseRetryWaitMs = hasUploadErrorMsg ? 650 : 950;
+    const retryWaitMs = Math.max(420, Math.round(baseRetryWaitMs * (0.85 + Math.random() * 0.25)));
     let attached = 0;
     let retriedAny = false;
 
@@ -12226,7 +12410,18 @@ export function getExtensionContentJs(): string {
       if (tag === 'div' && el.querySelector('button, [role="button"], a')) return false;
       const st = window.getComputedStyle(el);
       if (st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none' || st.cursor === 'not-allowed') return false;
-      if (parseFloat(st.opacity || '1') < 0.35) return false;
+      const op = parseFloat(st.opacity || '1');
+      if (op < 0.35) return false;
+      if (document.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile')) {
+        if (op < 0.78) return false;
+        const bgMatch = String(st.backgroundColor || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+        if (bgMatch) {
+          const r = Number(bgMatch[1]), g = Number(bgMatch[2]), bl = Number(bgMatch[3]);
+          const a = bgMatch[4] === undefined ? 1 : Number(bgMatch[4]);
+          if (a > 0 && a < 0.78) return false;
+          if (r >= 220 && g >= 165 && bl >= 135 && bl < 220) return false;
+        }
+      }
       const rect = el.getBoundingClientRect();
       if (rect.width < 30 || rect.height < 20) return false;
       return true;
@@ -12311,14 +12506,14 @@ export function getExtensionContentJs(): string {
     lastAdvanceAt = Date.now();
     activeDateContinueClickedAt = Date.now();
     activeDateContinueClickCount += 1;
-    triggerMainWorldClick(bookingBtn.btn, { forceReact: true, escalateAll: activeDateContinueClickCount >= 2 });
+    triggerMainWorldClick(bookingBtn.btn, { forceReact: true, escalateAll: true });
     if (bookingBtn.btn.getAttribute?.('type') === 'submit' && bookingBtn.btn.form && typeof bookingBtn.btn.form.requestSubmit === 'function') {
       const targetBtn = bookingBtn.btn;
       setTimeout(() => {
         if (contextAlive && appEnabled && document.contains(targetBtn) && isVisible(targetBtn) && !targetBtn.disabled && isAppointmentDatePage()) {
           try { targetBtn.form.requestSubmit(targetBtn); } catch (_e3) {}
         }
-      }, 280);
+      }, 200);
     }
     flashHud('BOOKING!');
     setHudHint(\`Booked \${activeHuntedDateIso || 'date'} → "\${bookingBtn.label}"\`);
@@ -12329,7 +12524,7 @@ export function getExtensionContentJs(): string {
       'slot'
     );
     // Immediately check for newly opened Confirm modal OR payment gateway link right after clicking Continue Booking
-    const fastDelays = slotLockConfig?.enabled !== false ? [120, 320, 750, 1300] : [260, 700, 1300];
+    const fastDelays = slotLockConfig?.enabled !== false ? [100, 260, 600, 1100] : [200, 550, 1100];
     for (const ms of fastDelays) {
       setTimeout(() => {
         if (!contextAlive || !appEnabled) return;
@@ -12345,7 +12540,7 @@ export function getExtensionContentJs(): string {
     continueBookingRetryTimers = [];
     const startPath = location.pathname;
     const startDate = activeHuntedDateIso;
-    const delays = [40, 140, 320, 620, 1050, 1650];
+    const delays = [35, 110, 220, 380, 600, 900];
     for (const ms of delays) {
       const tid = setTimeout(() => {
         if (!contextAlive || !appEnabled) return;
@@ -12484,11 +12679,14 @@ export function getExtensionContentJs(): string {
     // Rotate INSTANTLY on an explicit No-Slot error; otherwise give IVAC's server realistic time to load slots / advance!
     const failWaitMs = turboMode ? 2800 : 4000;
     const noBtnWaitMs = turboMode ? 2200 : 3200;
+    const waitingTurnstile = hasUnsolvedCaptcha();
     const clickedContinueTimedOut =
+      !waitingTurnstile &&
       Boolean(activeHuntedDateIso) &&
       activeDateContinueClickedAt > 0 &&
       now - activeDateContinueClickedAt >= failWaitMs;
     const clickedDateTimedOut =
+      !waitingTurnstile &&
       Boolean(activeHuntedDateIso) &&
       activeDateContinueClickedAt === 0 &&
       activeHuntedDateClickedAt > 0 &&
@@ -14335,9 +14533,12 @@ export function getExtensionContentJs(): string {
     if (!contextAlive || !appEnabled || !isContextValid()) return;
     const now = Date.now();
     const onDatePageFast = isAppointmentDatePage();
+    const onUploadPageFast = /file[-_]?upload|web[-_]?file/i.test(String(location.pathname || '')) || isPdfUploadScreenPresent();
     const minGap = onDatePageFast
-      ? (turboMode ? 50 : 90)
-      : (currentState === 'running' ? 180 : 520);
+      ? (turboMode ? 40 : 80)
+      : onUploadPageFast
+      ? (turboMode ? 90 : 140)
+      : (currentState === 'running' ? 160 : 420);
     if (autoPassInFlight) return;
     if (!forceRun && now - lastAutoPassAt < minGap) return;
     autoPassInFlight = true;
@@ -14421,7 +14622,8 @@ export function getExtensionContentJs(): string {
       }
 
       // 0.5 Auto-pause with loud audio alert & pulsing HUD banner if Captcha is active
-      if (handleCaptchaSafeguard()) {
+      //     (On /appointment/time-slot, DO NOT block date selection while Cloudflare Turnstile verifies!)
+      if (handleCaptchaSafeguard() && !isAppointmentDatePage()) {
         return;
       }
 
@@ -14512,7 +14714,7 @@ export function getExtensionContentJs(): string {
         reportStepDebug('pdf_upload', 'ok', \`Attached \${pdfRes.attached} PDF file(s).\`, \`\${pdfRes.attached}টি PDF আপলোড হচ্ছে।\`, 0);
         setTimeout(() => {
           runAutoAssistPass(true).catch(() => {});
-        }, 900);
+        }, turboMode ? 220 : 350);
         return;
       }
       if (pdfRes.incomplete) {
@@ -14530,7 +14732,7 @@ export function getExtensionContentJs(): string {
         );
         setTimeout(() => {
           runAutoAssistPass(true).catch(() => {});
-        }, 1100);
+        }, turboMode ? 260 : 420);
         return;
       }
 
@@ -15766,6 +15968,45 @@ export function getExtensionContentJs(): string {
           reportStepDebug(sk || 'confirm_modal', 'running', 'Retrying step now...', 'ধাপটি আবার চেষ্টা করা হচ্ছে...', 0);
           runAutoAssistPass(true).catch(() => {});
           reply({ ok: true });
+          return false;
+        }
+
+        if (msg.type === 'EXT_HUNT_DATE_NOW') {
+          if (!appEnabled) {
+            reply({ ok: false, reason: 'powered_off' });
+            return false;
+          }
+          const targetId = String(msg.profileId || '');
+          const isMatchedProfile = !targetId || !activeProfile?.id || activeProfile.id === targetId;
+          if (!isMatchedProfile && !isAppointmentDatePage()) {
+            reply({ ok: false, reason: 'profile_mismatch' });
+            return false;
+          }
+          if (msg.forceBook !== false) {
+            autoAdvanceSteps = true;
+          }
+          const nowMs = Date.now();
+          lastDateHuntStepAt = 0;
+          lastAutoPassAt = 0;
+          const onDate = isAppointmentDatePage();
+          let huntRes = null;
+          if (onDate) {
+            if (!hasUnsolvedCaptcha() && activeDateContinueClickedAt > 0 && nowMs - activeDateContinueClickedAt >= 280) {
+              activeDateContinueClickedAt = 0;
+            }
+            const prof = activeProfile || null;
+            if (prof) {
+              huntRes = huntAndBookAvailableSlot(prof);
+            }
+            setTimeout(() => {
+              if (contextAlive && appEnabled && isAppointmentDatePage()) {
+                runAutoAssistPass(true).catch(() => {});
+              }
+            }, 110);
+          } else {
+            runAutoAssistPass(true).catch(() => {});
+          }
+          reply({ ok: true, onDate, handled: Boolean(huntRes?.handled), date: huntRes?.date || '' });
           return false;
         }
 

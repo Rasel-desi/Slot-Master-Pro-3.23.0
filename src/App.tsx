@@ -240,6 +240,7 @@ import {
   readExtTabWatchdogData,
   reloadExtTab,
   readExtLiveTabStages,
+  requestExtHuntDateNow,
   requestExtLiveDateServerCheck,
   requestExtPollOtpNow,
   restoreExtPaymentSessionAndRetry,
@@ -690,6 +691,7 @@ export default function App() {
   serverSyncRef.current = serverSync;
   const liveTabStagesRef = useRef(liveTabStages);
   liveTabStagesRef.current = liveTabStages;
+  const lastInstantDateNudgeAtRef = useRef<Record<string, number>>({});
   const [liveCaptchaAlert, setLiveCaptchaAlert] = useState<ExtLiveCaptchaAlert | null>(null);
   const [liveSessionLogoutAlert, setLiveSessionLogoutAlert] =
     useState<LiveSessionLogoutAlert | null>(null);
@@ -2142,8 +2144,8 @@ export default function App() {
               latestProfile
             );
             // Only advance to the next webfile AFTER this slot's retry completes cleanly
-            scheduleStep(() => processSlotAt(idx + 1), 320);
-          }, 1350);
+            scheduleStep(() => processSlotAt(idx + 1), 90);
+          }, 520);
         } else {
           scheduleStep(() => {
             setProfiles((prev) =>
@@ -2171,13 +2173,13 @@ export default function App() {
               `PDF #${liveSlot.slotIndex + 1} (${idx + 1}/${slotsToRun.length}) সফলভাবে আপলোড হয়েছে।${idx + 1 < slotsToRun.length ? ' পরবর্তী ওয়েবফাইল শুরু হচ্ছে...' : ''}`,
               latestProfile
             );
-            // Wait a short settle gap before starting the next webfile sequentially
-            scheduleStep(() => processSlotAt(idx + 1), 320);
-          }, 520);
+            // Wait a minimal settle gap before starting the next webfile sequentially
+            scheduleStep(() => processSlotAt(idx + 1), 90);
+          }, 180);
         }
       };
 
-      // Give multi-webfile profiles a brief pre-upload "Confirm to Continue" step before uploading #1
+      // Give multi-webfile profiles a rapid pre-upload "Confirm to Continue" step before uploading #1
       if (hasMultipleWebfiles) {
         scheduleStep(() => {
           const latestProfile = profilesRef.current.find((p) => p.id === profileId) || target;
@@ -2188,9 +2190,9 @@ export default function App() {
             latestProfile
           );
           processSlotAt(0);
-        }, 350);
+        }, 120);
       } else {
-        scheduleStep(() => processSlotAt(0), 220);
+        scheduleStep(() => processSlotAt(0), 80);
       }
     },
     [addLog, clearPdfTimers]
@@ -4152,9 +4154,30 @@ export default function App() {
     [profileStates]
   );
 
+  const isLiveDatePageTab = useCallback((tab: LiveTabStageInfo | null | undefined): boolean => {
+    if (!tab) return false;
+    if (tab.stage === 'slot_check') return true;
+    const rawUrl = String(tab.url || '');
+    return /time-slot|appointment[-_]?date|select[-_]?date|booking[-_]?date|schedule|\bslots?\b/i.test(rawUrl);
+  }, []);
+
+  const triggerInstantDateHunt = useCallback(
+    (profileId?: string, tabId?: number, minGapMs = 450): boolean => {
+      if (!appEnabledRef.current) return false;
+      const key = `${profileId || 'any'}#${tabId || 0}`;
+      const nowMs = Date.now();
+      const prevAt = lastInstantDateNudgeAtRef.current[key] || 0;
+      if (nowMs - prevAt < minGapMs) return false;
+      lastInstantDateNudgeAtRef.current[key] = nowMs;
+      requestExtHuntDateNow(profileId, true);
+      return true;
+    },
+    []
+  );
+
   // Adaptive parallel automation coordinator for all running profiles simultaneously.
-  // Scales polling cadence based on active profile count, cooldown state, and tab visibility
-  // while tracking elapsed wall-clock seconds so per-profile countdowns stay accurate.
+  // Scales polling cadence based on active profile count, cooldown state, tab visibility,
+  // and immediately accelerates when any live IVAC tab reaches an appointment date page.
   useEffect(() => {
     if (!appEnabled || !anyProfileRunning) return;
 
@@ -4163,11 +4186,27 @@ export default function App() {
     let lastTickMs = Date.now();
     let tickActive = false;
 
-    const getAdaptiveDelayMs = (runningCount: number, isHidden: boolean): number => {
+    const getAdaptiveDelayMs = (
+      runningCount: number,
+      isHidden: boolean,
+      hasActiveDatePageTab: boolean
+    ): number => {
+      if (hasActiveDatePageTab) return isHidden ? 900 : 350;
       if (isHidden) return 3000;
       if (runningCount >= 6) return 1500;
       if (runningCount >= 4) return 1250;
       return 1000;
+    };
+
+    const findMatchingDatePageTab = (
+      profileId: string,
+      datePageTabs: LiveTabStageInfo[]
+    ): LiveTabStageInfo | undefined => {
+      if (datePageTabs.length === 0) return undefined;
+      const boundTabId = boundTabsRef.current[profileId]?.tabId;
+      return datePageTabs.find(
+        (t) => t.profileId === profileId || (typeof boundTabId === 'number' && t.tabId === boundTabId)
+      );
     };
 
     const scheduleNext = (delayMs: number) => {
@@ -4184,6 +4223,8 @@ export default function App() {
         const isHidden = typeof document !== 'undefined' && document.hidden;
         const currentProfiles = profilesRef.current;
         const currentStates = profileStatesRef.current;
+        const datePageTabs = liveTabStagesRef.current.filter((t) => isLiveDatePageTab(t));
+        const hasActiveDatePageTab = datePageTabs.length > 0;
 
         let runningCount = 0;
         let hasRunningDemo = false;
@@ -4205,8 +4246,8 @@ export default function App() {
         const cooldownUntil = smartRetryRef.current.cooldownUntil || 0;
         const inActiveCooldown = cooldownUntil > nowMs;
 
-        // Skip the full profile loop during server-block cooldown when no demo sandbox is active
-        if (inActiveCooldown && !hasRunningDemo) {
+        // Skip the full profile loop during server-block cooldown when no demo sandbox or live date page is active
+        if (inActiveCooldown && !hasRunningDemo && !hasActiveDatePageTab) {
           lastTickMs = nowMs;
           const remainingMs = cooldownUntil - nowMs;
           scheduleNext(Math.max(1000, Math.min(5000, remainingMs)));
@@ -4215,7 +4256,9 @@ export default function App() {
 
         const rawElapsedSec = Math.floor((nowMs - lastTickMs) / 1000);
         const stepSec = Math.max(1, Math.min(15, rawElapsedSec || 1));
-        lastTickMs = nowMs;
+        if (rawElapsedSec >= 1) {
+          lastTickMs = nowMs;
+        }
 
         // Hoist shared per-tick allocations outside the per-profile loop
         const todayIso = new Date(nowMs).toISOString().slice(0, 10);
@@ -4246,8 +4289,23 @@ export default function App() {
           if (!prev || prev.status !== 'running') continue;
 
           const isDemoProfile = Boolean(p.isDemo || p.id === DEMO_PROFILE_ID);
-          // Pause real live date-hit cycles automatically while server-block cooldown is active
-          if (!isDemoProfile && inActiveCooldown) continue;
+          const matchingDateTab = !isDemoProfile
+            ? findMatchingDatePageTab(p.id, datePageTabs)
+            : undefined;
+          const isOnDatePage = Boolean(matchingDateTab);
+
+          // Immediately nudge live IVAC tabs already sitting on an appointment date page
+          // so date selection and 'Continue Booking' fire right away without waiting for countdown ticks.
+          if (matchingDateTab && !matchingDateTab.captchaActive) {
+            triggerInstantDateHunt(p.id, matchingDateTab.tabId, 550);
+          }
+
+          // Pause real live date-hit cycles automatically while server-block cooldown is active,
+          // except for tabs already sitting on the appointment date page with a live slot ready.
+          if (!isDemoProfile && inActiveCooldown && !isOnDatePage) continue;
+
+          // On fast sub-second date-page burst ticks, only advance wall-clock countdowns once >= 1s has elapsed
+          if (rawElapsedSec < 1 && !isOnDatePage) continue;
 
           changed = true;
           const safeRetry = Math.max(1, Math.min(60, Number(p.retryIntervalSec) || 2));
@@ -4334,8 +4392,10 @@ export default function App() {
               }
             }
 
-            if (clampedNext > stepSec) {
-              ensureNextStates()[p.id] = {...prev, stage: 'slot', nextInSec: clampedNext - stepSec};
+            if (clampedNext > stepSec || rawElapsedSec < 1) {
+              if (rawElapsedSec >= 1) {
+                ensureNextStates()[p.id] = {...prev, stage: 'slot', nextInSec: clampedNext - stepSec};
+              }
               continue;
             }
 
@@ -4509,7 +4569,16 @@ export default function App() {
           setLogs((prev) => [...newEntries, ...prev].slice(0, 250));
         }
 
-        scheduleNext(getAdaptiveDelayMs(runningCount, isHidden));
+        if (hasActiveDatePageTab) {
+          // Fallback broadcast nudge if a date-page tab isn't yet mapped to a specific running profile ID
+          for (const dt of datePageTabs) {
+            if (!dt.captchaActive && !dt.profileId) {
+              triggerInstantDateHunt(activeProfileRef.current?.id, dt.tabId, 550);
+            }
+          }
+        }
+
+        scheduleNext(getAdaptiveDelayMs(runningCount, isHidden, hasActiveDatePageTab));
       } finally {
         tickActive = false;
       }
@@ -4519,7 +4588,14 @@ export default function App() {
       if (cancelled || typeof document === 'undefined' || document.hidden) return;
       // Flush any countdown updates accumulated in profileStatesRef while the tab was hidden
       setProfileStates({...profileStatesRef.current});
-      if (Date.now() - lastTickMs >= 750) {
+      const activeDateTabs = liveTabStagesRef.current.filter((t) => isLiveDatePageTab(t));
+      for (const dt of activeDateTabs) {
+        if (!dt.captchaActive) {
+          triggerInstantDateHunt(dt.profileId || activeProfileRef.current?.id, dt.tabId, 250);
+        }
+      }
+      const minWakeGap = activeDateTabs.length > 0 ? 250 : 750;
+      if (Date.now() - lastTickMs >= minWakeGap) {
         if (timerId !== null) window.clearTimeout(timerId);
         runTick();
       }
@@ -4528,7 +4604,14 @@ export default function App() {
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', handleVisibilityChange);
     }
-    scheduleNext(getAdaptiveDelayMs(Object.values(profileStatesRef.current).filter((s) => s.status === 'running').length, typeof document !== 'undefined' && document.hidden));
+    const initDatePageActive = liveTabStagesRef.current.some((t) => isLiveDatePageTab(t));
+    scheduleNext(
+      getAdaptiveDelayMs(
+        Object.values(profileStatesRef.current).filter((s) => s.status === 'running').length,
+        typeof document !== 'undefined' && document.hidden,
+        initDatePageActive
+      )
+    );
 
     return () => {
       cancelled = true;
@@ -4537,7 +4620,7 @@ export default function App() {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
     };
-  }, [anyProfileRunning, appEnabled]);
+  }, [anyProfileRunning, appEnabled, isLiveDatePageTab, triggerInstantDateHunt]);
 
   // Encrypted Vault handlers
   const handleCreateVault = async (pass: string): Promise<boolean> => {
@@ -4631,12 +4714,17 @@ export default function App() {
 
   const handleIncomingAndroidOtp = useCallback(
     (evt: AndroidOtpEvent, fromExtStorage = false, pairingCode?: string) => {
+      const liveOtpProfileIds = liveTabStagesRef.current
+        .filter((t) => t.stage === 'otp' && Boolean(t.profileId))
+        .map((t) => t.profileId);
       const routing = evaluateSimOtpRouting(evt, profilesRef.current, {
         signInProfileId: lastSignInProfileIdRef.current,
         pairingCode,
         activeProfile: activeProfileRef.current,
         simFilter: simFilterRef.current,
         strictSimOnly: strictSimOnlyRef.current,
+        liveOtpProfileIds,
+        otpRequestedAtByProfile: otpRequestedAtRef.current,
       });
 
       if (routing.status === 'blocked_mismatch' || routing.status === 'blocked_sim_filter') {
@@ -4886,6 +4974,18 @@ export default function App() {
     });
     void readExtLiveTabStages().then((tabs) => {
       setLiveTabStages(tabs);
+      if (appEnabledRef.current) {
+        for (const tab of tabs) {
+          if (!isLiveDatePageTab(tab) || tab.captchaActive) continue;
+          const targetId = tab.profileId || activeProfileRef.current?.id || '';
+          const isRunningOrActive =
+            (targetId && profileStatesRef.current[targetId]?.status === 'running') ||
+            (targetId && targetId === activeProfileRef.current?.id && !activeProfileRef.current?.isDemo);
+          if (isRunningOrActive) {
+            triggerInstantDateHunt(targetId, tab.tabId, 450);
+          }
+        }
+      }
     });
     void readExtTabWatchdogData().then((wd) => {
       if (wd.config) setTabWatchdogConfig(sanitizeWatchdogConfig(wd.config));
@@ -4980,6 +5080,20 @@ export default function App() {
       },
       onLiveTabStages: (tabs) => {
         setLiveTabStages(tabs);
+        if (appEnabledRef.current) {
+          for (const tab of tabs) {
+            if (!isLiveDatePageTab(tab) || tab.captchaActive) continue;
+            const targetId = tab.profileId || activeProfileRef.current?.id || '';
+            const targetProfile = profilesRef.current.find((p) => p.id === targetId);
+            if (targetProfile?.isDemo || targetProfile?.id === DEMO_PROFILE_ID) continue;
+            const isRunningOrActive =
+              (targetId && profileStatesRef.current[targetId]?.status === 'running') ||
+              (targetId && targetId === activeProfileRef.current?.id);
+            if (isRunningOrActive) {
+              triggerInstantDateHunt(targetId, tab.tabId, 450);
+            }
+          }
+        }
       },
       onTabWatchdogState: (state) => {
         setTabWatchdogState(state);

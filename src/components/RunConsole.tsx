@@ -63,7 +63,12 @@ import {AnimatePresence, motion} from 'motion/react';
 import {COPY} from '../data/i18n';
 import {IVAC_MISSIONS, PAYMENT_PROVIDERS} from '../data/ivacCatalog';
 import {matchProfileFieldsFromApplicant} from '../utils/pdfExtractor';
-import {isChromeExtension, type ExtLiveCaptchaAlert} from '../utils/extRuntime';
+import {
+  isChromeExtension,
+  requestExtHuntDateNow,
+  retryExtCurrentStep,
+  type ExtLiveCaptchaAlert,
+} from '../utils/extRuntime';
 import {AgencyFinanceDashboard} from './AgencyFinanceDashboard';
 import {AgencyOperatorSwitcher} from './AgencyOperatorSwitcher';
 import {BookingHistoryCard, printBookingReceiptIframe} from './BookingHistoryCard';
@@ -1993,16 +1998,62 @@ export function RunConsole({
                             </span>
                           )}
                         </div>
-                        {onFocusLiveTab && (
-                          <button
-                            type="button"
-                            onClick={() => onFocusLiveTab(tab.tabId)}
-                            className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-2 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 cursor-pointer shrink-0"
-                          >
-                            <ExternalLink className="h-3 w-3" />
-                            <span>{lang === 'en' ? 'Focus' : 'ট্যাব দেখুন'}</span>
-                          </button>
-                        )}
+                        <div className="flex items-center gap-1 shrink-0">
+                          {tab.stage === 'slot_check' && (
+                            <button
+                              type="button"
+                              onClick={() => requestExtHuntDateNow(tab.profileId, true)}
+                              title={
+                                lang === 'en'
+                                  ? 'Hunt date & click Continue Booking now'
+                                  : 'এখনই ডেট সিলেক্ট ও Continue Booking করুন'
+                              }
+                              className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2 py-0.5 text-[10px] font-bold text-white cursor-pointer shrink-0"
+                            >
+                              <Zap className="h-3 w-3" />
+                              <span>{lang === 'en' ? 'Book' : 'বুক'}</span>
+                            </button>
+                          )}
+                          {(tab.stage === 'notice' || tab.stage === 'pdf_upload') && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                retryExtCurrentStep(
+                                  tab.stage === 'pdf_upload' ? 'pdf_upload' : 'confirm_modal'
+                                )
+                              }
+                              title={
+                                lang === 'en'
+                                  ? 'Retry Confirm / PDF step now'
+                                  : 'Confirm / PDF ধাপটি আবার চেষ্টা করুন'
+                              }
+                              className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/15 hover:bg-amber-500/25 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:text-amber-300 cursor-pointer shrink-0"
+                            >
+                              <RefreshCw className="h-2.5 w-2.5" />
+                              <span>{lang === 'en' ? 'Retry' : 'রিট্রাই'}</span>
+                            </button>
+                          )}
+                          {onReloadLiveTab && isErr && (
+                            <button
+                              type="button"
+                              onClick={() => onReloadLiveTab(tab.tabId)}
+                              title={lang === 'en' ? 'Reload tab' : 'ট্যাব রিলোড করুন'}
+                              className="inline-flex items-center justify-center rounded-md border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-bold text-rose-700 dark:text-rose-300 cursor-pointer shrink-0"
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                            </button>
+                          )}
+                          {onFocusLiveTab && (
+                            <button
+                              type="button"
+                              onClick={() => onFocusLiveTab(tab.tabId)}
+                              className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-2 py-0.5 text-[10px] font-bold text-sky-700 dark:text-sky-300 cursor-pointer shrink-0"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                              <span>{lang === 'en' ? 'Focus' : 'ট্যাব দেখুন'}</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <div className="flex items-center gap-1">
@@ -2048,10 +2099,14 @@ export function RunConsole({
             profileStates={profileStates}
             selectedProfileIds={selectedProfileIds}
             boundTabs={boundTabs}
+            liveTabStages={liveTabStages}
             inCooldown={inCooldown}
             onSelectProfile={onSelectProfile}
             onToggleSelectProfile={onToggleSelectProfile}
             onLaunchProfileTab={onLaunchProfileTab}
+            onFocusLiveTab={onFocusLiveTab}
+            onReloadLiveTab={onReloadLiveTab}
+            onResendProfileOtp={onResendProfileOtp}
             onHitProfileSignIn={onHitProfileSignIn}
             onUpdateProfileOtp={onUpdateProfileOtp}
             onStartProfile={onStartProfile}

@@ -132,6 +132,16 @@ export function isDirectFolderUpdateSupported(): boolean {
   return typeof (window as unknown as {showDirectoryPicker?: unknown}).showDirectoryPicker === 'function';
 }
 
+export function isExtensionSidePanel(): boolean {
+  if (!isChromeExtension() || typeof window === 'undefined') return false;
+  try {
+    const mode = new URLSearchParams(window.location.search).get('mode') || '';
+    return mode === 'sidepanel';
+  } catch {
+    return false;
+  }
+}
+
 export function isNarrowExtensionPopup(): boolean {
   if (!isChromeExtension() || typeof window === 'undefined') return false;
   try {
@@ -146,8 +156,8 @@ export function needsFullTabForFolderPicker(): boolean {
   if (!isChromeExtension() || typeof window === 'undefined') return false;
   try {
     const mode = new URLSearchParams(window.location.search).get('mode') || '';
-    // Chrome MV3 Side Panel & Toolbar Popup both restrict/dismiss showDirectoryPicker & requestPermission
-    return mode !== 'tab' && mode !== 'window';
+    // Only the narrow toolbar popup auto-closes on dialogs; keep Side Panel in-place!
+    return mode !== 'sidepanel' && mode !== 'tab' && mode !== 'window';
   } catch {
     return true;
   }

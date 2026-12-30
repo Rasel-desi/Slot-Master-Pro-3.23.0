@@ -1203,6 +1203,15 @@ export function requestExtLiveDateServerCheck(): void {
   sendExtMessage({type: 'CHECK_LIVE_DATE_SERVER'});
 }
 
+export function requestExtHuntDateNow(profileId?: string, forceBook = true): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  sendExtMessage({
+    type: 'HUNT_DATE_NOW',
+    profileId: profileId || '',
+    forceBook: Boolean(forceBook),
+  });
+}
+
 export type LiveDebugStepKey =
   | 'signin_otp'
   | 'confirm_modal'

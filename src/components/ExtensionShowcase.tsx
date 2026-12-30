@@ -44,6 +44,7 @@ import {
   getActiveUpdateOrigin,
   hasRememberedDirPermission,
   isDirectFolderUpdateSupported,
+  isExtensionSidePanel,
   isNarrowExtensionPopup,
   loadRememberedExtensionDir,
   needsFullTabForFolderPicker,
@@ -167,9 +168,22 @@ export function ExtensionShowcase({
         const permInfo = forceRepick
           ? {saved: false, granted: false, folderName: ''}
           : await hasRememberedDirPermission();
+        const inSidePanel = isExtensionSidePanel();
+        if (inSidePanel && !permInfo.saved && !forceRepick) {
+          await requestExtSyncLiveRulesAsync(getActiveUpdateOrigin());
+          setUpdateMessage({
+            kind: 'success',
+            text:
+              lang === 'en'
+                ? 'Updated live automation rules right inside the sidebar extension — no separate tab opened and no folder saved.'
+                : 'কোনো আলাদা ট্যাব বা ফোল্ডার সেভ ছাড়াই সাইডবার এক্সটেনশনের ভেতরেই লাইভ আপডেট/রুলস সিঙ্ক সম্পন্ন হয়েছে।',
+          });
+          return;
+        }
         const mustOpenTab =
-          (isNarrowExtensionPopup() && !permInfo.granted) ||
-          (needsFullTabForFolderPicker() && !permInfo.saved);
+          !inSidePanel &&
+          ((isNarrowExtensionPopup() && !permInfo.granted) ||
+            (needsFullTabForFolderPicker() && !permInfo.saved));
         if (mustOpenTab && openExtensionUpdaterTab()) {
           setUpdateMessage({
             kind: 'info',
@@ -236,14 +250,25 @@ export function ExtensionShowcase({
       }
     } catch (err) {
       const errName = err instanceof DOMException ? err.name : '';
-      if ((errName === 'SecurityError' || errName === 'NotAllowedError') && inExtension && needsFullTabForFolderPicker()) {
-        if (openExtensionUpdaterTab()) {
+      if ((errName === 'SecurityError' || errName === 'NotAllowedError') && inExtension) {
+        if (isExtensionSidePanel()) {
+          await requestExtSyncLiveRulesAsync(getActiveUpdateOrigin());
           setUpdateMessage({
             kind: 'info',
             text:
               lang === 'en'
-                ? 'Chrome Side Panel blocked folder selection — opened full updater tab automatically.'
-                : 'Chrome Side Panel-এ ফোল্ডার বাছাই ব্লক ছিল — নতুন ট্যাবে আপডেটার খোলা হয়েছে।',
+                ? 'Live rules updated inside the sidebar without opening another tab.'
+                : 'অন্য কোনো ট্যাব না খুলেই সাইডবারে লাইভ রুলস আপডেট হয়েছে।',
+          });
+          return;
+        }
+        if (needsFullTabForFolderPicker() && openExtensionUpdaterTab()) {
+          setUpdateMessage({
+            kind: 'info',
+            text:
+              lang === 'en'
+                ? 'Chrome popup blocked folder selection — opened full updater tab automatically.'
+                : 'Chrome পপআপে ফোল্ডার বাছাই ব্লক ছিল — নতুন ট্যাবে আপডেটার খোলা হয়েছে।',
           });
           return;
         }

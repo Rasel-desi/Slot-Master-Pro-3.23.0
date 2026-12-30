@@ -20,6 +20,7 @@ import {
   getActiveUpdateOrigin,
   hasRememberedDirPermission,
   isDirectFolderUpdateSupported,
+  isExtensionSidePanel,
   isNarrowExtensionPopup,
   loadRememberedExtensionDir,
   needsFullTabForFolderPicker,
@@ -219,15 +220,33 @@ export function ExtensionQuickUpdaterModal({
       }
 
       // Stage 2 (New compiled UI/Engine build available):
-      // In Toolbar Popup (closes on any Chrome dialog) or when Side Panel has never linked a folder yet, hand off to full updater tab.
-      // When a folder is ALREADY linked, attempt 1-click in-place update directly right inside the extension first!
+      // Stay strictly inside the Side Panel extension (never open a separate extension tab elsewhere!).
+      // Only hand off from the tiny auto-closing Toolbar Popup when no folder permission exists yet.
       if (inExtension) {
         const permInfo = forceRepick
           ? {saved: false, granted: false, folderName: ''}
           : await hasRememberedDirPermission();
+        const inSidePanel = isExtensionSidePanel();
+        if (inSidePanel && !permInfo.saved && !forceRepick) {
+          const liveSync = await requestExtSyncLiveRulesAsync(getActiveUpdateOrigin());
+          setStatusMsg({
+            kind: 'success',
+            text:
+              lang === 'en'
+                ? `Updated live automation rules directly inside the sidebar extension${liveSync.ok ? '' : ' (local cache)'} — no separate tab opened and no folder saved. For a full Chrome binary rebuild, use "Change Link" once to bind your existing unpacked folder.`
+                : `কোনো আলাদা ট্যাব বা ফোল্ডার সেভ ছাড়াই সাইডবার এক্সটেনশনের ভেতরেই লাইভ আপডেট/রুলস সিঙ্ক হয়ে গেছে${liveSync.ok ? '' : ''}। শুধু সম্পূর্ণ নতুন UI বিল্ড বসাতে চাইলে ১ বার "লিংক বদলান" থেকে পুরোনো এক্সটেনশন ফোল্ডার দেখিয়ে দিন।`,
+          });
+          onLog?.(
+            'success',
+            'Synced live update directly inside the sidebar extension (no new tab or folder).',
+            'কোনো নতুন ট্যাব বা ফোল্ডার ছাড়াই সাইডবার এক্সটেনশনেই লাইভ আপডেট সম্পন্ন হয়েছে।'
+          );
+          return;
+        }
         const mustOpenTab =
-          (isNarrowExtensionPopup() && !permInfo.granted) ||
-          (needsFullTabForFolderPicker() && !permInfo.saved);
+          !inSidePanel &&
+          ((isNarrowExtensionPopup() && !permInfo.granted) ||
+            (needsFullTabForFolderPicker() && !permInfo.saved));
         if (mustOpenTab && openExtensionUpdaterTab()) {
           setStatusMsg({
             kind: 'info',
@@ -291,14 +310,25 @@ export function ExtensionQuickUpdaterModal({
       }
     } catch (err) {
       const errName = err instanceof DOMException ? err.name : '';
-      if ((errName === 'SecurityError' || errName === 'NotAllowedError') && inExtension && needsFullTabForFolderPicker()) {
-        if (openExtensionUpdaterTab()) {
+      if ((errName === 'SecurityError' || errName === 'NotAllowedError') && inExtension) {
+        if (isExtensionSidePanel()) {
+          await requestExtSyncLiveRulesAsync(getActiveUpdateOrigin());
           setStatusMsg({
             kind: 'info',
             text:
               lang === 'en'
-                ? 'Chrome Side Panel blocked the folder picker — opened full updater tab automatically. Click Update there.'
-                : 'Chrome Side Panel-এ ফোল্ডার বাছাই ব্লক ছিল — নতুন ট্যাবে আপডেটার খোলা হয়েছে। ওই ট্যাবে আপডেট চাপুন।',
+                ? 'Live rules updated inside the sidebar without opening another tab. Chrome blocked folder access in the sidebar for replacing compiled files — click Reload (↻) in chrome://extensions only when replacing the full build.'
+                : 'অন্য কোনো ট্যাব বা ফোল্ডার না খুলেই সাইডবারে লাইভ রুলস আপডেট হয়েছে। Chrome সাইডবার থেকে সরাসরি ফাইল রাইট ব্লক করে রেখেছে বলে নতুন ট্যাব খোলা হয়নি।',
+          });
+          return;
+        }
+        if (needsFullTabForFolderPicker() && openExtensionUpdaterTab()) {
+          setStatusMsg({
+            kind: 'info',
+            text:
+              lang === 'en'
+                ? 'Chrome popup blocked the folder picker — opened full updater tab automatically. Click Update there.'
+                : 'Chrome পপআপে ফোল্ডার বাছাই ব্লক ছিল — নতুন ট্যাবে আপডেটার খোলা হয়েছে। ওই ট্যাবে আপডেট চাপুন।',
           });
           return;
         }

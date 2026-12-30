@@ -48,10 +48,40 @@ export function evaluateSimOtpRouting(
     activeProfile?: ProfileSettings | null;
     simFilter?: string | null;
     strictSimOnly?: boolean;
+    liveOtpProfileIds?: string[];
+    otpRequestedAtByProfile?: Record<string, number>;
   } = {}
 ): OtpRoutingDecision {
   const simDigits = extractLast10Digits(evt.simPhone);
   const hasSimDigits = simDigits.length >= 10;
+  const liveOtpSet = new Set((opts.liveOtpProfileIds || []).filter(Boolean));
+  const requestedMap = opts.otpRequestedAtByProfile || {};
+  const normalizedCode = (opts.pairingCode || '').trim().toUpperCase();
+
+  const pickBestProfile = (candidates: ProfileSettings[]): ProfileSettings | undefined => {
+    if (candidates.length === 0) return undefined;
+    if (candidates.length === 1) return candidates[0];
+    return [...candidates].sort((a, b) => {
+      const aLive = liveOtpSet.has(a.id) ? 1 : 0;
+      const bLive = liveOtpSet.has(b.id) ? 1 : 0;
+      if (aLive !== bLive) return bLive - aLive;
+      const aReq = Number(requestedMap[a.id]) || 0;
+      const bReq = Number(requestedMap[b.id]) || 0;
+      if (aReq !== bReq) return bReq - aReq;
+      const aSign = a.id === opts.signInProfileId ? 1 : 0;
+      const bSign = b.id === opts.signInProfileId ? 1 : 0;
+      if (aSign !== bSign) return bSign - aSign;
+      const aPair =
+        normalizedCode && (a.androidPairingCode || '').trim().toUpperCase() === normalizedCode
+          ? 1
+          : 0;
+      const bPair =
+        normalizedCode && (b.androidPairingCode || '').trim().toUpperCase() === normalizedCode
+          ? 1
+          : 0;
+      return bPair - aPair;
+    })[0];
+  };
 
   // 1) Optional operator SIM routing filter (comma/space-separated phone numbers or last digits)
   const rawFilter = String(opts.simFilter || '').trim();
@@ -85,33 +115,41 @@ export function evaluateSimOtpRouting(
     }
   }
 
-  // 2) Exact SIM match across profiles (checks both simPhone and primary phone)
-  const simTarget = hasSimDigits
-    ? profiles.find((p) => {
+  // 2) Exact SIM match across profiles (checks both simPhone and primary phone).
+  // When multiple profiles share a SIM, prefer the one currently waiting on a live OTP tab.
+  const simMatches = hasSimDigits
+    ? profiles.filter((p) => {
         const pSim = extractLast10Digits(p.simPhone || '');
         const pPhone = extractLast10Digits(p.phone || p.extractedApplicant?.mobileNo || '');
         return (pSim.length >= 10 && pSim === simDigits) || (pPhone.length >= 10 && pPhone === simDigits);
       })
-    : undefined;
+    : [];
+  const simTarget = pickBestProfile(simMatches);
 
   if (simTarget) {
+    const disambiguated = simMatches.length > 1;
     return {
       status: 'matched',
       targetProfile: simTarget,
-      reasonEn: `Matched OTP ${evt.otpCode} by SIM (${evt.simPhone}) to ${simTarget.label}.`,
-      reasonBn: `SIM নম্বর (${evt.simPhone}) মিলিয়ে OTP ${evt.otpCode} → ${simTarget.label}-এ পাঠানো হয়েছে।`,
+      reasonEn: disambiguated
+        ? `Matched OTP ${evt.otpCode} by SIM (${evt.simPhone}) to live waiting tab ${simTarget.label}.`
+        : `Matched OTP ${evt.otpCode} by SIM (${evt.simPhone}) to ${simTarget.label}.`,
+      reasonBn: disambiguated
+        ? `একই SIM (${evt.simPhone}) থাকায় OTP স্ক্রিনে অপেক্ষমাণ ${simTarget.label}-এ OTP ${evt.otpCode} পাঠানো হয়েছে।`
+        : `SIM নম্বর (${evt.simPhone}) মিলিয়ে OTP ${evt.otpCode} → ${simTarget.label}-এ পাঠানো হয়েছে।`,
     };
   }
 
-  // 3) Fallback order: recent sign-in profile -> pairing code -> active profile
-  const normalizedCode = (opts.pairingCode || '').trim().toUpperCase();
+  // 3) Fallback order: live OTP tab currently waiting -> recent sign-in profile -> pairing code -> active profile
+  const liveOtpCandidates = profiles.filter((p) => liveOtpSet.has(p.id));
+  const liveOtpTarget = pickBestProfile(liveOtpCandidates);
   const signInTarget = opts.signInProfileId
     ? profiles.find((p) => p.id === opts.signInProfileId)
     : undefined;
   const pairingTarget = normalizedCode
     ? profiles.find((p) => (p.androidPairingCode || '').trim().toUpperCase() === normalizedCode)
     : undefined;
-  const candidateProfile = signInTarget || pairingTarget || opts.activeProfile || null;
+  const candidateProfile = liveOtpTarget || signInTarget || pairingTarget || opts.activeProfile || null;
 
   // Strict primary-SIM guard: block when incoming SMS reports a known different SIM
   const expectedDigits = getProfilePrimarySimDigits(candidateProfile);

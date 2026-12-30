@@ -1,21 +1,37 @@
 import {
-  CheckCircle2,
   CheckSquare,
   CreditCard,
   Download,
   ExternalLink,
+  FileSpreadsheet,
   LogIn,
   Pause,
   Pencil,
   Play,
+  RefreshCw,
+  RotateCw,
   Send,
   Square,
   Square as UncheckedSquare,
   User,
+  Zap,
 } from 'lucide-react';
 import {useMemo, useState} from 'react';
-import type {AutomationStage, Language, ProfileSettings, RoundRobinState} from '../types';
-import {isChromeExtension} from '../utils/extRuntime';
+import {IVAC_MISSIONS} from '../data/ivacCatalog';
+import type {
+  AutomationStage,
+  Language,
+  LiveIvacTabStage,
+  LiveTabStageInfo,
+  ProfileSettings,
+  RoundRobinState,
+} from '../types';
+import {
+  isChromeExtension,
+  requestExtHuntDateNow,
+  retryExtCurrentStep,
+} from '../utils/extRuntime';
+import {detectFrozenLiveTabs} from '../utils/tabHealth';
 
 interface ProfileStatusMatrixProps {
   lang: Language;
@@ -24,10 +40,14 @@ interface ProfileStatusMatrixProps {
   profileStates: Record<string, RoundRobinState>;
   selectedProfileIds: string[];
   boundTabs: Record<string, {tabId: number; url: string; active: boolean}>;
+  liveTabStages?: LiveTabStageInfo[];
   inCooldown: boolean;
   onSelectProfile: (id: string) => void;
   onToggleSelectProfile: (id: string) => void;
   onLaunchProfileTab: (profile: ProfileSettings) => void;
+  onFocusLiveTab?: (tabId: number) => void;
+  onReloadLiveTab?: (tabId: number) => void;
+  onResendProfileOtp?: (profileId: string) => void;
   onHitProfileSignIn: (profileId: string) => void;
   onUpdateProfileOtp: (profileId: string, otpCode: string, pushToLive?: boolean) => void;
   onStartProfile: (profileId: string) => void;
@@ -60,6 +80,39 @@ const STAGE_LABEL_BN: Record<AutomationStage, string> = {
   confirmed: 'কনফার্ম',
 };
 
+const LIVE_TAB_STAGE_EN: Record<LiveIvacTabStage, string> = {
+  signin: 'Sign-In',
+  otp: 'OTP Screen',
+  notice: 'Confirm Modal',
+  landing: 'Landing',
+  pdf_upload: 'PDF Upload',
+  form_fill: 'Form Fill',
+  captcha: 'Captcha!',
+  slot_check: 'Date Page',
+  payment: 'Payment',
+  error_recovery: 'Tab Error',
+};
+
+const LIVE_TAB_STAGE_BN: Record<LiveIvacTabStage, string> = {
+  signin: 'সাইন-ইন',
+  otp: 'OTP স্ক্রিন',
+  notice: 'কনফার্ম মডাল',
+  landing: 'ল্যান্ডিং',
+  pdf_upload: 'PDF আপলোড',
+  form_fill: 'ফর্ম পূরণ',
+  captcha: 'ক্যাপচা!',
+  slot_check: 'ডেট পেজ',
+  payment: 'পেমেন্ট',
+  error_recovery: 'ট্যাব ত্রুটি',
+};
+
+function escapeCsvCell(value: unknown): string {
+  const raw = String(value ?? '');
+  // Guard against spreadsheet formula injection while keeping normal numbers/dates intact
+  const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return `"${neutralized.replace(/"/g, '""')}"`;
+}
+
 export function ProfileStatusMatrix({
   lang,
   profiles,
@@ -67,10 +120,14 @@ export function ProfileStatusMatrix({
   profileStates,
   selectedProfileIds,
   boundTabs,
+  liveTabStages = [],
   inCooldown,
   onSelectProfile,
   onToggleSelectProfile,
   onLaunchProfileTab,
+  onFocusLiveTab,
+  onReloadLiveTab,
+  onResendProfileOtp,
   onHitProfileSignIn,
   onUpdateProfileOtp,
   onStartProfile,
@@ -80,8 +137,61 @@ export function ProfileStatusMatrix({
   onDownloadSlip,
   onEditProfile,
 }: ProfileStatusMatrixProps) {
-  const [statusFilter, setStatusFilter] = useState<'all' | 'running' | 'slot' | 'confirmed'>('all');
+  const [statusFilter, setStatusFilter] = useState<
+    'all' | 'attention' | 'running' | 'slot' | 'confirmed'
+  >('all');
+  const [exportedFlash, setExportedFlash] = useState(false);
   const inExt = isChromeExtension();
+
+  const liveTabByProfileId = useMemo(() => {
+    const map: Record<string, LiveTabStageInfo> = {};
+    for (const tab of liveTabStages) {
+      if (tab.profileId && !map[tab.profileId]) {
+        map[tab.profileId] = tab;
+      }
+    }
+    return map;
+  }, [liveTabStages]);
+
+  const liveTabByTabId = useMemo(() => {
+    const map: Record<number, LiveTabStageInfo> = {};
+    for (const tab of liveTabStages) {
+      map[tab.tabId] = tab;
+    }
+    return map;
+  }, [liveTabStages]);
+
+  const frozenInfo = useMemo(
+    () => detectFrozenLiveTabs(liveTabStages, Date.now()),
+    [liveTabStages]
+  );
+
+  const getProfileLiveTab = (p: ProfileSettings): LiveTabStageInfo | undefined => {
+    const bound = boundTabs[p.id];
+    if (bound && liveTabByTabId[bound.tabId]) return liveTabByTabId[bound.tabId];
+    return liveTabByProfileId[p.id];
+  };
+
+  const isNeedsAttention = (p: ProfileSettings): boolean => {
+    const tab = getProfileLiveTab(p);
+    if (!tab) return false;
+    const isFrozen = Boolean(frozenInfo.byTabId[tab.tabId]?.isFrozen);
+    return (
+      isFrozen ||
+      Boolean(tab.captchaActive) ||
+      tab.stage === 'captcha' ||
+      tab.stage === 'error_recovery' ||
+      tab.stage === 'notice' ||
+      tab.stage === 'pdf_upload' ||
+      tab.stage === 'otp' ||
+      tab.stage === 'slot_check'
+    );
+  };
+
+  const attentionCount = useMemo(
+    () => profiles.filter((p) => isNeedsAttention(p)).length,
+    [profiles, boundTabs, liveTabByProfileId, liveTabByTabId, frozenInfo]
+  );
 
   const filtered = useMemo(() => {
     return profiles.filter((p) => {
@@ -89,21 +199,89 @@ export function ProfileStatusMatrix({
       const isPaid =
         st?.status === 'completed' || st?.stage === 'confirmed' || Boolean(p.lastConfirmed);
       const hasSlot = !isPaid && (Boolean(st?.foundDate) || st?.stage === 'payment');
+      if (statusFilter === 'attention') return isNeedsAttention(p);
       if (statusFilter === 'running') return st?.status === 'running';
       if (statusFilter === 'slot') return hasSlot;
       if (statusFilter === 'confirmed') return isPaid;
       return true;
     });
-  }, [profiles, profileStates, statusFilter]);
+  }, [profiles, profileStates, statusFilter, boundTabs, liveTabByProfileId, liveTabByTabId, frozenInfo]);
+
+  const handleExportCsv = () => {
+    const headers = [
+      'Profile',
+      'Applicant',
+      'Phone',
+      'Mission',
+      'Center',
+      'Runner Status',
+      'Stage',
+      'Live Tab Stage',
+      'Tab ID',
+      'Hits',
+      'Target / Found Date',
+      'Payment Status',
+      'Payment Ref',
+      'PDFs Configured',
+    ];
+    const rows = profiles.map((p) => {
+      const st = profileStates[p.id];
+      const bound = boundTabs[p.id];
+      const liveTab = getProfileLiveTab(p);
+      const mission = IVAC_MISSIONS.find((m) => m.id === p.missionId);
+      const center = mission?.centers.find((c) => c.id === p.centerId);
+      const isPaid =
+        st?.status === 'completed' || st?.stage === 'confirmed' || Boolean(p.lastConfirmed);
+      const pdfCount = (p.webfiles || []).filter((w) => Boolean(w.fileId)).length;
+      return [
+        p.label,
+        p.applicantName || p.extractedApplicant?.fullName || '',
+        p.phone || p.extractedApplicant?.mobileNo || '',
+        mission?.nameEn || p.missionId,
+        center?.nameEn || p.centerId,
+        st?.status || 'idle',
+        st?.stage || 'idle',
+        liveTab ? LIVE_TAB_STAGE_EN[liveTab.stage] : '',
+        liveTab?.tabId ?? bound?.tabId ?? '',
+        st?.attempts || 0,
+        st?.foundDate || st?.currentDate || p.preferredDates[0] || '',
+        isPaid ? 'Confirmed' : st?.foundDate ? 'Slot Found' : 'Pending',
+        p.lastConfirmed?.refId || '',
+        pdfCount,
+      ];
+    });
+    const csvContent =
+      '\uFEFF' +
+      [headers.map(escapeCsvCell).join(','), ...rows.map((r) => r.map(escapeCsvCell).join(','))].join(
+        '\r\n'
+      );
+    const blob = new Blob([csvContent], {type: 'text/csv;charset=utf-8;'});
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+    anchor.download = `slot-master-status-${stamp}.csv`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setExportedFlash(true);
+    window.setTimeout(() => setExportedFlash(false), 1800);
+  };
 
   return (
     <div className="space-y-2.5">
       {/* Compact Filter Strip */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-900 p-0.5 border border-slate-200 dark:border-slate-800">
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-900 p-0.5 border border-slate-200 dark:border-slate-800">
           {(
             [
               {id: 'all', en: `All (${profiles.length})`, bn: `সব (${profiles.length})`},
+              {
+                id: 'attention',
+                en: `Action (${attentionCount})`,
+                bn: `অ্যাকশন (${attentionCount})`,
+              },
               {id: 'running', en: 'Running', bn: 'চলমান'},
               {id: 'slot', en: 'Slot Found', bn: 'স্লট পাওয়া'},
               {id: 'confirmed', en: 'Confirmed', bn: 'কনফার্ম'},
@@ -115,7 +293,11 @@ export function ProfileStatusMatrix({
               onClick={() => setStatusFilter(item.id)}
               className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                 statusFilter === item.id
-                  ? 'bg-white dark:bg-[#132238] text-slate-900 dark:text-slate-100 shadow-xs'
+                  ? item.id === 'attention' && attentionCount > 0
+                    ? 'bg-amber-500 text-slate-950 shadow-xs'
+                    : 'bg-white dark:bg-[#132238] text-slate-900 dark:text-slate-100 shadow-xs'
+                  : item.id === 'attention' && attentionCount > 0
+                  ? 'text-amber-700 dark:text-amber-300 hover:bg-amber-500/15'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
@@ -124,10 +306,33 @@ export function ProfileStatusMatrix({
           ))}
         </div>
 
-        <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-          {lang === 'en'
-            ? `${Object.keys(boundTabs).length} live bound tab(s) · 1-click launch per profile`
-            : `${Object.keys(boundTabs).length}টি লাইভ ট্যাব যুক্ত · প্রতি প্রোফাইলে ১-ক্লিক ট্যাব`}
+        <div className="flex items-center gap-2">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            {lang === 'en'
+              ? `${Object.keys(boundTabs).length} bound · ${liveTabStages.length} live`
+              : `${Object.keys(boundTabs).length} যুক্ত · ${liveTabStages.length} লাইভ`}
+          </div>
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            title={
+              lang === 'en'
+                ? 'Export live status report as CSV'
+                : 'লাইভ স্ট্যাটাস রিপোর্ট CSV ডাউনলোড করুন'
+            }
+            className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1827] hover:bg-slate-50 dark:hover:bg-slate-800 px-2 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer whitespace-nowrap transition-colors"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span>
+              {exportedFlash
+                ? lang === 'en'
+                  ? 'Exported'
+                  : 'ডাউনলোড হয়েছে'
+                : lang === 'en'
+                ? 'CSV'
+                : 'CSV'}
+            </span>
+          </button>
         </div>
       </div>
 
@@ -168,6 +373,14 @@ export function ProfileStatusMatrix({
                   (Boolean(p.lastConfirmed) && pStatus === 'idle' && pStage === 'idle');
                 const isSlotReady = !isPaid && (Boolean(st?.foundDate) || pStage === 'payment');
                 const boundTab = boundTabs[p.id];
+                const liveTab = getProfileLiveTab(p);
+                const activeTabId = liveTab?.tabId ?? boundTab?.tabId;
+                const isFrozen = liveTab ? Boolean(frozenInfo.byTabId[liveTab.tabId]?.isFrozen) : false;
+                const isTabCaptcha = Boolean(liveTab?.captchaActive || liveTab?.stage === 'captcha');
+                const isTabDatePage = liveTab?.stage === 'slot_check';
+                const isTabConfirmOrPdf = liveTab?.stage === 'notice' || liveTab?.stage === 'pdf_upload';
+                const isTabOtp = liveTab?.stage === 'otp';
+                const isTabError = liveTab?.stage === 'error_recovery';
                 const applicantName =
                   p.applicantName?.trim() || p.extractedApplicant?.fullName?.trim() || p.label;
                 const photoUrl =
@@ -179,6 +392,8 @@ export function ProfileStatusMatrix({
                   ? 'text-emerald-700 dark:text-emerald-400'
                   : isSlotReady
                   ? 'text-amber-700 dark:text-amber-300'
+                  : isTabCaptcha || isTabError || isFrozen
+                  ? 'text-rose-700 dark:text-rose-300'
                   : pStatus === 'running'
                   ? inCooldown
                     ? 'text-amber-600 dark:text-amber-400'
@@ -187,6 +402,15 @@ export function ProfileStatusMatrix({
                   ? 'text-amber-600 dark:text-amber-400'
                   : 'text-slate-500 dark:text-slate-400';
 
+                const liveTabToneClass =
+                  isTabCaptcha || isTabError || isFrozen
+                    ? 'text-rose-700 dark:text-rose-300 font-semibold'
+                    : isTabDatePage
+                    ? 'text-emerald-700 dark:text-emerald-300 font-semibold'
+                    : isTabConfirmOrPdf || isTabOtp
+                    ? 'text-amber-700 dark:text-amber-300 font-semibold'
+                    : 'text-slate-500 dark:text-slate-400';
+
                 return (
                   <tr
                     key={p.id}
@@ -194,6 +418,8 @@ export function ProfileStatusMatrix({
                     className={`transition-colors cursor-pointer ${
                       isSlotReady
                         ? 'bg-amber-50/60 dark:bg-amber-950/20 hover:bg-amber-50 dark:hover:bg-amber-950/30'
+                        : isTabCaptcha || isTabError || isFrozen
+                        ? 'bg-rose-50/50 dark:bg-rose-950/15 hover:bg-rose-50 dark:hover:bg-rose-950/25'
                         : isActive
                         ? 'bg-emerald-50/45 dark:bg-emerald-950/20 hover:bg-emerald-50/70 dark:hover:bg-emerald-950/30'
                         : 'hover:bg-slate-50 dark:hover:bg-[#0E1A2C]'
@@ -272,8 +498,18 @@ export function ProfileStatusMatrix({
                                 : ''
                             }`}
                       </div>
-                      <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                        {boundTab
+                      <div className={`text-[11px] font-mono ${liveTabToneClass}`}>
+                        {liveTab
+                          ? `Tab #${liveTab.tabId} · ${
+                              isFrozen
+                                ? lang === 'en'
+                                  ? 'Frozen'
+                                  : 'আটকে আছে'
+                                : lang === 'en'
+                                ? LIVE_TAB_STAGE_EN[liveTab.stage]
+                                : LIVE_TAB_STAGE_BN[liveTab.stage]
+                            }`
+                          : boundTab
                           ? lang === 'en'
                             ? `Tab #${boundTab.tabId} bound`
                             : `ট্যাব #${boundTab.tabId} যুক্ত`
@@ -334,22 +570,83 @@ export function ProfileStatusMatrix({
                       onClick={(e) => e.stopPropagation()}
                     >
                       <div className="inline-flex items-center justify-end gap-1.5">
-                        {/* Per-profile Live Tab Launcher */}
+                        {/* Context-aware 1-click recovery for live IVAC tabs */}
+                        {inExt && isTabDatePage && (
+                          <button
+                            type="button"
+                            onClick={() => requestExtHuntDateNow(p.id, true)}
+                            title={
+                              lang === 'en'
+                                ? 'Hunt date & click Continue Booking now'
+                                : 'এখনই ডেট সিলেক্ট ও Continue Booking ক্লিক করুন'
+                            }
+                            className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 px-2 py-1 text-[11px] font-bold text-white cursor-pointer"
+                          >
+                            <Zap className="h-3 w-3 shrink-0" />
+                            <span>{lang === 'en' ? 'Book' : 'বুক'}</span>
+                          </button>
+                        )}
+                        {inExt && isTabConfirmOrPdf && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              retryExtCurrentStep(
+                                liveTab?.stage === 'pdf_upload' ? 'pdf_upload' : 'confirm_modal'
+                              )
+                            }
+                            title={
+                              lang === 'en'
+                                ? 'Retry Confirm / PDF upload step now'
+                                : 'Confirm / PDF আপলোড ধাপটি আবার চেষ্টা করুন'
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/15 hover:bg-amber-500/25 px-2 py-1 text-[11px] font-bold text-amber-700 dark:text-amber-300 cursor-pointer"
+                          >
+                            <RotateCw className="h-3 w-3 shrink-0" />
+                            <span>{lang === 'en' ? 'Retry' : 'রিট্রাই'}</span>
+                          </button>
+                        )}
+                        {isTabOtp && onResendProfileOtp && (
+                          <button
+                            type="button"
+                            onClick={() => onResendProfileOtp(p.id)}
+                            title={lang === 'en' ? 'Resend OTP on live tab' : 'লাইভ ট্যাবে OTP আবার পাঠান'}
+                            className="inline-flex items-center gap-1 rounded-md border border-sky-500/45 bg-sky-500/12 hover:bg-sky-500/20 px-2 py-1 text-[11px] font-semibold text-sky-700 dark:text-sky-300 cursor-pointer"
+                          >
+                            <RefreshCw className="h-3 w-3 shrink-0" />
+                            <span>{lang === 'en' ? 'OTP' : 'OTP'}</span>
+                          </button>
+                        )}
+                        {inExt && (isFrozen || isTabError) && activeTabId && onReloadLiveTab && (
+                          <button
+                            type="button"
+                            onClick={() => onReloadLiveTab(activeTabId)}
+                            title={lang === 'en' ? 'Reload stuck IVAC tab' : 'আটকে থাকা ট্যাব রিলোড করুন'}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-rose-500/45 bg-rose-500/12 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                          </button>
+                        )}
+
+                        {/* Per-profile Live Tab Launcher / Focus */}
                         {inExt ? (
                           <button
                             type="button"
-                            onClick={() => onLaunchProfileTab(p)}
+                            onClick={() =>
+                              activeTabId && onFocusLiveTab
+                                ? onFocusLiveTab(activeTabId)
+                                : onLaunchProfileTab(p)
+                            }
                             title={
-                              boundTab
+                              activeTabId
                                 ? lang === 'en'
-                                  ? `Focus bound IVAC tab #${boundTab.tabId}`
-                                  : `ট্যাব #${boundTab.tabId} ফোকাস করুন`
+                                  ? `Focus bound IVAC tab #${activeTabId}`
+                                  : `ট্যাব #${activeTabId} ফোকাস করুন`
                                 : lang === 'en'
                                 ? `Open dedicated IVAC tab for ${p.label}`
                                 : `${p.label}-এর জন্য আলাদা IVAC ট্যাব খুলুন`
                             }
                             className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
-                              boundTab
+                              activeTabId
                                 ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
                                 : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
                             }`}

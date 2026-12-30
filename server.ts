@@ -1966,15 +1966,29 @@ async function startServer() {
     });
 
     const portalMatches = [
-      'https://*.ivacbd.com/*',
-      'https://ivacbd.com/*',
-      'https://*.indianvisa-bangladesh.nic.in/*',
+      'https://appointment.ivacbd.com/*',
+      'https://payment.ivacbd.com/*',
+      'https://bka.sh/*',
       'https://*.bka.sh/*',
+      'https://bkash.com/*',
       'https://*.bkash.com/*',
+      'https://mynagad.com/*',
       'https://*.mynagad.com/*',
+      'https://nagad.com.bd/*',
       'https://*.nagad.com.bd/*',
+      'https://sslcommerz.com/*',
       'https://*.sslcommerz.com/*',
+      'https://shurjopay.com/*',
+      'https://*.shurjopay.com/*',
+      'https://shurjopay.com.bd/*',
+      'https://*.shurjopay.com.bd/*',
+      'https://aamarpay.com/*',
+      'https://*.aamarpay.com/*',
+      'https://portwallet.com/*',
+      'https://*.portwallet.com/*',
+      'https://upaybd.com/*',
       'https://*.upaybd.com/*',
+      'https://dutchbanglabank.com/*',
       'https://*.dutchbanglabank.com/*',
     ];
 
@@ -2047,7 +2061,7 @@ async function startServer() {
       web_accessible_resources: [
         {
           resources: ['assets/*', 'icons/*', 'presets/*', 'pdfjs-wasm/*', 'pdfjs-iccs/*'],
-          matches: ['<all_urls>'],
+          matches: portalMatches,
         },
       ],
     };
