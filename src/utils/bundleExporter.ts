@@ -879,7 +879,10 @@ export async function exportChromeExtensionZip(
 
         <div class="card" id="stuckUrlCard">
           <div class="row">
-            <label class="lbl" id="lblStuckUrl" for="stuckPageUrlInput">Stuck Page URL</label>
+            <div class="stuck-label-wrap">
+              <label class="lbl" id="lblStuckUrl" for="stuckPageUrlInput">Stuck Page URL</label>
+              <span class="hint-tag hidden" id="stuckAutoBadge">Auto</span>
+            </div>
             <button id="stuckGrabTabBtn" type="button" class="chip">Active Tab</button>
           </div>
           <div class="pair-row mt-6">
@@ -1314,6 +1317,10 @@ html.light select, html.light input[type="text"], html.light input[type="url"], 
 .pair-row input { flex: 1; min-width: 0; font-family: ui-monospace, monospace; font-weight: 700; }
 .pair-row button { flex-shrink: 0; white-space: nowrap; }
 #stuckPageUrlInput { font-weight: 500; font-size: 11px; }
+.stuck-label-wrap { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }
+#stuckUrlCard.auto-captured { border-color: #f59e0b; box-shadow: 0 0 0 1px rgba(245,158,11,.28); }
+#stuckAutoBadge { color: #fbbf24; background: rgba(245,158,11,.15); max-width: 175px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html.light #stuckAutoBadge { color: #b45309; background: #fef3c7; }
 
 /* Inline Name + PDF #1 Upload Input Group (Matches Web App) */
 .name-pdf-group {
@@ -1734,28 +1741,39 @@ function updateProgressBar() {
 }
 
 let sharedAudioCtx = null;
-function beep(count) {
-  if (!soundEnabled) return;
+let lastPopupPayAlarmId = '';
+
+// Silenced: all non-payment-page beeps (OTP, clicks, form fill, etc.) are turned off
+function beep(_count) {
+  return;
+}
+
+// ONLY alarm sound in popup: rings when slot is confirmed and payment page opens (or manual Test Sound)
+function playPaymentPageAlarm(forcePreview = false) {
+  if (!forcePreview && (!soundEnabled || volume <= 0.01)) return;
   try {
     if (!sharedAudioCtx) {
       sharedAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
     }
     if (sharedAudioCtx.state === 'suspended') sharedAudioCtx.resume().catch(() => {});
-    const notes = [784, 988, 1175, 1568];
-    const total = Math.max(1, Math.min(notes.length, count));
-    for (let i = 0; i < total; i++) {
-      const start = sharedAudioCtx.currentTime + i * 0.1;
+    const vol = forcePreview ? Math.max(0.45, volume || 0.75) : Math.max(0.4, volume || 0.75);
+    const peak = Math.max(0.05, Math.min(0.55, vol * 0.5));
+    for (let cycleIdx = 0; cycleIdx < 2; cycleIdx++) {
+      const start = sharedAudioCtx.currentTime + cycleIdx * 0.9;
       const osc = sharedAudioCtx.createOscillator();
       const g = sharedAudioCtx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(notes[i], start);
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(620, start);
+      osc.frequency.exponentialRampToValueAtTime(1420, start + 0.42);
+      osc.frequency.exponentialRampToValueAtTime(620, start + 0.82);
       g.gain.setValueAtTime(0.001, start);
-      g.gain.linearRampToValueAtTime(Math.max(0.01, volume * 0.35), start + 0.015);
-      g.gain.exponentialRampToValueAtTime(0.001, start + 0.25);
+      g.gain.linearRampToValueAtTime(peak, start + 0.04);
+      g.gain.setValueAtTime(peak, start + 0.72);
+      g.gain.exponentialRampToValueAtTime(0.001, start + 0.84);
       osc.connect(g);
       g.connect(sharedAudioCtx.destination);
       osc.start(start);
-      osc.stop(start + 0.27);
+      osc.stop(start + 0.86);
     }
   } catch (_e) {}
 }
@@ -3185,8 +3203,16 @@ async function initPopup() {
 
   const autoOn = store.autoOtpSync !== false;
   $('autoOtpToggle').checked = autoOn;
-  if ($('stuckPageUrlInput') && typeof store.lastStuckPageUrl === 'string') {
-    $('stuckPageUrlInput').value = store.lastStuckPageUrl;
+  if ($('stuckPageUrlInput')) {
+    const initialStuckUrl =
+      (store.autoStuckPageInfo && store.autoStuckPageInfo.url) ||
+      (typeof store.lastStuckPageUrl === 'string' ? store.lastStuckPageUrl : '');
+    if (initialStuckUrl) {
+      $('stuckPageUrlInput').value = initialStuckUrl;
+    }
+    if (typeof renderStuckAutoBadge === 'function') {
+      renderStuckAutoBadge(store.autoStuckPageInfo || null);
+    }
   }
 
   applyLanguageUI();
@@ -3252,7 +3278,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   if (changes.lastReceivedOtp && changes.lastReceivedOtp.newValue) {
     latestOtpRecord = changes.lastReceivedOtp.newValue;
-    beep(latestOtpRecord.kind === 'payment' ? 3 : 2);
+  }
+  if (changes.livePaymentLinkAlert && changes.livePaymentLinkAlert.newValue) {
+    const payAlert = changes.livePaymentLinkAlert.newValue;
+    if (payAlert.active && payAlert.url && payAlert.id && payAlert.id !== lastPopupPayAlarmId) {
+      lastPopupPayAlarmId = payAlert.id;
+      playPaymentPageAlarm(false);
+    }
   }
   if (changes.otpHistory) {
     otpHistory = Array.isArray(changes.otpHistory.newValue) ? changes.otpHistory.newValue : [];
@@ -3289,6 +3321,20 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes.activityLogs) {
     renderLogs(changes.activityLogs.newValue || []);
     renderPopupHealSummary(changes.activityLogs.newValue || []);
+  }
+  if (changes.autoStuckPageInfo && changes.autoStuckPageInfo.newValue) {
+    const info = changes.autoStuckPageInfo.newValue;
+    if (info && typeof info.url === 'string' && info.url && $('stuckPageUrlInput')) {
+      $('stuckPageUrlInput').value = info.url;
+    }
+    if (typeof renderStuckAutoBadge === 'function') {
+      renderStuckAutoBadge(info);
+    }
+  } else if (changes.lastStuckPageUrl && $('stuckPageUrlInput')) {
+    const nextUrl = String(changes.lastStuckPageUrl.newValue || '');
+    if (document.activeElement !== $('stuckPageUrlInput')) {
+      $('stuckPageUrlInput').value = nextUrl;
+    }
   }
   updateProgressBar();
   renderOtpUI(latestOtpRecord, $('autoOtpToggle').checked);
@@ -3400,9 +3446,35 @@ function normalizePopupHttpUrl(raw) {
   }
 }
 
+function renderStuckAutoBadge(info) {
+  const badge = $('stuckAutoBadge');
+  const card = $('stuckUrlCard');
+  if (!badge || !card) return;
+  const fresh =
+    info &&
+    typeof info === 'object' &&
+    typeof info.url === 'string' &&
+    info.url.length > 0 &&
+    Date.now() - Number(info.capturedAt || 0) < 30 * 60 * 1000;
+  if (!fresh) {
+    badge.classList.add('hidden');
+    card.classList.remove('auto-captured');
+    return;
+  }
+  const label = lang === 'bn'
+    ? (info.reasonBn || 'অটো ধরা হয়েছে')
+    : (info.reasonEn || 'Auto-captured');
+  badge.textContent = lang === 'bn' ? \`অটো · \${label}\` : \`Auto · \${label}\`;
+  badge.title = info.url;
+  badge.classList.remove('hidden');
+  card.classList.add('auto-captured');
+}
+
 if ($('stuckPageUrlInput')) {
   $('stuckPageUrlInput').addEventListener('input', (e) => {
-    chrome.storage.local.set({ lastStuckPageUrl: e.target.value || '' });
+    const val = e.target.value || '';
+    chrome.storage.local.set({ lastStuckPageUrl: val });
+    if (!val.trim()) renderStuckAutoBadge(null);
   });
 }
 
@@ -3599,7 +3671,7 @@ $('soundToggle').addEventListener('change', async (e) => {
   soundEnabled = e.target.checked;
   await chrome.storage.local.set({ soundEnabled });
 });
-$('testSoundBtn').addEventListener('click', () => beep(3));
+$('testSoundBtn').addEventListener('click', () => playPaymentPageAlarm(true));
 $('volRange').addEventListener('input', async (e) => {
   volume = parseFloat(e.target.value);
   $('volPercent').textContent = Math.round(volume * 100) + '%';
@@ -5130,8 +5202,77 @@ async function recordWatchdogRecovery(entry) {
   } catch (_e) {}
 }
 
+let lastAutoStuckSig = '';
+let lastAutoStuckAt = 0;
+
+function normalizeSafeHttpUrlBg(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (/^(javascript|data|vbscript|file|blob|chrome|chrome-extension|chrome-error|about):/i.test(trimmed)) {
+    return '';
+  }
+  const candidate = /^https?:\\/\\//i.test(trimmed) ? trimmed : 'https://' + trimmed;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (!parsed.hostname || !parsed.hostname.includes('.')) return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+async function recordAutoStuckPageUrlBg(rawUrl, reason, meta = {}) {
+  const safeUrl = normalizeSafeHttpUrlBg(rawUrl);
+  if (!safeUrl) return null;
+  const now = Date.now();
+  const reasonKey = String(reason || 'stuck').slice(0, 48);
+  const sig = \`\${safeUrl}|\${reasonKey}\`;
+  if (sig === lastAutoStuckSig && now - lastAutoStuckAt < 5000) {
+    return null;
+  }
+  lastAutoStuckSig = sig;
+  lastAutoStuckAt = now;
+
+  const reasonLabels = {
+    payment_page: { en: 'Payment Page', bn: 'পেমেন্ট পেজ' },
+    payment_stuck: { en: 'Payment Stuck', bn: 'পেমেন্ট আটকে আছে' },
+    payment_failed: { en: 'Payment Failed', bn: 'পেমেন্ট ফেইল' },
+    step_stuck: { en: 'Step Stuck', bn: 'ধাপে আটকে গেছে' },
+    page_stuck: { en: 'Page Stuck', bn: 'পেজ আটকে আছে' },
+    frozen: { en: 'Tab Frozen', bn: 'ট্যাব ফ্রিজ' },
+    stuck_loading: { en: 'Stuck Loading', bn: 'লোডিং আটকে আছে' },
+    crashed: { en: 'Tab Crashed', bn: 'ট্যাব ক্র্যাশ' },
+    discarded: { en: 'Tab Discarded', bn: 'ট্যাব বন্ধ হয়েছিল' },
+  };
+  const fallbackLabel = reasonLabels[reasonKey] || { en: 'Page Stuck', bn: 'পেজ আটকে গেছে' };
+  const info = {
+    url: safeUrl,
+    reason: reasonKey,
+    reasonEn: String(meta.reasonEn || fallbackLabel.en).slice(0, 64),
+    reasonBn: String(meta.reasonBn || fallbackLabel.bn).slice(0, 64),
+    tabId: Number(meta.tabId || 0),
+    profileId: String(meta.profileId || ''),
+    profileLabel: String(meta.profileLabel || ''),
+    capturedAt: now,
+  };
+  await chrome.storage.local.set({
+    lastStuckPageUrl: safeUrl,
+    autoStuckPageInfo: info,
+  }).catch(() => {});
+  return info;
+}
+
 async function reloadTabForWatchdog(tab, reason, staleSec, cfg, stageInfo) {
   const now = Date.now();
+  const stuckCandidateUrl = String(tab.url || tab.pendingUrl || stageInfo?.url || '');
+  if (reason !== 'manual' && stuckCandidateUrl) {
+    recordAutoStuckPageUrlBg(stuckCandidateUrl, reason, {
+      tabId: tab.id,
+      profileId: stageInfo?.profileId || tabProfileMap.get(tab.id) || '',
+      profileLabel: stageInfo?.profileLabel || '',
+    }).catch(() => {});
+  }
   const prevHist = (tabReloadHistoryMap.get(tab.id) || []).filter((ts) => now - ts < 600000);
   const lastReloadAt = prevHist.length > 0 ? Math.max(...prevHist) : 0;
   if (reason !== 'manual') {
@@ -5299,7 +5440,23 @@ async function runTabRecoveryWatchdog(_source) {
     for (const tab of ivacTabs) {
       const stageInfo = tabStageMap.get(tab.id) || null;
       const tabUrl = String(tab.url || tab.pendingUrl || '');
-      if (isProtectedTabUrlOrStage(tabUrl, stageInfo)) continue;
+      if (isProtectedTabUrlOrStage(tabUrl, stageInfo)) {
+        // Never reload active payment/checkout tabs, but DO auto-capture their URL if loading/stalled!
+        const pLoadSince = tabLoadingSinceMap.get(tab.id) || 0;
+        const pLoadSec = tab.status === 'loading' && pLoadSince > 0 ? Math.floor((now - pLoadSince) / 1000) : 0;
+        const pLastHb = Number(stageInfo?.updatedAt || 0);
+        const pStaleSec = pLastHb > 0 ? Math.floor((now - pLastHb) / 1000) : 0;
+        if (pLoadSec >= 12 || pStaleSec >= 22) {
+          recordAutoStuckPageUrlBg(tabUrl, 'payment_stuck', {
+            tabId: tab.id,
+            profileId: stageInfo?.profileId || tabProfileMap.get(tab.id) || '',
+            profileLabel: stageInfo?.profileLabel || '',
+            reasonEn: pLoadSec >= 12 ? \`Payment loading (\${pLoadSec}s)\` : 'Payment page stuck',
+            reasonBn: pLoadSec >= 12 ? \`পেমেন্ট লোডিং (\${pLoadSec}s)\` : 'পেমেন্ট পেজ আটকে আছে',
+          }).catch(() => {});
+        }
+        continue;
+      }
 
       const uLower = tabUrl.toLowerCase();
       if (uLower.startsWith('chrome-error://') || uLower.startsWith('chrome://crash')) {
@@ -6948,6 +7105,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         stageLabel: \`Locked → Payment (\${provider})\`,
       }).catch(() => {});
 
+      // Pre-populate the Stuck Page URL box with the live payment URL so it's ready immediately if payment freezes
+      await recordAutoStuckPageUrlBg(safeUrl, 'payment_page', {
+        tabId,
+        profileId: String(msg.profileId || prof.id || ''),
+        profileLabel,
+        reasonEn: \`Payment (\${provider})\`,
+        reasonBn: \`পেমেন্ট (\${provider})\`,
+      });
+
       // Snapshot IVAC + payment gateway session cookies immediately for zero-loss load retry
       await capturePaymentSessionSnapshotBg({
         profileId: String(msg.profileId || prof.id || ''),
@@ -7061,6 +7227,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         ts: now,
       };
       await chrome.storage.local.set({ livePaymentFailAlert: alertObj }).catch(() => {});
+      await recordAutoStuckPageUrlBg(safeUrl || sender?.tab?.url || '', 'payment_failed', {
+        tabId,
+        profileId,
+        profileLabel,
+        reasonEn: \`Payment \${reason} (\${provider})\`,
+        reasonBn: \`পেমেন্ট সমস্যা (\${provider})\`,
+      });
       try {
         chrome.action.setBadgeText({ text: autoRetrying ? 'RTY' : 'ERR' });
         chrome.action.setBadgeBackgroundColor({ color: '#e11d48' });
@@ -7783,8 +7956,30 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const state = msg.state && typeof msg.state === 'object' ? { ...msg.state, updatedAt: Date.now() } : null;
       if (state) {
         await chrome.storage.local.set({ liveStepDebug: state }).catch(() => {});
+        if (state.status === 'stuck') {
+          await recordAutoStuckPageUrlBg(state.url || sender?.tab?.url || '', 'step_stuck', {
+            tabId: sender?.tab?.id || 0,
+            profileId: tabProfileMap.get(sender?.tab?.id || 0) || '',
+            reasonEn: state.hintEn || 'Step stuck',
+            reasonBn: state.hintBn || 'ধাপে আটকে গেছে',
+          });
+        }
       }
       return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'REPORT_STUCK_PAGE_URL') {
+    return runMessageAsync(async () => {
+      const targetUrl = String(msg.url || sender?.tab?.url || '');
+      const info = await recordAutoStuckPageUrlBg(targetUrl, msg.reason || 'page_stuck', {
+        tabId: sender?.tab?.id || 0,
+        profileId: String(msg.profileId || tabProfileMap.get(sender?.tab?.id || 0) || ''),
+        profileLabel: String(msg.profileLabel || ''),
+        reasonEn: msg.reasonEn || '',
+        reasonBn: msg.reasonBn || '',
+      });
+      return { ok: Boolean(info), info };
     }, sendResponse);
   }
 
@@ -8074,6 +8269,95 @@ export function getExtensionContentJs(): string {
   let stepRetryCounts = {};
   let stepStuckNotified = {};
 
+  let lastReportedStuckSig = '';
+  let lastReportedStuckAt = 0;
+
+  function reportStuckPageUrl(reason, reasonEn, reasonBn) {
+    try {
+      const curUrl = String(location.href || '');
+      if (!/^https?:\\/\\//i.test(curUrl)) return;
+      const sig = \`\${curUrl}|\${reason || 'stuck'}\`;
+      const now = Date.now();
+      if (sig === lastReportedStuckSig && now - lastReportedStuckAt < 12000) return;
+      lastReportedStuckSig = sig;
+      lastReportedStuckAt = now;
+      safeSendMessage({
+        type: 'REPORT_STUCK_PAGE_URL',
+        url: curUrl,
+        reason: String(reason || 'page_stuck'),
+        reasonEn: String(reasonEn || ''),
+        reasonBn: String(reasonBn || reasonEn || ''),
+        profileId: activeProfile?.id || '',
+        profileLabel: activeProfile?.label || '',
+      });
+    } catch (_e) {}
+  }
+
+  let stuckWatchUrl = '';
+  let stuckWatchSig = '';
+  let stuckWatchSince = 0;
+  let stuckSpinnerSince = 0;
+
+  function trackStuckPageStall() {
+    try {
+      if (!isTopFrame) return;
+      if (!isIvacSite && !isPaymentGatewaySite) return;
+      const curUrl = String(location.href || '');
+      if (!/^https?:\\/\\//i.test(curUrl)) return;
+      const now = Date.now();
+      const lowerUrl = curUrl.toLowerCase();
+      const isPayPage =
+        isPaymentGatewaySite ||
+        /pay|payment|checkout|gateway|bkash|nagad|sslcommerz|shurjopay|upay|rocket/.test(lowerUrl);
+
+      const bodySample = String(document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 240);
+      const hasSpinner = Boolean(
+        document.querySelector(
+          '.animate-spin, [role="progressbar"], .spinner, .loading, .loader, [class*="spinner"], [class*="loader"]'
+        )
+      ) || /please wait|loading|processing|অপেক্ষা করুন|লোড হচ্ছে/i.test(bodySample);
+
+      const curSig = \`\${curUrl}|\${bodySample.slice(0, 120)}\`;
+      if (curUrl !== stuckWatchUrl || curSig !== stuckWatchSig) {
+        stuckWatchUrl = curUrl;
+        stuckWatchSig = curSig;
+        stuckWatchSince = now;
+        stuckSpinnerSince = hasSpinner ? now : 0;
+        return;
+      }
+
+      if (hasSpinner) {
+        if (!stuckSpinnerSince) stuckSpinnerSince = now;
+      } else {
+        stuckSpinnerSince = 0;
+      }
+
+      const elapsedMs = now - stuckWatchSince;
+      const spinnerMs = stuckSpinnerSince ? now - stuckSpinnerSince : 0;
+
+      if (isPayPage) {
+        if (spinnerMs >= 6000 || elapsedMs >= 10000) {
+          reportStuckPageUrl(
+            'payment_stuck',
+            spinnerMs >= 6000 ? 'Payment loading stuck' : 'Payment page waiting',
+            spinnerMs >= 6000 ? 'পেমেন্ট লোডিং আটকে আছে' : 'পেমেন্ট পেজে আটকে আছে'
+          );
+        }
+        return;
+      }
+
+      // Skip capturing idle homepage or untouched signin screen unless a spinner is stuck
+      const isIdleHome = location.pathname === '/' || location.pathname === '';
+      if (isIdleHome && spinnerMs < 12000) return;
+
+      if (spinnerMs >= 12000) {
+        reportStuckPageUrl('page_stuck', 'Page loading stuck', 'পেজ লোডিং আটকে গেছে');
+      } else if (appEnabled && currentState === 'running' && elapsedMs >= 22000) {
+        reportStuckPageUrl('page_stuck', 'Page stalled (22s+)', 'পেজ আটকে আছে (২২সে+)');
+      }
+    } catch (_e) {}
+  }
+
   function reportStepDebug(stepKey, status, hintEn, hintBn, retryCount) {
     try {
       const count = typeof retryCount === 'number' ? retryCount : Number(stepRetryCounts[stepKey] || 0);
@@ -8084,6 +8368,7 @@ export function getExtensionContentJs(): string {
       lastStepDebugAt = now;
       if (status === 'stuck' && !stepStuckNotified[stepKey]) {
         stepStuckNotified[stepKey] = true;
+        reportStuckPageUrl('step_stuck', hintEn || 'Step stuck', hintBn || 'ধাপে আটকে গেছে');
         try {
           if (typeof playUrgentCaptchaBeep === 'function') playUrgentCaptchaBeep();
         } catch (_b) {}
@@ -11539,35 +11824,9 @@ export function getExtensionContentJs(): string {
     };
   }
 
+  // Silenced: alarm rings ONLY when slot is confirmed and payment page opens
   function playUrgentCaptchaBeep() {
-    if (captchaSoundMuted || !masterSoundEnabled || masterSoundVolume <= 0.01) return;
-    const now = Date.now();
-    if (now - lastCaptchaBeepAt < 6000) return;
-    lastCaptchaBeepAt = now;
-    try {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const peakGain = Math.max(0.02, Math.min(0.45, 0.34 * masterSoundVolume));
-      const pulses = [
-        { t: 0, f: 880, d: 0.14 },
-        { t: 0.18, f: 1175, d: 0.16 },
-        { t: 0.38, f: 988, d: 0.22 },
-      ];
-      for (const p of pulses) {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'triangle';
-        osc.frequency.setValueAtTime(p.f, ctx.currentTime + p.t);
-        gain.gain.setValueAtTime(peakGain, ctx.currentTime + p.t);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + p.t + p.d);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(ctx.currentTime + p.t);
-        osc.stop(ctx.currentTime + p.t + p.d + 0.02);
-      }
-      setTimeout(() => { try { ctx.close(); } catch (_e) {} }, 900);
-    } catch (_e) {}
+    return;
   }
 
   function detectServerErrorCode() {
@@ -11645,6 +11904,11 @@ export function getExtensionContentJs(): string {
     }
 
     serverErrorActiveCode = code;
+    reportStuckPageUrl(
+      'http_' + code,
+      \`Stuck (\${code})\`,
+      \`পেজ আটকে গেছে (\${code})\`
+    );
     if (serverErrorReloadTimer) return true;
 
     let retries = 0;
@@ -15445,27 +15709,32 @@ export function getExtensionContentJs(): string {
     }
   }
 
+  // ONLY active sound in content.js: rings urgent alarm when slot is confirmed & payment page opens
   function playUrgentPaymentChime() {
     if (!masterSoundEnabled || masterSoundVolume <= 0.01) return;
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return;
       const ctx = new AudioCtx();
-      const peakGain = Math.max(0.02, Math.min(0.4, 0.3 * masterSoundVolume));
-      const freqs = [660, 880, 1175, 1320];
-      freqs.forEach((f, idx) => {
+      const peakGain = Math.max(0.08, Math.min(0.55, 0.48 * masterSoundVolume));
+      for (let c = 0; c < 3; c++) {
+        const start = ctx.currentTime + c * 0.9;
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
-        osc.type = 'triangle';
-        osc.frequency.value = f;
-        gain.gain.setValueAtTime(0.001, ctx.currentTime + idx * 0.11);
-        gain.gain.exponentialRampToValueAtTime(peakGain, ctx.currentTime + idx * 0.11 + 0.02);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + idx * 0.11 + 0.16);
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(620, start);
+        osc.frequency.exponentialRampToValueAtTime(1440, start + 0.42);
+        osc.frequency.exponentialRampToValueAtTime(620, start + 0.82);
+        gain.gain.setValueAtTime(0.001, start);
+        gain.gain.linearRampToValueAtTime(peakGain, start + 0.04);
+        gain.gain.setValueAtTime(peakGain, start + 0.72);
+        gain.gain.exponentialRampToValueAtTime(0.001, start + 0.84);
         osc.connect(gain);
         gain.connect(ctx.destination);
-        osc.start(ctx.currentTime + idx * 0.11);
-        osc.stop(ctx.currentTime + idx * 0.11 + 0.17);
-      });
+        osc.start(start);
+        osc.stop(start + 0.86);
+      }
+      setTimeout(() => { try { ctx.close(); } catch (_e) {} }, 3200);
     } catch (_e) {}
   }
 
@@ -16019,7 +16288,6 @@ export function getExtensionContentJs(): string {
       ? 'card'
       : profile?.paymentProvider || 'bkash';
 
-    playUrgentPaymentChime();
     flashHud('SLIP SAVED!');
     setHudHint(\`Payment Completed (\${refId}) — Slip downloaded!\`);
 
@@ -16159,6 +16427,9 @@ export function getExtensionContentJs(): string {
 
       // Immediately alert & flag payment failures, declines, or session timeouts
       detectPaymentFailOrTimeout(prof);
+
+      // Auto-capture stuck payment or IVAC page URL into the Run menu URL box
+      trackStuckPageStall();
 
       // Recover payment gateway 5xx / timeout pages with preserved session cookies
       if (isPaymentGatewaySite && checkAndRecoverServerError()) {

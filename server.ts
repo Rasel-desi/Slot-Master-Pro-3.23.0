@@ -214,7 +214,8 @@ async function startServer() {
     if (
       req.path === '/api/pdf/extract-applicant' ||
       req.path === '/api/extension/build-zip' ||
-      req.path === '/api/extension/download-zip'
+      req.path === '/api/extension/download-zip' ||
+      req.path === '/Slot-Master-Pro-Extension.zip'
     ) {
       next();
       return;
@@ -2205,6 +2206,34 @@ async function startServer() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to package extension ZIP.';
       console.error('[extension/download-zip] error:', msg);
+      res.status(500).json({ok: false, error: msg});
+    }
+  });
+
+  // Direct download route for pre-built Slot-Master-Pro-Extension.zip
+  app.get('/Slot-Master-Pro-Extension.zip', async (req: Request, res: Response) => {
+    try {
+      const staticZipPath = path.resolve(__dirname, 'Slot-Master-Pro-Extension.zip');
+      if (fs.existsSync(staticZipPath)) {
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader(
+          'Content-Disposition',
+          'attachment; filename="Slot-Master-Pro-Extension.zip"'
+        );
+        res.sendFile(staticZipPath);
+        return;
+      }
+      const reqOrigin = resolveRequestOrigin(req);
+      const {zipBuffer, buildMeta} = await buildExtensionZipPackage({
+        forceRebuild: false,
+        relayOriginInput: reqOrigin,
+        rawOriginInput: reqOrigin,
+      });
+      sendExtensionZipResponse(res, zipBuffer, buildMeta);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to serve extension ZIP.';
+      console.error('[Slot-Master-Pro-Extension.zip] error:', msg);
       res.status(500).json({ok: false, error: msg});
     }
   });

@@ -1200,6 +1200,100 @@ export async function openExtUrlNewTab(targetUrl: string): Promise<{
   });
 }
 
+export interface ExtAutoStuckPageInfo {
+  url: string;
+  reason: string;
+  reasonEn?: string;
+  reasonBn?: string;
+  tabId?: number;
+  profileId?: string;
+  profileLabel?: string;
+  capturedAt: number;
+}
+
+export async function readExtAutoStuckPage(): Promise<{
+  lastUrl: string;
+  info: ExtAutoStuckPageInfo | null;
+}> {
+  if (!isChromeExtension() || !isExtContextValid()) {
+    return {lastUrl: '', info: null};
+  }
+  const ch = getChrome();
+  if (!ch?.storage?.local?.get) return {lastUrl: '', info: null};
+  try {
+    const res = await ch.storage.local.get(['lastStuckPageUrl', 'autoStuckPageInfo']);
+    const rawInfo = res?.autoStuckPageInfo as ExtAutoStuckPageInfo | undefined;
+    const validInfo =
+      rawInfo &&
+      typeof rawInfo === 'object' &&
+      typeof rawInfo.url === 'string' &&
+      rawInfo.url.length > 0
+        ? rawInfo
+        : null;
+    const lastUrl =
+      typeof res?.lastStuckPageUrl === 'string'
+        ? res.lastStuckPageUrl
+        : validInfo?.url || '';
+    return {lastUrl, info: validInfo};
+  } catch {
+    return {lastUrl: '', info: null};
+  }
+}
+
+export function saveExtStuckPageUrl(url: string, clearAutoInfo = false): void {
+  if (!isChromeExtension() || !isExtContextValid()) return;
+  const ch = getChrome();
+  try {
+    const payload: Record<string, unknown> = {lastStuckPageUrl: String(url || '')};
+    if (clearAutoInfo) {
+      payload.autoStuckPageInfo = null;
+    }
+    ch?.storage?.local?.set?.(payload);
+  } catch {
+    // Ignore invalidated context
+  }
+}
+
+export function subscribeExtAutoStuckPage(handlers: {
+  onAutoCaptured?: (info: ExtAutoStuckPageInfo | null) => void;
+  onManualUrlChange?: (url: string) => void;
+}): () => void {
+  if (!isChromeExtension() || !isExtContextValid()) return () => {};
+  const ch = getChrome();
+  if (!ch?.storage?.onChanged?.addListener) return () => {};
+  const listener = (
+    changes: Record<string, {oldValue?: unknown; newValue?: unknown}>,
+    areaName: string
+  ) => {
+    if (areaName !== 'local') return;
+    if (changes.autoStuckPageInfo && handlers.onAutoCaptured) {
+      const next = changes.autoStuckPageInfo.newValue;
+      const valid =
+        next &&
+        typeof next === 'object' &&
+        typeof (next as ExtAutoStuckPageInfo).url === 'string' &&
+        (next as ExtAutoStuckPageInfo).url.length > 0
+          ? (next as ExtAutoStuckPageInfo)
+          : null;
+      handlers.onAutoCaptured(valid);
+    } else if (changes.lastStuckPageUrl && handlers.onManualUrlChange) {
+      handlers.onManualUrlChange(String(changes.lastStuckPageUrl.newValue || ''));
+    }
+  };
+  try {
+    ch.storage.onChanged.addListener(listener);
+  } catch {
+    return () => {};
+  }
+  return () => {
+    try {
+      ch.storage?.onChanged?.removeListener?.(listener);
+    } catch {
+      // Ignore invalidated context
+    }
+  };
+}
+
 export function clearExtCaptchaAlert(): void {
   if (!isChromeExtension() || !isExtContextValid()) return;
   const ch = getChrome();

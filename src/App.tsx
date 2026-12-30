@@ -173,6 +173,7 @@ import {
   playOtpSound,
   playPaymentConfirmedSound,
   playPaymentFailSound,
+  playPaymentPageReachedAlarm,
   playSlotFoundSound,
   requestNotificationPermission,
   stopPaymentEmergencySiren,
@@ -2515,7 +2516,9 @@ export default function App() {
       const chosenDate = dateOverride || target.preferredDates[0] || '2026-12-15';
       const chosenTime =
         timeSlotOverride || TIME_SLOTS[Math.floor(Math.random() * TIME_SLOTS.length)];
-      playSlotFoundSound(audioRef.current);
+      if (target.autoJumpToPayment) {
+        playPaymentPageReachedAlarm(audioRef.current);
+      }
       updateProfileState(target.id, (prev) => ({
         ...prev,
         status: 'paused',
@@ -5761,7 +5764,7 @@ export default function App() {
         if (alert.id && alert.id !== lastPayLinkAlertIdRef.current) {
           lastPayLinkAlertIdRef.current = alert.id;
           if (audioRef.current.enabled) {
-            playSlotFoundSound(audioRef.current);
+            playPaymentPageReachedAlarm(audioRef.current);
           }
           addLog(
             'payment',

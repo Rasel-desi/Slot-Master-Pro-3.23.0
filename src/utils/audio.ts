@@ -398,13 +398,12 @@ export function playAlertTone(tone: AlertToneSettings, config: AudioConfig, forc
   }
 }
 
-/** Play OTP alert using user's customized tone */
-export function playOtpSound(config: AudioConfig) {
-  playAlertTone(config.otpAlert, config);
-}
-
-/** Play Slot Found alert (starts continuous Emergency Siren if enabled, otherwise plays custom tone) */
-export function playSlotFoundSound(config: AudioConfig) {
+/**
+ * ONLY automatic alarm allowed: plays when a slot is confirmed and the Payment Page is reached.
+ * Starts continuous Emergency Siren if enabled, otherwise plays the configured payment alarm tone.
+ */
+export function playPaymentPageReachedAlarm(config: AudioConfig) {
+  if (!config.enabled || config.volume <= 0) return;
   if (config.emergencySirenOnSlotFound !== false) {
     startPaymentEmergencySiren(config, false);
     return;
@@ -412,95 +411,39 @@ export function playSlotFoundSound(config: AudioConfig) {
   playAlertTone(config.slotAlert, config);
 }
 
-/** Play Payment Confirmed alert using user's customized tone (and stop any active siren) */
-export function playPaymentConfirmedSound(config: AudioConfig) {
+/** Silenced by user preference: only Slot Confirmed -> Payment Page triggers alarm */
+export function playOtpSound(_config: AudioConfig) {
+  // Intentionally muted — alarm rings only when reaching the payment page after slot confirmation
+}
+
+/** Silenced for pre-payment / date-open events; payment page alarm uses playPaymentPageReachedAlarm */
+export function playSlotFoundSound(_config: AudioConfig) {
+  // Intentionally muted — alarm rings only when reaching the payment page after slot confirmation
+}
+
+/** Stop any active payment siren once payment is completed (no extra chime) */
+export function playPaymentConfirmedSound(_config: AudioConfig) {
   stopPaymentEmergencySiren();
-  playAlertTone(config.paymentAlert, config);
 }
 
-/** Distinct chime when an OTP arrives for a background (non-active) profile */
-export function playBackgroundProfileOtpSound(config: AudioConfig) {
-  if (!config.enabled) return;
-  const ctx = getAudioContext();
-  if (!ctx) return;
-  try {
-    const now = ctx.currentTime;
-    const gainLevel = Math.max(0.05, Math.min(0.45, (config.volume ?? 0.7) * 0.35));
-    const notes = [659.25, 880, 1174.66]; // E5 -> A5 -> D6 distinct ascending chime
-    notes.forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, now + i * 0.085);
-      gain.gain.setValueAtTime(0.0001, now + i * 0.085);
-      gain.gain.exponentialRampToValueAtTime(gainLevel, now + i * 0.085 + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.085 + 0.19);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + i * 0.085);
-      osc.stop(now + i * 0.085 + 0.21);
-    });
-  } catch {
-    // Ignore audio context restriction errors
-  }
+/** Silenced by user preference: only Slot Confirmed -> Payment Page triggers alarm */
+export function playBackgroundProfileOtpSound(_config: AudioConfig) {
+  // Intentionally muted
 }
 
-/** Distinct amber double-pulse tone when OTP delivery is slow (>10s) or times out */
-export function playOtpSlowWarningSound(config: AudioConfig) {
-  if (!config.enabled) return;
-  const ctx = getAudioContext();
-  if (!ctx) return;
-  try {
-    const now = ctx.currentTime;
-    const gainLevel = Math.max(0.05, Math.min(0.4, (config.volume ?? 0.7) * 0.3));
-    [392, 329.63].forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, now + i * 0.16);
-      gain.gain.setValueAtTime(0.0001, now + i * 0.16);
-      gain.gain.exponentialRampToValueAtTime(gainLevel, now + i * 0.16 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.16 + 0.14);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + i * 0.16);
-      osc.stop(now + i * 0.16 + 0.16);
-    });
-  } catch {
-    // Ignore audio context restriction errors
-  }
+/** Silenced by user preference: only Slot Confirmed -> Payment Page triggers alarm */
+export function playOtpSlowWarningSound(_config: AudioConfig) {
+  // Intentionally muted
 }
 
-/** Distinct sharp high-low alert triad for CAPTCHA / Turnstile pauses */
-export function playCaptchaAlertSound(config: AudioConfig) {
-  if (!config.enabled || config.volume <= 0) return;
-  const ctx = getAudioContext();
-  if (!ctx) return;
-  try {
-    const vol = Math.max(0.08, Math.min(0.5, config.volume * 0.42));
-    // Distinct C6 -> G5 -> C6 attention motif (never confused with slot siren or OTP chime)
-    playTone(1046.5, 130, vol, 0, 'triangle', 0.2);
-    playTone(783.99, 130, vol, 145, 'square', 0.1);
-    playTone(1046.5, 220, vol, 290, 'triangle', 0.22);
-  } catch {
-    // Ignore audio context restriction errors
-  }
+/** Silenced by user preference: only Slot Confirmed -> Payment Page triggers alarm */
+export function playCaptchaAlertSound(_config: AudioConfig) {
+  // Intentionally muted
 }
 
-/** Distinct descending warning tone for payment fail, timeout, or forced logout */
-export function playPaymentFailSound(config: AudioConfig) {
-  if (!config.enabled || config.volume <= 0) return;
-  const ctx = getAudioContext();
-  if (!ctx) return;
-  try {
-    const vol = Math.max(0.1, Math.min(0.52, config.volume * 0.45));
-    // Descending F4 -> D4 -> B3 urgent warning (clearly indicates failure / timeout)
-    playTone(349.23, 180, vol, 0, 'sawtooth', 0);
-    playTone(293.66, 180, vol, 195, 'sawtooth', 0);
-    playTone(246.94, 340, vol, 390, 'sawtooth', 0);
-  } catch {
-    // Ignore audio context restriction errors
-  }
+/** Silenced by user preference: only Slot Confirmed -> Payment Page triggers alarm */
+export function playPaymentFailSound(_config: AudioConfig) {
+  // Intentionally muted
 }
 
 export async function requestNotificationPermission(): Promise<

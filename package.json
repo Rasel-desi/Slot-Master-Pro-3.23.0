@@ -5,8 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build && rm -rf dist-ext && BUILD_TARGET=extension vite build",
-    "build:ext": "rm -rf dist-ext && BUILD_TARGET=extension vite build",
+    "build": "vite build && rm -rf dist-ext && BUILD_TARGET=extension vite build && tsx scripts/package-extension.ts",
+    "build:ext": "rm -rf dist-ext && BUILD_TARGET=extension vite build && tsx scripts/package-extension.ts",
     "start": "node server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

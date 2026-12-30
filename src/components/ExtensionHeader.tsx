@@ -29,7 +29,7 @@ import {usePWAInstall} from '../hooks/usePWAInstall';
 import {useEffect, useRef, useState} from 'react';
 import extensionIconUrl from '../assets/images/ivac_extension_icon_1797159605518.jpg';
 import {APP_BASE_NAME, BUILD_APP_VERSION, formatBrandTitle, sanitizeSemver} from '../utils/appVersion';
-import {playOtpSound, unlockAudioContext} from '../utils/audio';
+import {playAlertTone, unlockAudioContext} from '../utils/audio';
 import {getInstalledExtensionManifestVersion} from '../utils/extRuntime';
 import {AdminBrandLogo} from './AdminBrandLogo';
 
@@ -644,7 +644,11 @@ export function ExtensionHeader({
                         type="button"
                         onClick={() => {
                           unlockAudioContext();
-                          playOtpSound({...audio, enabled: true, volume: Math.max(0.1, audio.volume || 0.75)});
+                          playAlertTone(
+                            audio.slotAlert,
+                            {...audio, enabled: true, volume: Math.max(0.1, audio.volume || 0.75)},
+                            true
+                          );
                         }}
                         className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 px-2.5 py-1.5 text-[11px] font-bold text-white transition-colors cursor-pointer"
                       >

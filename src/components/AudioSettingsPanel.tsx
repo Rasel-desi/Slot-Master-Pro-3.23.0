@@ -166,6 +166,16 @@ export function AudioSettingsPanel({
 
         {/* Body */}
         <div className="p-5 overflow-y-auto space-y-5">
+          {/* Payment-Page-Only Sound Mode Notice */}
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 flex items-start gap-2.5">
+            <Siren className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <p className="text-xs leading-relaxed font-medium text-amber-900 dark:text-amber-200">
+              {lang === 'en'
+                ? 'Payment-Page-Only Alarm Mode: Alarm rings ONLY when a slot is confirmed and the payment page opens. All other automatic sounds (OTP, Captcha, Date Open, Errors) are muted.'
+                : 'শুধু পেমেন্ট পেজ অ্যালার্ম মোড: স্লট কনফার্ম হয়ে পেমেন্ট পেজে গেলেই কেবল অ্যালার্ম বাজবে। অন্য সব সাউন্ড (OTP, ক্যাপচা, ডেট ওপেন, এরর) বন্ধ রাখা হয়েছে।'}
+            </p>
+          </div>
+
           {/* Master Sound & Volume */}
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#070E17] p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">

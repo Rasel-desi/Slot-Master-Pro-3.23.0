@@ -1,10 +1,14 @@
-import {useState} from 'react';
-import {Check, Cookie, ExternalLink, Link2, X} from 'lucide-react';
+import {useEffect, useRef, useState} from 'react';
+import {Check, Cookie, ExternalLink, Link2, Sparkles, X} from 'lucide-react';
 import type {Language} from '../types';
 import {
   captureExtUrlCookies,
   isChromeExtension,
   openExtUrlNewTab,
+  readExtAutoStuckPage,
+  saveExtStuckPageUrl,
+  subscribeExtAutoStuckPage,
+  type ExtAutoStuckPageInfo,
 } from '../utils/extRuntime';
 
 const STORAGE_KEY = 'smp_stuck_page_url_v1';
@@ -48,13 +52,17 @@ export function StuckUrlRecoveryBar({
   });
   const [copyState, setCopyState] = useState<'idle' | 'copying' | 'copied'>('idle');
   const [copiedCount, setCopiedCount] = useState<number>(0);
+  const [autoCapturedInfo, setAutoCapturedInfo] = useState<ExtAutoStuckPageInfo | null>(null);
+  const lastAutoCapturedAtRef = useRef<number>(0);
+  const lastAppliedSuggestedRef = useRef<string>('');
+  const onLogRef = useRef(onLog);
+  onLogRef.current = onLog;
 
   const inExt = isChromeExtension();
   const safeUrl = normalizeSafeHttpUrl(urlInput);
   const safeSuggestedUrl = normalizeSafeHttpUrl(suggestedUrl);
 
-  const updateUrl = (val: string) => {
-    setUrlInput(val);
+  const persistLocalUrl = (val: string) => {
     try {
       if (val.trim()) {
         window.localStorage.setItem(STORAGE_KEY, val);
@@ -65,6 +73,97 @@ export function StuckUrlRecoveryBar({
       // Ignore storage errors
     }
   };
+
+  const updateUrl = (val: string, syncToExt = true) => {
+    setUrlInput(val);
+    persistLocalUrl(val);
+    if (!val.trim()) {
+      setAutoCapturedInfo(null);
+    }
+    if (syncToExt && inExt) {
+      saveExtStuckPageUrl(val, !val.trim());
+    }
+  };
+
+  // Auto-hydrate & subscribe to extension's auto-detected stuck page URLs
+  useEffect(() => {
+    if (!inExt) return;
+    let active = true;
+
+    const applyAutoInfo = (info: ExtAutoStuckPageInfo | null, logEvent: boolean) => {
+      if (!active) return;
+      if (!info) {
+        setAutoCapturedInfo(null);
+        return;
+      }
+      const safeAuto = normalizeSafeHttpUrl(info.url);
+      if (!safeAuto) return;
+      const isFresh = Date.now() - Number(info.capturedAt || 0) < 30 * 60 * 1000;
+      if (!isFresh) return;
+      setAutoCapturedInfo(info);
+      if (info.capturedAt > lastAutoCapturedAtRef.current) {
+        lastAutoCapturedAtRef.current = info.capturedAt;
+        setUrlInput(safeAuto);
+        persistLocalUrl(safeAuto);
+        if (logEvent) {
+          const reasonEn = info.reasonEn || 'Stuck page detected';
+          const reasonBn = info.reasonBn || 'আটকে যাওয়া পেজ ধরা পড়েছে';
+          onLogRef.current(
+            'warn',
+            `Auto-captured stuck URL (${reasonEn}): ${safeAuto}`,
+            `আটকে যাওয়া পেজের লিংক অটো URL বক্সে আনা হয়েছে (${reasonBn}): ${safeAuto}`
+          );
+        }
+      }
+    };
+
+    void readExtAutoStuckPage().then(({lastUrl, info}) => {
+      if (!active) return;
+      if (info) {
+        applyAutoInfo(info, false);
+      } else if (lastUrl) {
+        const safeLast = normalizeSafeHttpUrl(lastUrl);
+        if (safeLast) {
+          setUrlInput((prev) => (prev ? prev : safeLast));
+        }
+      }
+    });
+
+    const unsub = subscribeExtAutoStuckPage({
+      onAutoCaptured: (info) => applyAutoInfo(info, true),
+      onManualUrlChange: (nextUrl) => {
+        if (!active) return;
+        setUrlInput(nextUrl);
+        persistLocalUrl(nextUrl);
+        if (!nextUrl.trim()) setAutoCapturedInfo(null);
+      },
+    });
+
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [inExt]);
+
+  // Also auto-fill when a fresh payment recovery / slot-lock payment URL arrives
+  useEffect(() => {
+    if (!safeSuggestedUrl) return;
+    if (safeSuggestedUrl === lastAppliedSuggestedRef.current) return;
+    lastAppliedSuggestedRef.current = safeSuggestedUrl;
+    setUrlInput(safeSuggestedUrl);
+    persistLocalUrl(safeSuggestedUrl);
+    setAutoCapturedInfo((prev) =>
+      prev && prev.url === safeSuggestedUrl
+        ? prev
+        : {
+            url: safeSuggestedUrl,
+            reason: 'payment_page',
+            reasonEn: 'Payment Page',
+            reasonBn: 'পেমেন্ট পেজ',
+            capturedAt: Date.now(),
+          }
+    );
+  }, [safeSuggestedUrl]);
 
   const handleOpenInExtensionTab = async () => {
     if (!safeUrl) {
@@ -155,15 +254,43 @@ export function StuckUrlRecoveryBar({
     }
   };
 
+  const hasFreshAutoBadge =
+    Boolean(autoCapturedInfo) &&
+    Boolean(safeUrl) &&
+    normalizeSafeHttpUrl(autoCapturedInfo?.url || '') === safeUrl;
+
   return (
-    <div className="rounded-lg border border-cyan-500/35 bg-cyan-500/[0.05] dark:bg-[#081524] px-3 py-2">
+    <div
+      className={`rounded-lg border px-3 py-2 transition-colors ${
+        hasFreshAutoBadge
+          ? 'border-amber-500/60 bg-amber-500/[0.06] dark:bg-[#171209]'
+          : 'border-cyan-500/35 bg-cyan-500/[0.05] dark:bg-[#081524]'
+      }`}
+    >
       <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-        {/* Label */}
+        {/* Label + Auto-Captured Indicator */}
         <div className="flex items-center gap-1.5 shrink-0">
           <Link2 className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" />
           <span className="text-[11px] font-bold text-slate-800 dark:text-slate-100 whitespace-nowrap">
             {lang === 'en' ? 'Stuck Page URL:' : 'আটকে যাওয়া পেজ URL:'}
           </span>
+          {hasFreshAutoBadge && (
+            <span
+              title={
+                lang === 'en'
+                  ? 'Automatically captured by Chrome Extension'
+                  : 'ক্রোম এক্সটেনশন অটো লিংকটি নিয়ে এসেছে'
+              }
+              className="inline-flex items-center gap-1 rounded bg-amber-500/18 border border-amber-500/45 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 dark:text-amber-300 whitespace-nowrap"
+            >
+              <Sparkles className="h-2.5 w-2.5 shrink-0" />
+              <span>
+                {lang === 'en'
+                  ? `Auto · ${autoCapturedInfo?.reasonEn || 'Captured'}`
+                  : `অটো · ${autoCapturedInfo?.reasonBn || 'ধরা পড়েছে'}`}
+              </span>
+            </span>
+          )}
         </div>
 
         {/* URL Input Box */}
