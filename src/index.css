@@ -667,15 +667,58 @@
 @keyframes slotOpenGlow {
   0%, 100% {
     box-shadow:
-      0 0 0 1px rgba(16, 185, 129, 0.35),
-      0 6px 22px -6px rgba(16, 185, 129, 0.32),
-      0 0 18px -4px rgba(20, 184, 166, 0.25);
+      0 0 0 1px rgba(16, 185, 129, 0.34),
+      0 4px 18px -6px rgba(16, 185, 129, 0.26),
+      0 0 14px -4px rgba(20, 184, 166, 0.2);
+  }
+  45% {
+    box-shadow:
+      0 0 0 2.5px rgba(16, 185, 129, 0.24),
+      0 10px 30px -4px rgba(16, 185, 129, 0.44),
+      0 0 32px 2px rgba(45, 212, 191, 0.38);
+  }
+  70% {
+    box-shadow:
+      0 0 0 3.5px rgba(20, 184, 166, 0.14),
+      0 8px 24px -5px rgba(16, 185, 129, 0.34),
+      0 0 24px 0 rgba(52, 211, 153, 0.26);
+  }
+}
+
+@keyframes slotOpenAuraBreathe {
+  0%, 100% {
+    opacity: 0.22;
+    transform: scale(0.985);
   }
   50% {
-    box-shadow:
-      0 0 0 3px rgba(16, 185, 129, 0.26),
-      0 10px 32px -4px rgba(16, 185, 129, 0.48),
-      0 0 34px 2px rgba(45, 212, 191, 0.42);
+    opacity: 0.62;
+    transform: scale(1.015);
+  }
+}
+
+@keyframes slotRadarRing {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.72;
+  }
+  65% {
+    transform: scale(1.72);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.72);
+    opacity: 0;
+  }
+}
+
+@keyframes slotDotBreathe {
+  0%, 100% {
+    transform: scale(0.92);
+    opacity: 0.68;
+  }
+  50% {
+    transform: scale(1.16);
+    opacity: 1;
   }
 }
 
@@ -711,10 +754,19 @@
 
 @keyframes slotGlowSweep {
   0% {
-    transform: translateX(-120%) skewX(-18deg);
+    transform: translateX(-135%) skewX(-18deg);
+    opacity: 0;
+  }
+  18% {
+    opacity: 1;
+  }
+  72% {
+    transform: translateX(255%) skewX(-18deg);
+    opacity: 0.9;
   }
   100% {
-    transform: translateX(240%) skewX(-18deg);
+    transform: translateX(255%) skewX(-18deg);
+    opacity: 0;
   }
 }
 
@@ -738,7 +790,51 @@
 }
 
 .slot-open-banner-glow {
-  animation: slotOpenGlow 2.1s ease-in-out infinite;
+  animation: slotOpenGlow 2.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: box-shadow;
+}
+
+.slot-open-pulse-aura {
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  background: radial-gradient(
+    ellipse 58% 95% at 14% 50%,
+    rgba(16, 185, 129, 0.24) 0%,
+    rgba(20, 184, 166, 0.12) 45%,
+    transparent 76%
+  );
+  animation: slotOpenAuraBreathe 2.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.dark .slot-open-pulse-aura {
+  background: radial-gradient(
+    ellipse 62% 100% at 14% 50%,
+    rgba(52, 211, 153, 0.28) 0%,
+    rgba(45, 212, 191, 0.14) 48%,
+    transparent 78%
+  );
+}
+
+.slot-radar-ring {
+  position: absolute;
+  inset: -2px;
+  border-radius: 0.6rem;
+  border: 1.5px solid rgba(16, 185, 129, 0.58);
+  pointer-events: none;
+  animation: slotRadarRing 2.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.slot-radar-ring-delayed {
+  animation-delay: -1.3s;
+}
+
+.slot-dot-breathe {
+  animation: slotDotBreathe 1.9s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform, opacity;
 }
 
 .slot-captured-banner-glow {
@@ -752,22 +848,27 @@
 .slot-glow-sweep {
   position: absolute;
   inset: 0;
-  width: 45%;
+  width: 42%;
   background: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(255, 255, 255, 0.32) 50%,
+    rgba(255, 255, 255, 0.16) 25%,
+    rgba(255, 255, 255, 0.34) 50%,
+    rgba(255, 255, 255, 0.16) 75%,
     transparent 100%
   );
-  animation: slotGlowSweep 3.8s ease-in-out infinite;
+  animation: slotGlowSweep 4.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
   pointer-events: none;
+  will-change: transform, opacity;
 }
 
 .dark .slot-glow-sweep {
   background: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(110, 231, 183, 0.14) 50%,
+    rgba(52, 211, 153, 0.08) 28%,
+    rgba(110, 231, 183, 0.18) 50%,
+    rgba(52, 211, 153, 0.08) 72%,
     transparent 100%
   );
 }
@@ -807,6 +908,10 @@
   .slot-success-ring-green,
   .slot-success-ring-amber,
   .slot-open-banner-glow,
+  .slot-open-pulse-aura,
+  .slot-radar-ring,
+  .slot-radar-ring-delayed,
+  .slot-dot-breathe,
   .slot-captured-banner-glow,
   .slot-siren-banner-glow,
   .slot-glow-sweep,
@@ -816,7 +921,9 @@
     opacity: 1;
   }
 
-  .slot-glow-sweep {
+  .slot-glow-sweep,
+  .slot-open-pulse-aura,
+  .slot-radar-ring {
     display: none;
   }
 

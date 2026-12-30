@@ -1,3 +1,4 @@
+import {useState} from 'react';
 import {BellRing, CreditCard, Globe, Play, Radio, RefreshCw, Siren, VolumeX} from 'lucide-react';
 import {AnimatePresence, motion} from 'motion/react';
 import type {
@@ -149,6 +150,7 @@ export function TopSlotOpenBanner({
   onStartSelected,
   onOpenSlotProfile,
 }: TopSlotOpenBannerProps) {
+  const [showAllOpenDates, setShowAllOpenDates] = useState(false);
   const runningCount = profiles.filter(
     (p) => profileStates[p.id]?.status === 'running'
   ).length;
@@ -349,9 +351,12 @@ export function TopSlotOpenBanner({
               aria-live="polite"
               className="slot-open-banner-glow relative overflow-hidden rounded-xl border border-emerald-500/65 dark:border-emerald-400/60 bg-gradient-to-r from-emerald-50 via-teal-50/85 to-emerald-50/75 dark:from-emerald-950/65 dark:via-teal-950/45 dark:to-[#0C1E28] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
             >
+              <span className="slot-open-pulse-aura" aria-hidden="true" />
               <span className="slot-glow-sweep" aria-hidden="true" />
               <div className="relative z-10 flex items-start gap-2.5 min-w-0 flex-1">
                 <div className="mt-0.5 flex items-center justify-center h-8 w-8 rounded-lg bg-emerald-500/18 dark:bg-emerald-400/18 border border-emerald-500/45 shrink-0 relative slot-success-ring-green">
+                  <span className="slot-radar-ring" aria-hidden="true" />
+                  <span className="slot-radar-ring slot-radar-ring-delayed" aria-hidden="true" />
                   <Radio className="h-4 w-4 text-emerald-600 dark:text-emerald-300" />
                   <span className="absolute -top-1 -right-1 flex h-3 w-3" aria-hidden="true">
                     <span className="stage-dot-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
@@ -370,8 +375,16 @@ export function TopSlotOpenBanner({
                       <BellRing className="h-2.5 w-2.5 shrink-0" />
                       <span>
                         {lang === 'en'
-                          ? `LIVE · ${serverSync.availableDates.length} DATES`
-                          : `লাইভ · ${serverSync.availableDates.length}টি তারিখ`}
+                          ? `LIVE · ${serverSync.availableDates.length} DATES${
+                              serverSync.openSlotCount && serverSync.openSlotCount > 0
+                                ? ` · ${serverSync.openSlotCount} SLOTS`
+                                : ''
+                            }`
+                          : `লাইভ · ${serverSync.availableDates.length}টি তারিখ${
+                              serverSync.openSlotCount && serverSync.openSlotCount > 0
+                                ? ` · ${serverSync.openSlotCount}টি স্লট`
+                                : ''
+                            }`}
                       </span>
                     </span>
                     <SlotAudioVisualizer
@@ -384,19 +397,39 @@ export function TopSlotOpenBanner({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-emerald-800/90 dark:text-emerald-200/85">
-                    {serverSync.availableDates.slice(0, 6).map((d) => (
-                      <span
-                        key={d}
-                        className="rounded border border-emerald-500/30 bg-white/85 dark:bg-[#0B1726]/85 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:text-emerald-200 tabular-nums"
-                      >
-                        {d}
-                      </span>
-                    ))}
+                    {(showAllOpenDates
+                      ? serverSync.availableDates
+                      : serverSync.availableDates.slice(0, 6)
+                    ).map((d) => {
+                      const count = serverSync.dateSlotCounts?.[d];
+                      return (
+                        <span
+                          key={d}
+                          className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-white/90 dark:bg-[#0B1726]/90 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:text-emerald-200 tabular-nums"
+                        >
+                          <span>{d}</span>
+                          {typeof count === 'number' && count > 0 && (
+                            <span className="rounded bg-emerald-600 dark:bg-emerald-500 px-1 py-0 text-[9px] font-bold text-white dark:text-slate-950">
+                              {lang === 'en' ? `${count}` : `${count}টি`}
+                            </span>
+                          )}
+                        </span>
+                      );
+                    })}
                     {serverSync.availableDates.length > 6 && (
-                      <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                        +{serverSync.availableDates.length - 6}{' '}
-                        {lang === 'en' ? 'more' : 'আরও'}
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowAllOpenDates((prev) => !prev)}
+                        className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300 underline cursor-pointer"
+                      >
+                        {showAllOpenDates
+                          ? lang === 'en'
+                            ? 'Show less'
+                            : 'কম দেখুন'
+                          : `+${serverSync.availableDates.length - 6} ${
+                              lang === 'en' ? 'more' : 'আরও'
+                            }`}
+                      </button>
                     )}
                     {Array.isArray(serverSync.availableSlots) &&
                       serverSync.availableSlots.slice(0, 4).map((slot) => (
@@ -428,7 +461,7 @@ export function TopSlotOpenBanner({
                 </button>
                 {runningCount > 0 ? (
                   <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/45 bg-white/90 dark:bg-[#0C1826] px-3 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
-                    <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
+                    <span className="h-2 w-2 rounded-full bg-emerald-500 slot-dot-breathe" />
                     <span>
                       {lang === 'en'
                         ? `Hitting (${runningCount})`

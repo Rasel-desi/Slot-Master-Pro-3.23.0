@@ -26,10 +26,13 @@ interface SlotLockControlBarProps {
   lang: Language;
   config: SlotLockConfig;
   activeHold?: SlotLockClaim | null;
+  activeClaimCount?: number;
+  slotLockClaims?: SlotLockClaim[];
   recoverySnapshot?: PaymentSessionRecoverySnapshot | null;
   nowMs: number;
   restoringPayment?: boolean;
   onChange: (next: SlotLockConfig) => void;
+  onHuntAllNow?: () => void;
   onFocusPaymentTab?: (tabId: number, paymentUrl?: string) => void;
   onRestoreAndRetryPayment?: () => void;
   onCopySessionCookies?: () => Promise<boolean> | boolean | void;
@@ -48,16 +51,35 @@ export function SlotLockControlBar({
   lang,
   config,
   activeHold = null,
+  activeClaimCount = 0,
+  slotLockClaims = [],
   recoverySnapshot = null,
   nowMs,
   restoringPayment = false,
   onChange,
+  onHuntAllNow,
   onFocusPaymentTab,
   onRestoreAndRetryPayment,
   onCopySessionCookies,
   onClearRecoverySnapshot,
 }: SlotLockControlBarProps) {
   const [copiedCookies, setCopiedCookies] = useState(false);
+  const [showTimeline, setShowTimeline] = useState(false);
+
+  const liveClaims = slotLockClaims
+    .filter((c) => c && c.expiresAt > nowMs)
+    .sort((a, b) => {
+      const aPay = a.status === 'payment_locked' ? 0 : 1;
+      const bPay = b.status === 'payment_locked' ? 0 : 1;
+      if (aPay !== bPay) return aPay - bPay;
+      return b.claimedAt - a.claimedAt;
+    });
+  const effectiveClaimCount = Math.max(activeClaimCount, liveClaims.length);
+  const conflictSlotCounts = liveClaims.reduce<Record<string, number>>((acc, c) => {
+    const key = (c.date || c.slotKey || '').split('|')[0].trim().toUpperCase();
+    if (key) acc[key] = (acc[key] || 0) + 1;
+    return acc;
+  }, {});
 
   const holdRemainingSec = getSlotLockHoldRemainingSec(activeHold, nowMs);
   const recoveryRemainingSec =
@@ -121,6 +143,46 @@ export function SlotLockControlBar({
                 : 'দ্রুত স্লট-লক: বন্ধ'}
             </span>
           </button>
+
+          {onHuntAllNow && (
+            <button
+              type="button"
+              onClick={onHuntAllNow}
+              title={
+                lang === 'en'
+                  ? 'Immediately lock the earliest open date and dispatch booking confirmation across all live date tabs'
+                  : 'সব লাইভ ডেট ট্যাবে সাথে সাথে সর্বপ্রথম ফাঁকা তারিখ লক করে বুকিং কনফার্মেশন পাঠান'
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-cyan-500/60 bg-cyan-600 hover:bg-cyan-700 text-white px-2.5 py-1 text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Zap className="h-3 w-3 shrink-0" />
+              <span>{lang === 'en' ? 'Hunt All Now' : 'সব ট্যাবে হান্ট'}</span>
+            </button>
+          )}
+
+          {effectiveClaimCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowTimeline((prev) => !prev)}
+              title={
+                lang === 'en'
+                  ? 'Toggle per-profile slot lock & conflict timeline'
+                  : 'প্রোফাইল অনুযায়ী স্লট লক ও সংঘর্ষ টাইমলাইন দেখুন'
+              }
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-mono font-bold whitespace-nowrap cursor-pointer transition-colors ${
+                showTimeline
+                  ? 'border-emerald-500 bg-emerald-500 text-slate-950'
+                  : 'border-emerald-500/40 bg-emerald-500/12 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20'
+              }`}
+            >
+              <Lock className="h-2.5 w-2.5 shrink-0" />
+              <span>
+                {lang === 'en'
+                  ? `${effectiveClaimCount} Locked · Timeline`
+                  : `${effectiveClaimCount}টি লক · টাইমলাইন`}
+              </span>
+            </button>
+          )}
 
           <div className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-[#0A1320] px-1.5 py-0.5">
             <Clock className="h-3 w-3 text-slate-400 shrink-0" />
@@ -221,6 +283,52 @@ export function SlotLockControlBar({
             <RotateCcw className="h-3 w-3 shrink-0" />
             <span>{lang === 'en' ? 'Pay Auto-Retry' : 'পেমেন্ট অটো-রিট্রাই'}</span>
           </button>
+
+          {config.autoRetryPaymentLoad && (
+            <div className="inline-flex items-center gap-1 rounded-md border border-violet-500/35 bg-white/85 dark:bg-[#0A1320] px-1.5 py-0.5 text-[10px]">
+              <label className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 font-semibold">
+                <span className="sr-only">Max retries</span>
+                <select
+                  value={config.paymentAutoRetryMax ?? 3}
+                  onChange={(e) =>
+                    onChange({
+                      ...config,
+                      paymentAutoRetryMax: Math.max(1, Math.min(10, Number(e.target.value) || 3)),
+                    })
+                  }
+                  aria-label={lang === 'en' ? 'Max payment auto-retries' : 'সর্বোচ্চ অটো-রিট্রাই'}
+                  className="bg-transparent font-mono font-bold text-violet-800 dark:text-violet-300 outline-none cursor-pointer"
+                >
+                  {[1, 2, 3, 5, 8, 10].map((n) => (
+                    <option key={n} value={n} className="bg-white dark:bg-[#0B1422] text-slate-900 dark:text-slate-100">
+                      {n}x
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <span className="text-slate-400">·</span>
+              <label className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 font-semibold">
+                <span className="sr-only">Retry delay seconds</span>
+                <select
+                  value={config.paymentAutoRetryDelaySec ?? 3}
+                  onChange={(e) =>
+                    onChange({
+                      ...config,
+                      paymentAutoRetryDelaySec: Math.max(1, Math.min(15, Number(e.target.value) || 3)),
+                    })
+                  }
+                  aria-label={lang === 'en' ? 'Payment auto-retry delay seconds' : 'অটো-রিট্রাই বিরতি (সেকেন্ড)'}
+                  className="bg-transparent font-mono font-bold text-violet-800 dark:text-violet-300 outline-none cursor-pointer"
+                >
+                  {[1, 2, 3, 5, 8, 10, 15].map((s) => (
+                    <option key={s} value={s} className="bg-white dark:bg-[#0B1422] text-slate-900 dark:text-slate-100">
+                      {s}s
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          )}
         </div>
       </div>
 
@@ -349,6 +457,103 @@ export function SlotLockControlBar({
               </button>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Per-Profile Slot Lock & Conflict Timeline */}
+      {showTimeline && (
+        <div className="rounded-md border border-slate-200 dark:border-slate-800 bg-white/85 dark:bg-[#070E17] p-2.5 space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-[10.5px] font-bold text-slate-700 dark:text-slate-300">
+            <span className="inline-flex items-center gap-1.5">
+              <ShieldCheck className="h-3.5 w-3.5 text-cyan-500" />
+              {lang === 'en'
+                ? 'Per-Profile Slot Lock & Conflict Timeline'
+                : 'প্রোফাইল অনুযায়ী স্লট লক ও সংঘর্ষ টাইমলাইন'}
+            </span>
+            <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+              {liveClaims.length} {lang === 'en' ? 'active' : 'সক্রিয়'}
+            </span>
+          </div>
+
+          {liveClaims.length === 0 ? (
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 py-1">
+              {lang === 'en'
+                ? 'No active profile slot locks right now.'
+                : 'এই মুহূর্তে কোনো সক্রিয় স্লট লক নেই।'}
+            </div>
+          ) : (
+            <div className="space-y-1 max-h-40 overflow-y-auto">
+              {liveClaims.map((claim) => {
+                const remSec = getSlotLockHoldRemainingSec(claim, nowMs);
+                const dateKey = (claim.date || claim.slotKey || '').split('|')[0].trim().toUpperCase();
+                const isSharedDate = Boolean(dateKey && (conflictSlotCounts[dateKey] || 0) > 1);
+                const isPayLocked = claim.status === 'payment_locked';
+                return (
+                  <div
+                    key={`${claim.profileId}-${claim.slotKey}`}
+                    className={`flex flex-wrap items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-[11px] ${
+                      isPayLocked
+                        ? 'border-emerald-500/45 bg-emerald-500/[0.08]'
+                        : isSharedDate
+                        ? 'border-amber-500/45 bg-amber-500/[0.08]'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0D1624]'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
+                      <span
+                        className={`h-2 w-2 rounded-full shrink-0 ${
+                          isPayLocked ? 'bg-emerald-500 animate-pulse' : isSharedDate ? 'bg-amber-500' : 'bg-cyan-500'
+                        }`}
+                      />
+                      <span className="font-bold text-slate-900 dark:text-slate-100 truncate max-w-[140px]">
+                        {claim.profileLabel || claim.profileId}
+                      </span>
+                      <span className="font-mono text-[10.5px] font-semibold text-slate-600 dark:text-slate-300 tabular-nums">
+                        {claim.date || '—'}
+                        {claim.timeSlot ? ` · ${claim.timeSlot}` : ''}
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-mono text-[9.5px] font-bold uppercase ${
+                          isPayLocked
+                            ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                            : isSharedDate
+                            ? 'bg-amber-500/20 text-amber-800 dark:text-amber-300'
+                            : 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                        }`}
+                      >
+                        {isPayLocked
+                          ? lang === 'en'
+                            ? 'Payment Hold'
+                            : 'পেমেন্ট হোল্ড'
+                          : isSharedDate
+                          ? lang === 'en'
+                            ? 'Conflict Guarded'
+                            : 'সংঘর্ষ সুরক্ষিত'
+                          : lang === 'en'
+                          ? 'Claimed'
+                          : 'লক করা'}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="font-mono text-[10.5px] font-bold tabular-nums text-slate-700 dark:text-slate-200">
+                        {formatHoldCountdown(remSec)}
+                      </span>
+                      {onFocusPaymentTab && ((claim.tabId ?? 0) > 0 || Boolean(claim.paymentUrl)) && (
+                        <button
+                          type="button"
+                          onClick={() => onFocusPaymentTab(claim.tabId ?? 0, claim.paymentUrl)}
+                          className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1421] px-1.5 py-0.5 text-[10px] font-bold text-slate-700 dark:text-slate-200 hover:border-cyan-500 cursor-pointer"
+                        >
+                          {lang === 'en' ? 'Tab' : 'ট্যাব'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
     </div>

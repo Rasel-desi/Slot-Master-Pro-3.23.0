@@ -877,6 +877,18 @@ export async function exportChromeExtensionZip(
           </div>
         </div>
 
+        <div class="card" id="stuckUrlCard">
+          <div class="row">
+            <label class="lbl" id="lblStuckUrl" for="stuckPageUrlInput">Stuck Page URL</label>
+            <button id="stuckGrabTabBtn" type="button" class="chip">Active Tab</button>
+          </div>
+          <div class="pair-row mt-6">
+            <input id="stuckPageUrlInput" type="url" placeholder="https://payment.ivacbd.com/..." />
+            <button id="stuckOpenNewTabBtn" type="button" class="chip chip-emerald">New Tab</button>
+            <button id="stuckCopyCookiesBtn" type="button" class="chip">Copy Cookies</button>
+          </div>
+        </div>
+
         <div class="metrics">
           <div class="kpi"><span id="mAttempts">0</span><small id="lblAtt">Attempts</small></div>
           <div class="kpi"><span id="mCycle">1</span><small id="lblCyc">Cycle</small></div>
@@ -899,6 +911,14 @@ export async function exportChromeExtensionZip(
               <button id="runFillOtpBtn" type="button" class="chip chip-emerald">Fill Tab</button>
             </div>
           </div>
+        </div>
+
+        <div class="card" id="popupHealSummaryCard">
+          <div class="row">
+            <span class="lbl" id="lblHealSummary">Auto-Heal Summary</span>
+            <span class="hint-tag mono" id="healSummaryCounts">0 healed · 0 blocked · 0 err</span>
+          </div>
+          <div id="healSummaryList" class="stack mt-6"></div>
         </div>
 
         <div class="card">
@@ -1142,6 +1162,13 @@ export async function exportChromeExtensionZip(
 
         <div class="card">
           <div class="row">
+            <span class="lbl" id="lblOtpByProfile">Per-Profile Latest OTP &amp; SIM</span>
+          </div>
+          <div id="otpByProfileList" class="stack mt-6"></div>
+        </div>
+
+        <div class="card">
+          <div class="row">
             <span class="lbl" id="lblOtpHist">Recent OTP History</span>
             <button id="clearOtpHistBtn" type="button" class="chip">Clear</button>
           </div>
@@ -1273,18 +1300,20 @@ html.light .stage-val { color: #059669; }
 .mb-4 { margin-bottom: 4px; }
 .mb-6 { margin-bottom: 6px; }
 
-select, input[type="text"], input[type="email"], input[type="tel"], input[type="date"], input[type="password"], input[type="number"], textarea {
+select, input[type="text"], input[type="url"], input[type="email"], input[type="tel"], input[type="date"], input[type="password"], input[type="number"], textarea {
   width: 100%; padding: 6px 8px; border-radius: 7px;
   background: #070e17; color: #f8fafc; border: 1px solid #334155; font-size: 12px;
   color-scheme: dark;
 }
 textarea { font-family: ui-monospace, monospace; font-size: 10px; margin-top: 7px; resize: vertical; }
-html.light select, html.light input[type="text"], html.light input[type="email"], html.light input[type="tel"], html.light input[type="date"], html.light input[type="password"], html.light input[type="number"], html.light textarea {
+html.light select, html.light input[type="text"], html.light input[type="url"], html.light input[type="email"], html.light input[type="tel"], html.light input[type="date"], html.light input[type="password"], html.light input[type="number"], html.light textarea {
   background: #f8fafc; color: #0f172a; border-color: #cbd5e1; color-scheme: light;
 }
 #profileSelect { margin-top: 5px; }
 .pair-row { display: flex; align-items: center; gap: 5px; }
-.pair-row input { flex: 1; font-family: ui-monospace, monospace; font-weight: 700; }
+.pair-row input { flex: 1; min-width: 0; font-family: ui-monospace, monospace; font-weight: 700; }
+.pair-row button { flex-shrink: 0; white-space: nowrap; }
+#stuckPageUrlInput { font-weight: 500; font-size: 11px; }
 
 /* Inline Name + PDF #1 Upload Input Group (Matches Web App) */
 .name-pdf-group {
@@ -1443,6 +1472,7 @@ let profiles = [];
 let activeProfileId = '';
 let vaultItems = [];
 let otpHistory = [];
+let otpByProfile = {};
 let latestOtpRecord = null;
 let relayStatus = 'idle';
 let relayError = '';
@@ -2726,7 +2756,113 @@ function renderOtpUI(rec, autoOn) {
   }
 }
 
+function maskPopupPhone(raw) {
+  const d = String(raw || '').replace(/\\D/g, '');
+  if (d.length < 10) return '';
+  const p = d.length >= 11 ? d.slice(-11) : '0' + d.slice(-10);
+  return \`\${p.slice(0, 3)}••••\${p.slice(-4)}\`;
+}
+
+function renderOtpByProfile() {
+  const wrap = $('otpByProfileList');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  if (!Array.isArray(profiles) || profiles.length === 0) {
+    wrap.innerHTML = \`<div class="meta-line">\${lang === 'en' ? 'No profiles saved yet.' : 'এখনো কোনো প্রোফাইল নেই।'}</div>\`;
+    return;
+  }
+  profiles.forEach((p) => {
+    const pid = String(p.id || '');
+    const rec = otpByProfile && typeof otpByProfile === 'object' ? otpByProfile[pid] : null;
+    const rawSim = p.simPhone || p.phone || (p.extractedApplicant && p.extractedApplicant.mobileNo) || '';
+    const maskedSim = maskPopupPhone(rawSim);
+    const row = document.createElement('div');
+    row.className = 'item-card';
+    const top = document.createElement('div');
+    top.className = 'row';
+    const left = document.createElement('div');
+    left.style.minWidth = '0';
+    const nameEl = document.createElement('strong');
+    nameEl.style.fontSize = '11.5px';
+    nameEl.textContent = String(p.label || p.applicantName || pid);
+    const simEl = document.createElement('div');
+    simEl.className = 'item-sub mono';
+    simEl.textContent = maskedSim ? \`SIM: \${maskedSim}\` : (lang === 'en' ? 'SIM: Not set' : 'SIM: সেট নেই');
+    left.append(nameEl, simEl);
+
+    const right = document.createElement('div');
+    right.className = 'btn-group';
+    if (rec && rec.otpCode) {
+      const otpBadge = document.createElement('strong');
+      otpBadge.className = 'mono';
+      otpBadge.style.fontSize = '12.5px';
+      otpBadge.style.color = rec.consumed ? '#94a3b8' : '#34d399';
+      otpBadge.textContent = String(rec.otpCode);
+      const fillBtn = document.createElement('button');
+      fillBtn.type = 'button';
+      fillBtn.className = 'chip chip-emerald';
+      fillBtn.textContent = lang === 'en' ? 'Fill' : 'ফিল';
+      fillBtn.addEventListener('click', () =>
+        sendMsg({ type: 'FILL_OTP_ACTIVE_TAB', otpCode: rec.otpCode, profileId: pid })
+      );
+      right.append(otpBadge, fillBtn);
+    } else {
+      const waitTag = document.createElement('span');
+      waitTag.className = 'hint-tag';
+      waitTag.textContent = lang === 'en' ? 'Waiting' : 'অপেক্ষায়';
+      right.append(waitTag);
+    }
+    top.append(left, right);
+    row.append(top);
+    if (rec && rec.otpCode) {
+      const sub = document.createElement('div');
+      sub.className = 'item-sub';
+      const tsLabel = rec.receivedAt ? new Date(rec.receivedAt).toLocaleTimeString() : '';
+      const statusTxt = rec.consumed
+        ? (lang === 'en' ? 'Used' : 'ব্যবহৃত')
+        : (lang === 'en' ? 'Ready' : 'প্রস্তুত');
+      sub.textContent = \`\${rec.kind || 'login'} · \${statusTxt}\${tsLabel ? ' · ' + tsLabel : ''}\`;
+      row.append(sub);
+    }
+    wrap.appendChild(row);
+  });
+}
+
+function renderPopupHealSummary(logs) {
+  const countsEl = $('healSummaryCounts');
+  const listEl = $('healSummaryList');
+  if (!countsEl || !listEl) return;
+  const arr = Array.isArray(logs) ? logs.map((x) => String(x || '')) : [];
+  const healLines = arr.filter((l) => /heal|recover|auto-retry|retried|reloaded|update|resolved|resumed/i.test(l));
+  const blockedLines = arr.filter((l) => /blocked otp|mismatch|ambiguous/i.test(l));
+  const errLines = arr.filter((l) => /error|http 5|502|503|504|429|timeout|expired/i.test(l));
+  countsEl.textContent =
+    lang === 'bn'
+      ? \`\${healLines.length} সমাধান · \${blockedLines.length} ব্লক · \${errLines.length} ইরর\`
+      : \`\${healLines.length} healed · \${blockedLines.length} blocked · \${errLines.length} err\`;
+  listEl.innerHTML = '';
+  const highlights = arr
+    .filter((l) => /heal|recover|auto-retry|blocked otp|update|resolved|expired|error|429|500|502|503|504/i.test(l))
+    .slice(0, 2);
+  if (highlights.length === 0) {
+    listEl.innerHTML = \`<div class="meta-line">\${lang === 'en' ? 'No errors or auto-heals logged yet.' : 'এখনো কোনো ইরর বা অটো-সমাধান লগ হয়নি।'}</div>\`;
+    return;
+  }
+  highlights.forEach((line) => {
+    const div = document.createElement('div');
+    div.className = 'item-sub mono';
+    div.style.padding = '3px 6px';
+    div.style.borderRadius = '6px';
+    div.style.background = 'rgba(15,23,42,.65)';
+    div.style.border = '1px solid #1e3a5f';
+    div.style.wordBreak = 'break-word';
+    div.textContent = line;
+    listEl.appendChild(div);
+  });
+}
+
 function renderOtpHistory() {
+  renderOtpByProfile();
   const wrap = $('otpHistoryList');
   wrap.innerHTML = '';
   if (!Array.isArray(otpHistory) || otpHistory.length === 0) {
@@ -2747,12 +2883,18 @@ function renderOtpHistory() {
     btn.type = 'button';
     btn.className = 'chip chip-emerald';
     btn.textContent = lang === 'en' ? 'Fill' : 'ফিল';
-    btn.addEventListener('click', () => sendMsg({ type: 'FILL_OTP_ACTIVE_TAB', otpCode: item.otpCode }));
+    btn.addEventListener('click', () =>
+      sendMsg({
+        type: 'FILL_OTP_ACTIVE_TAB',
+        otpCode: item.otpCode,
+        ...(item.targetProfileId ? { profileId: item.targetProfileId } : {}),
+      })
+    );
     top.append(code, btn);
 
     const meta = document.createElement('div');
     meta.className = 'item-sub';
-    meta.textContent = \`\${item.sender || 'Android'} · \${item.kind || 'login'} · \${item.receivedAt ? new Date(item.receivedAt).toLocaleTimeString() : ''}\`;
+    meta.textContent = \`\${item.targetProfileLabel ? item.targetProfileLabel + ' · ' : ''}\${item.sender || 'Android'} · \${item.kind || 'login'} · \${item.receivedAt ? new Date(item.receivedAt).toLocaleTimeString() : ''}\`;
     row.append(top, meta);
     wrap.appendChild(row);
   });
@@ -2815,6 +2957,15 @@ function applyLanguageUI() {
   $('pauseBtn').textContent = isBn ? 'পজ' : 'PAUSE';
   $('stopBtn').textContent = isBn ? 'স্টপ' : 'STOP';
   $('stageText').textContent = stageLabel;
+  if ($('lblStuckUrl')) $('lblStuckUrl').textContent = isBn ? 'আটকে যাওয়া পেজের URL' : 'Stuck Page URL';
+  if ($('stuckGrabTabBtn')) $('stuckGrabTabBtn').textContent = isBn ? 'বর্তমান ট্যাব' : 'Active Tab';
+  if ($('stuckOpenNewTabBtn')) $('stuckOpenNewTabBtn').textContent = isBn ? 'নতুন ট্যাব' : 'New Tab';
+  if ($('stuckCopyCookiesBtn')) $('stuckCopyCookiesBtn').textContent = isBn ? 'কুকি কপি' : 'Copy Cookies';
+  if ($('stuckPageUrlInput')) {
+    $('stuckPageUrlInput').placeholder = isBn
+      ? 'পেমেন্ট বা আটকে যাওয়া পেজের লিংক দিন...'
+      : 'Paste stuck payment/IVAC page URL...';
+  }
 
   // Profiles Tab & Editor
   $('lblProfilesHeading').textContent = isBn ? 'সেভ করা প্রোফাইলসমূহ' : 'Saved Profiles';
@@ -2937,6 +3088,7 @@ async function initPopup() {
     'autoOtpSync',
     'lastReceivedOtp',
     'otpHistory',
+    'otpByProfile',
     'relayStatus',
     'relayError',
     'appEnabled',
@@ -2982,6 +3134,7 @@ async function initPopup() {
   activeProfileId = store.activeProfileId || profiles[0]?.id || '';
   vaultItems = Array.isArray(store.vaultItems) ? store.vaultItems : [];
   otpHistory = Array.isArray(store.otpHistory) ? store.otpHistory : [];
+  otpByProfile = store.otpByProfile && typeof store.otpByProfile === 'object' ? store.otpByProfile : {};
 
   lang = store.uiLang === 'bn' ? 'bn' : 'en';
   if (store.uiTheme === 'light') {
@@ -3032,10 +3185,15 @@ async function initPopup() {
 
   const autoOn = store.autoOtpSync !== false;
   $('autoOtpToggle').checked = autoOn;
+  if ($('stuckPageUrlInput') && typeof store.lastStuckPageUrl === 'string') {
+    $('stuckPageUrlInput').value = store.lastStuckPageUrl;
+  }
 
   applyLanguageUI();
   updateProgressBar();
   renderLogs(store.activityLogs || []);
+  renderPopupHealSummary(store.activityLogs || []);
+  renderOtpByProfile();
   refreshPortalStatus();
 
   const reqTab = urlParams.get('tab') || store.lastPopupTab;
@@ -3100,6 +3258,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
     otpHistory = Array.isArray(changes.otpHistory.newValue) ? changes.otpHistory.newValue : [];
     renderOtpHistory();
   }
+  if (changes.otpByProfile) {
+    otpByProfile =
+      changes.otpByProfile.newValue && typeof changes.otpByProfile.newValue === 'object'
+        ? changes.otpByProfile.newValue
+        : {};
+    renderOtpByProfile();
+  }
   if (changes.relayStatus) relayStatus = changes.relayStatus.newValue || 'idle';
   if (changes.relayError) relayError = changes.relayError.newValue || '';
   if (changes.appEnabled) {
@@ -3121,7 +3286,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
     stageLabel = changes.stageLabel.newValue || 'Idle · Ready';
     $('stageText').textContent = stageLabel;
   }
-  if (changes.activityLogs) renderLogs(changes.activityLogs.newValue || []);
+  if (changes.activityLogs) {
+    renderLogs(changes.activityLogs.newValue || []);
+    renderPopupHealSummary(changes.activityLogs.newValue || []);
+  }
   updateProgressBar();
   renderOtpUI(latestOtpRecord, $('autoOtpToggle').checked);
   $('startBtn').textContent = ivacState === 'running' ? (lang === 'bn' ? 'চলছে' : 'RUNNING') : (lang === 'bn' ? 'স্টার্ট' : 'START');
@@ -3217,6 +3385,122 @@ $('stopBtn').addEventListener('click', async () => {
   await appendLog(lang === 'en' ? 'Workflow stopped.' : 'ওয়ার্কফ্লো বন্ধ করা হয়েছে।');
 });
 
+function normalizePopupHttpUrl(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (/^(javascript|data|vbscript|file|blob):/i.test(trimmed)) return '';
+  const candidate = /^https?:\\/\\//i.test(trimmed) ? trimmed : 'https://' + trimmed;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (!parsed.hostname || !parsed.hostname.includes('.')) return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+if ($('stuckPageUrlInput')) {
+  $('stuckPageUrlInput').addEventListener('input', (e) => {
+    chrome.storage.local.set({ lastStuckPageUrl: e.target.value || '' });
+  });
+}
+
+if ($('stuckGrabTabBtn')) {
+  $('stuckGrabTabBtn').addEventListener('click', async () => {
+    try {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      const activeUrl = tabs && tabs[0] && tabs[0].url ? String(tabs[0].url) : '';
+      const safe = normalizePopupHttpUrl(activeUrl);
+      if (!safe) {
+        await appendLog(
+          lang === 'en'
+            ? 'Active tab does not have an http(s) URL.'
+            : 'বর্তমান ট্যাবে বৈধ http/https লিংক পাওয়া যায়নি।'
+        );
+        return;
+      }
+      $('stuckPageUrlInput').value = safe;
+      await chrome.storage.local.set({ lastStuckPageUrl: safe });
+      await appendLog(
+        lang === 'en'
+          ? \`Captured active tab URL: \${safe}\`
+          : \`বর্তমান ট্যাবের লিংক নেওয়া হয়েছে: \${safe}\`
+      );
+    } catch {
+      await appendLog(lang === 'en' ? 'Could not read active tab URL.' : 'বর্তমান ট্যাবের লিংক পড়া যায়নি।');
+    }
+  });
+}
+
+if ($('stuckOpenNewTabBtn')) {
+  $('stuckOpenNewTabBtn').addEventListener('click', async () => {
+    const raw = $('stuckPageUrlInput') ? $('stuckPageUrlInput').value : '';
+    const safeUrl = normalizePopupHttpUrl(raw);
+    if (!safeUrl) {
+      await appendLog(
+        lang === 'en'
+          ? 'Paste a valid http:// or https:// page URL first.'
+          : 'আগে একটি সঠিক http:// বা https:// লিংক বক্সে দিন।'
+      );
+      return;
+    }
+    $('stuckPageUrlInput').value = safeUrl;
+    await chrome.storage.local.set({ lastStuckPageUrl: safeUrl });
+    const resp = await sendMsg({ type: 'OPEN_URL_NEW_TAB', url: safeUrl });
+    if (resp && resp.ok) {
+      beep(1);
+      await appendLog(
+        lang === 'en'
+          ? \`Opened stuck URL in new tab: \${safeUrl}\`
+          : \`আটকে যাওয়া লিংক নতুন ট্যাবে খোলা হয়েছে: \${safeUrl}\`
+      );
+    } else {
+      await appendLog(
+        lang === 'en'
+          ? \`Could not open new tab (\${(resp && resp.error) || 'error'}).\`
+          : \`নতুন ট্যাব খোলা যায়নি (\${(resp && resp.error) || 'error'})।\`
+      );
+    }
+  });
+}
+
+if ($('stuckCopyCookiesBtn')) {
+  $('stuckCopyCookiesBtn').addEventListener('click', async () => {
+    const raw = $('stuckPageUrlInput') ? $('stuckPageUrlInput').value : '';
+    const safeUrl = normalizePopupHttpUrl(raw);
+    const resp = await sendMsg({ type: 'CAPTURE_URL_COOKIES', url: safeUrl });
+    const payload = (resp && (resp.json || resp.header)) || '';
+    if (resp && resp.ok && payload) {
+      try {
+        await navigator.clipboard.writeText(payload);
+        beep(1);
+        const btn = $('stuckCopyCookiesBtn');
+        const oldText = btn.textContent;
+        btn.textContent = lang === 'bn' ? \`কপি (\${resp.count})\` : \`Copied (\${resp.count})\`;
+        setTimeout(() => {
+          btn.textContent = lang === 'bn' ? 'কুকি কপি' : 'Copy Cookies';
+        }, 2000);
+        await appendLog(
+          lang === 'en'
+            ? \`Copied \${resp.count} cookie(s) for manual tab recovery.\`
+            : \`ম্যানুয়াল ট্যাব রিকভারির জন্য \${resp.count}টি কুকি কপি করা হয়েছে।\`
+        );
+      } catch {
+        await appendLog(
+          lang === 'en' ? 'Clipboard permission blocked.' : 'ক্লিপবোর্ডে কপি করা যায়নি।'
+        );
+      }
+    } else {
+      await appendLog(
+        lang === 'en'
+          ? 'No active cookies found for this URL or ivacbd.com.'
+          : 'এই URL বা ivacbd.com-এর কোনো অ্যাক্টিভ কুকি পাওয়া যায়নি।'
+      );
+    }
+  });
+}
+
 $('clearLogBtn').addEventListener('click', async () => {
   await chrome.storage.local.set({ activityLogs: [] });
   renderLogs([]);
@@ -3304,7 +3588,8 @@ $('manualFillOtpBtn').addEventListener('click', async () => {
 
 $('clearOtpHistBtn').addEventListener('click', async () => {
   otpHistory = [];
-  await chrome.storage.local.set({ otpHistory: [], lastReceivedOtp: null });
+  otpByProfile = {};
+  await chrome.storage.local.set({ otpHistory: [], otpByProfile: {}, lastReceivedOtp: null });
   latestOtpRecord = null;
   renderOtpHistory();
   renderOtpUI(null, $('autoOtpToggle').checked);
@@ -4133,24 +4418,152 @@ async function findTargetWebTab(_preferPortal) {
   }
 }
 
+function extractBgLast10Digits(raw) {
+  const d = String(raw || '').replace(/\\D/g, '');
+  return d.length >= 10 ? d.slice(-10) : d;
+}
+
+function getProfileAllPhone10(p, includeWallet) {
+  if (!p || typeof p !== 'object') return [];
+  const out = new Set();
+  const push = (v) => {
+    const d = extractBgLast10Digits(v);
+    if (d.length >= 10) out.add(d);
+  };
+  push(p.simPhone);
+  push(p.phone);
+  push(p.extractedApplicant && p.extractedApplicant.mobileNo);
+  if (includeWallet) push(p.paymentWalletNumber);
+  return Array.from(out);
+}
+
+function matchProfileStrictForOtp(candidate, matchedCode, profiles, fallbackActiveProfile) {
+  const list = Array.isArray(profiles) ? profiles.filter((p) => p && typeof p === 'object' && !p.isDemo) : [];
+  const isPayment = candidate && candidate.kind === 'payment';
+  const sim10 = extractBgLast10Digits(candidate && candidate.simPhone);
+
+  const pickByTabStage = (arr) => {
+    if (arr.length <= 1) return arr[0] || null;
+    const scored = arr.map((p) => {
+      const pid = String(p.id || '');
+      let score = 0;
+      for (const [tid, mappedPid] of tabProfileMap.entries()) {
+        if (String(mappedPid || '') !== pid) continue;
+        const st = String(tabStageMap.get(tid) || '').toLowerCase();
+        if (isPayment && st.includes('pay')) score += 100;
+        if (st.includes('otp') || st.includes('verify')) score += 50;
+        score += 10;
+      }
+      return { p, score };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    return scored[0] ? scored[0].p : arr[0];
+  };
+
+  // 1) Payment OTP: match wallet number FIRST
+  if (isPayment && sim10.length >= 10 && list.length > 0) {
+    const walletHits = list.filter((p) => {
+      const w = extractBgLast10Digits(p.paymentWalletNumber || p.simPhone || '');
+      return w.length >= 10 && w === sim10;
+    });
+    if (walletHits.length > 0) {
+      return { profile: pickByTabStage(walletHits), reason: 'wallet_match' };
+    }
+  }
+
+  // 2) Exact SIM / primary mobile match across ALL profiles
+  if (sim10.length >= 10 && list.length > 0) {
+    const simHits = list.filter((p) => getProfileAllPhone10(p, true).includes(sim10));
+    if (simHits.length > 0) {
+      return { profile: pickByTabStage(simHits), reason: 'sim_match' };
+    }
+    // Check fallback activeProfile only if its own phone explicitly matches
+    if (fallbackActiveProfile && getProfileAllPhone10(fallbackActiveProfile, true).includes(sim10)) {
+      return { profile: fallbackActiveProfile, reason: 'active_sim_match' };
+    }
+    // Incoming SMS has a known phone number that does NOT match ANY profile -> STRICT BLOCK (never leak!)
+    const anyProfileHasPhone = list.some((p) => getProfileAllPhone10(p, true).length > 0);
+    if (anyProfileHasPhone || list.length > 1) {
+      return { profile: null, reason: 'blocked_unknown_sim' };
+    }
+  }
+
+  // 3) No SIM metadata in SMS: allow pairing-code fallback ONLY if uniquely mapped to 1 profile
+  const normCode = normalizeBgPairingCode(matchedCode);
+  if (normCode && list.length > 0) {
+    const codeHits = list.filter((p) => normalizeBgPairingCode(p.androidPairingCode) === normCode);
+    if (codeHits.length === 1) {
+      return { profile: codeHits[0], reason: 'unique_pairing_code' };
+    }
+    if (codeHits.length > 1) {
+      return { profile: null, reason: 'ambiguous_pairing_code' };
+    }
+  }
+
+  // 4) Single-profile workspace fallback only
+  if (list.length === 1) {
+    return { profile: list[0], reason: 'single_profile' };
+  }
+  if (list.length === 0 && fallbackActiveProfile) {
+    return { profile: fallbackActiveProfile, reason: 'fallback_active' };
+  }
+  return { profile: null, reason: 'ambiguous_multi_profile' };
+}
+
+async function sendOtpToTargetProfileTabs(payload) {
+  const targetPid = String(payload && payload.targetProfileId || '');
+  const tabs = await chrome.tabs.query({});
+  const portalTabs = tabs.filter((t) => t && t.id && isPortalUrl(t.url));
+  if (targetPid) {
+    const boundTabs = portalTabs.filter((t) => String(tabProfileMap.get(t.id) || '') === targetPid);
+    if (boundTabs.length > 0) {
+      let delivered = 0;
+      for (const tab of boundTabs) {
+        const res = await sendToTabWithAutoInject(tab.id, payload);
+        if (res && res.ok !== false && res.filled !== false) delivered += 1;
+        else if (res && res.ok !== false && res.skipped !== 'profile_mismatch') delivered += 1;
+      }
+      return { hits: delivered, usedBound: true };
+    }
+  }
+  // Unbound fallback: send with full strict ownership metadata so content.js ONLY fills the exact matching profile tab
+  let delivered = 0;
+  for (const tab of portalTabs) {
+    const res = await sendToTabWithAutoInject(tab.id, payload);
+    if (res && res.ok !== false && res.skipped !== 'profile_mismatch') delivered += 1;
+  }
+  return { hits: delivered, usedBound: false };
+}
+
 async function injectOtpIntoActiveTab(otpCode, autoSubmit, options) {
   const cleanOtp = String(otpCode || '').trim();
   if (!cleanOtp) return { ok: false, error: 'Empty OTP' };
   const forceManual = Boolean(options && options.forceManual);
   const source = (options && options.source) || (forceManual ? 'manual' : 'auto');
+  const targetProfileId = String((options && options.targetProfileId) || '');
+  const targetPhone = String((options && options.targetPhone) || '');
+  const targetWalletPhone = String((options && options.targetWalletPhone) || '');
+  const simPhone = String((options && options.simPhone) || '');
+  const pairingCode = String((options && options.pairingCode) || '');
+  const kind = String((options && options.kind) || 'login');
 
-  const portalHits = await broadcastToPortalTabs({
+  const routeRes = await sendOtpToTargetProfileTabs({
     type: 'EXT_FILL_OTP',
     otp: cleanOtp,
     autoSubmit: autoSubmit !== false,
     forceManual,
     source,
+    targetProfileId,
+    targetPhone,
+    targetWalletPhone,
+    simPhone,
+    pairingCode,
+    kind,
   });
 
-  // If content.js on the portal tab already received EXT_FILL_OTP, do NOT also run executeScript
-  // (avoids double-filling & double-clicking Verify/Sign-In in a loop).
-  if (portalHits > 0) {
-    return { ok: true, note: 'Sent to portal tabs' };
+  // If content.js received the targeted OTP (or if strict profile targeting is active), do NOT run blind executeScript fallback
+  if (routeRes.hits > 0 || targetProfileId) {
+    return { ok: routeRes.hits > 0, note: routeRes.hits > 0 ? 'Sent to matching profile tab' : 'Waiting for matching profile tab' };
   }
 
   try {
@@ -4230,7 +4643,7 @@ async function injectOtpIntoActiveTab(otpCode, autoSubmit, options) {
     });
     return { ok: true };
   } catch (err) {
-    return portalHits > 0 ? { ok: true } : { ok: false, error: err?.message || 'Restricted tab' };
+    return routeRes.hits > 0 ? { ok: true } : { ok: false, error: err?.message || 'Restricted tab' };
   }
 }
 
@@ -4412,17 +4825,20 @@ async function pollAndroidOtp() {
     );
     if (normalizedCodes.length === 0) return { ok: true };
 
-    let latestMatched = null;
-    let matchedCode = normalizedCodes[0];
+    // Collect ALL fresh unseen OTPs across all pairing codes so simultaneous multi-number OTPs never drop each other!
+    const matchedQueue = [];
     let anySuccess = false;
     let lastError = '';
 
     for (const code of normalizedCodes) {
-      // Pass expectedPhone when profile has a primary mobile number so mismatched SIM OTPs are ignored
-      const codeProfile = Array.isArray(cfg.profiles)
-        ? cfg.profiles.find((p) => normalizeBgPairingCode(p?.androidPairingCode) === code)
-        : null;
-      const expectedPhoneDigits = String(codeProfile?.phone || '').replace(/\\D/g, '');
+      // Only send expectedPhone when EXACTLY ONE profile uses this pairing code
+      const codeProfiles = Array.isArray(cfg.profiles)
+        ? cfg.profiles.filter((p) => normalizeBgPairingCode(p?.androidPairingCode) === code)
+        : [];
+      const expectedPhoneDigits =
+        codeProfiles.length === 1
+          ? String(codeProfiles[0]?.simPhone || codeProfiles[0]?.phone || '').replace(/\\D/g, '')
+          : '';
       const expectedParam =
         expectedPhoneDigits.length >= 10
           ? \`&expectedPhone=\${encodeURIComponent(expectedPhoneDigits.slice(-11))}\`
@@ -4462,9 +4878,8 @@ async function pollAndroidOtp() {
             seenBgOtpIds.add(candId);
             continue;
           }
-          if (!latestMatched || Number(candidate.receivedAt || 0) >= Number(latestMatched.receivedAt || 0)) {
-            latestMatched = { ...candidate, id: candId };
-            matchedCode = code;
+          if (!matchedQueue.some((item) => item.candidate.id === candId)) {
+            matchedQueue.push({ candidate: { ...candidate, id: candId }, code });
           }
         }
       }
@@ -4477,105 +4892,136 @@ async function pollAndroidOtp() {
       return { ok: false, error: lastError };
     }
 
-    if (!latestMatched) {
+    if (matchedQueue.length === 0) {
       return { ok: true };
     }
 
-    const latest = latestMatched;
-    const localNow = Date.now();
-    const serverTs = Number(latest.receivedAt || localNow);
-    const prevStore = await chrome.storage.local.get(['otpHistory', 'activeProfile', 'profiles']);
-    const matchedProfile =
-      (Array.isArray(prevStore.profiles)
-        ? prevStore.profiles.find((p) => normalizeBgPairingCode(p?.androidPairingCode) === matchedCode)
-        : null) || prevStore.activeProfile;
-    // Strict profile primary mobile number verification when SIM phone metadata is present
-    const targetPhoneDigits = String(matchedProfile?.phone || '').replace(/\\D/g, '');
-    const incomingSimDigits = String(latest.simPhone || '').replace(/\\D/g, '');
-    if (
-      targetPhoneDigits.length >= 10 &&
-      incomingSimDigits.length >= 10 &&
-      targetPhoneDigits.slice(-10) !== incomingSimDigits.slice(-10)
-    ) {
+    // Dispatch oldest-to-newest so every simultaneous phone number gets its own strict route
+    matchedQueue.sort((a, b) => Number(a.candidate.receivedAt || 0) - Number(b.candidate.receivedAt || 0));
+    const prevStore = await chrome.storage.local.get(['otpHistory', 'otpByProfile', 'activeProfile', 'profiles']);
+    const nextOtpByProfile =
+      prevStore.otpByProfile && typeof prevStore.otpByProfile === 'object' ? { ...prevStore.otpByProfile } : {};
+    let nextHist = Array.isArray(prevStore.otpHistory) ? [...prevStore.otpHistory] : [];
+    let lastAcceptedRecord = null;
+    let lastServerTs = 0;
+
+    for (const entry of matchedQueue) {
+      const latest = entry.candidate;
+      const matchedCode = entry.code;
+      const localNow = Date.now();
+      const serverTs = Number(latest.receivedAt || localNow);
+
+      const matchRes = matchProfileStrictForOtp(
+        latest,
+        matchedCode,
+        prevStore.profiles,
+        prevStore.activeProfile
+      );
+      if (!matchRes.profile) {
+        seenBgOtpIds.add(latest.id);
+        await appendBgLog(
+          \`Blocked OTP \${latest.otpCode} (\${matchRes.reason}) — SIM \${String(latest.simPhone || 'none').slice(-11)} did not uniquely match any profile.\`
+        );
+        continue;
+      }
+
+      const matchedProfile = matchRes.profile;
+      const targetProfileId = String(matchedProfile.id || '');
+      const targetPhoneDigits = String(matchedProfile.simPhone || matchedProfile.phone || '').replace(/\\D/g, '');
+      const targetWalletDigits = String(matchedProfile.paymentWalletNumber || matchedProfile.simPhone || '').replace(/\\D/g, '');
+      const autoFillAllowed = matchedProfile.autoFillOtp !== false;
+
       seenBgOtpIds.add(latest.id);
-      await appendBgLog(
-        \`Blocked OTP \${latest.otpCode}: SIM \${incomingSimDigits.slice(-11)} does not match profile primary phone \${targetPhoneDigits.slice(-11)}.\`
-      );
-      return { ok: true };
+      const otpRecord = {
+        id: latest.id,
+        otpCode: String(latest.otpCode).trim(),
+        sender: latest.sender || 'OTP Forwarder',
+        kind: latest.kind || 'login',
+        pairingCode: matchedCode,
+        simPhone: latest.simPhone || '',
+        targetProfileId,
+        targetProfileLabel: String(matchedProfile.label || matchedProfile.name || targetProfileId),
+        targetPhone: targetPhoneDigits.length >= 10 ? targetPhoneDigits.slice(-11) : '',
+        targetWalletPhone: targetWalletDigits.length >= 10 ? targetWalletDigits.slice(-11) : '',
+        routeReason: matchRes.reason,
+        receivedAt: localNow,
+        serverReceivedAt: serverTs,
+        source: 'webhook',
+        forceManual: false,
+        consumed: false,
+        skipAutoListener: true,
+      };
+
+      if (targetProfileId) {
+        nextOtpByProfile[targetProfileId] = otpRecord;
+      }
+      nextHist = [otpRecord, ...nextHist.filter((x) => x.id !== otpRecord.id)].slice(0, 20);
+      lastAcceptedRecord = otpRecord;
+      lastServerTs = Math.max(lastServerTs, serverTs);
+
+      if (autoFillAllowed) {
+        await safeNotify(
+          latest.kind === 'payment' ? 'Payment OTP Received' : 'Login OTP Received',
+          \`OTP \${otpRecord.otpCode} → \${otpRecord.targetProfileLabel} (\${otpRecord.simPhone || otpRecord.sender})\`,
+          2,
+          'smp-otp-notif',
+          4000
+        );
+        await appendBgLog(\`OTP \${otpRecord.otpCode} strictly routed to \${otpRecord.targetProfileLabel} (\${matchRes.reason}).\`);
+        await injectOtpIntoActiveTab(otpRecord.otpCode, true, {
+          forceManual: false,
+          source: 'auto',
+          targetProfileId: otpRecord.targetProfileId,
+          targetPhone: otpRecord.targetPhone,
+          targetWalletPhone: otpRecord.targetWalletPhone,
+          simPhone: otpRecord.simPhone,
+          pairingCode: otpRecord.pairingCode,
+          kind: otpRecord.kind,
+        });
+      } else {
+        await safeNotify(
+          latest.kind === 'payment' ? 'Payment OTP (Manual)' : 'Login OTP (Manual)',
+          \`OTP \${otpRecord.otpCode} → \${otpRecord.targetProfileLabel} (Manual mode)\`,
+          1,
+          'smp-otp-notif',
+          4000
+        );
+        await appendBgLog(\`OTP \${otpRecord.otpCode} routed to \${otpRecord.targetProfileLabel} (Manual OTP mode).\`);
+      }
+
+      if (latest.id) {
+        fetch(\`\${cfg.relayBaseUrl}/api/otp/ack\`, {
+          method: 'POST',
+          credentials: 'include',
+          redirect: 'manual',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pairingCode: matchedCode, id: latest.id }),
+        }).catch(() => {});
+      }
     }
-    const autoFillAllowed = !matchedProfile || matchedProfile.autoFillOtp !== false;
 
-    seenBgOtpIds.add(latest.id);
-    const nextProcessedIds = Array.from(seenBgOtpIds).slice(-40);
-
-    const otpRecord = {
-      id: latest.id,
-      otpCode: String(latest.otpCode).trim(),
-      sender: latest.sender || 'OTP Forwarder',
-      kind: latest.kind || 'login',
-      pairingCode: matchedCode,
-      simPhone: latest.simPhone || '',
-      targetPhone: targetPhoneDigits.length >= 10 ? targetPhoneDigits.slice(-11) : '',
-      // Always stamp local browser epoch so content.js age checks never drop OTPs on skewed PC clocks
-      receivedAt: localNow,
-      serverReceivedAt: serverTs,
-      source: 'webhook',
-      forceManual: false,
-      consumed: false,
-    };
-
-    const prevHist = Array.isArray(prevStore.otpHistory) ? prevStore.otpHistory : [];
-    const nextHist = [otpRecord, ...prevHist.filter((x) => x.id !== otpRecord.id)].slice(0, 15);
-
-    await chrome.storage.local.set({
-      lastOtpTs: serverTs,
-      lastOtpId: otpRecord.id,
+    const nextProcessedIds = Array.from(seenBgOtpIds).slice(-60);
+    const storageUpdates = {
       processedOtpIds: nextProcessedIds,
-      lastReceivedOtp: otpRecord,
+      otpByProfile: nextOtpByProfile,
       otpHistory: nextHist,
-    });
-
-    updateBadge('otp');
-    setTimeout(() => {
-      (async () => {
-        try {
-          const s = await chrome.storage.local.get(['appEnabled', 'ivacState']);
-          updateBadge(s.appEnabled === false ? 'off' : s.ivacState || 'idle');
-        } catch (_e) {}
-      })();
-    }, 4500);
-
-    if (autoFillAllowed) {
-      await safeNotify(
-        latest.kind === 'payment' ? 'Payment OTP Received' : 'Login OTP Received',
-        \`OTP \${otpRecord.otpCode} from \${otpRecord.sender} — Auto-filled on live page!\`,
-        2,
-        'smp-otp-notif',
-        4000
-      );
-      await appendBgLog(\`OTP \${otpRecord.otpCode} received (\${otpRecord.sender}) & auto-filled on live page.\`);
-      await injectOtpIntoActiveTab(otpRecord.otpCode, true, { forceManual: false, source: 'auto' });
-    } else {
-      await safeNotify(
-        latest.kind === 'payment' ? 'Payment OTP Received (Manual)' : 'Login OTP Received (Manual)',
-        \`OTP \${otpRecord.otpCode} from \${otpRecord.sender} — Manual OTP mode active.\`,
-        1,
-        'smp-otp-notif',
-        4000
-      );
-      await appendBgLog(\`OTP \${otpRecord.otpCode} received (\${otpRecord.sender}) — Manual OTP mode (auto-fill paused).\`);
+    };
+    if (lastAcceptedRecord) {
+      storageUpdates.lastOtpTs = lastServerTs;
+      storageUpdates.lastOtpId = lastAcceptedRecord.id;
+      storageUpdates.lastReceivedOtp = lastAcceptedRecord;
+      updateBadge('otp');
+      setTimeout(() => {
+        (async () => {
+          try {
+            const s = await chrome.storage.local.get(['appEnabled', 'ivacState']);
+            updateBadge(s.appEnabled === false ? 'off' : s.ivacState || 'idle');
+          } catch (_e) {}
+        })();
+      }, 4500);
     }
-
-    if (latest.id) {
-      fetch(\`\${cfg.relayBaseUrl}/api/otp/ack\`, {
-        method: 'POST',
-        credentials: 'include',
-        redirect: 'manual',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pairingCode: matchedCode, id: latest.id }),
-      }).catch(() => {});
-    }
-    return { ok: true, otpCode: otpRecord.otpCode };
+    await chrome.storage.local.set(storageUpdates);
+    return { ok: true, otpCode: lastAcceptedRecord ? lastAcceptedRecord.otpCode : undefined, routedCount: matchedQueue.length };
   } catch (err) {
     const errMsg = err?.message || 'Network error';
     try {
@@ -4739,6 +5185,67 @@ async function reloadTabForWatchdog(tab, reason, staleSec, cfg, stageInfo) {
   return ok;
 }
 
+const tabKeepAliveAtMap = new Map();
+let lastPreDropReloginAlertAt = 0;
+
+function isBstKeepAliveWindow(nowMs) {
+  const bst = new Date(nowMs + 6 * 60 * 60 * 1000);
+  const sec = bst.getUTCHours() * 3600 + bst.getUTCMinutes() * 60 + bst.getUTCSeconds();
+  // 11:45:00 to 14:30:00 BST (UTC+6)
+  return sec >= 11 * 3600 + 45 * 60 && sec <= 14 * 3600 + 30 * 60;
+}
+
+async function runPreDropSessionKeepAlive(ivacTabs, now) {
+  if (!isBstKeepAliveWindow(now)) return;
+  const bst = new Date(now + 6 * 60 * 60 * 1000);
+  const bstSec = bst.getUTCHours() * 3600 + bst.getUTCMinutes() * 60 + bst.getUTCSeconds();
+  const isPreNoon = bstSec < 12 * 3600;
+  for (const tab of ivacTabs) {
+    if (!tab || !tab.id || tab.status === 'loading') continue;
+    const rawUrl = String(tab.url || '').toLowerCase();
+    if (!rawUrl.includes('appointment.ivacbd.com')) continue;
+    if (rawUrl.includes('/login') || rawUrl.includes('/signin') || rawUrl.includes('payment') || rawUrl.includes('pay')) continue;
+    const lastPing = Number(tabKeepAliveAtMap.get(tab.id) || 0);
+    if (now - lastPing < 4 * 60 * 1000) continue; // gentle 4-minute interval per tab
+    tabKeepAliveAtMap.set(tab.id, now);
+    try {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: async () => {
+          try {
+            const resp = await fetch(window.location.origin + '/', {
+              method: 'HEAD',
+              credentials: 'include',
+              cache: 'no-store',
+            });
+            const redir = String(resp.url || '').toLowerCase();
+            return {
+              status: resp.status,
+              redirectedToLogin: redir.includes('/login') || redir.includes('/signin'),
+            };
+          } catch (_e) {
+            return { status: 0, redirectedToLogin: false };
+          }
+        },
+      });
+      const r = results && results[0] && results[0].result;
+      if (r && (r.redirectedToLogin || r.status === 401 || r.status === 403)) {
+        if (isPreNoon && now - lastPreDropReloginAlertAt > 3 * 60 * 1000) {
+          lastPreDropReloginAlertAt = now;
+          const pId = tabProfileMap.get(tab.id) || 'IVAC';
+          chrome.notifications?.create(\`preDropSession_\${now}\`, {
+            type: 'basic',
+            iconUrl: 'icons/icon128.png',
+            title: 'Pre-12:00 Session Expired',
+            message: \`Profile \${pId} needs re-login before the 12:00 PM BST slot drop!\`,
+            priority: 2,
+          });
+        }
+      }
+    } catch (_e) {}
+  }
+}
+
 async function runTabRecoveryWatchdog(_source) {
   if (tabWatchdogBusy) return { ok: true, skipped: true, recovered: 0 };
   tabWatchdogBusy = true;
@@ -4758,12 +5265,20 @@ async function runTabRecoveryWatchdog(_source) {
 
     const now = Date.now();
     for (const tab of ivacTabs) {
+      // Keepalive: prevent Chrome Memory Saver from discarding active IVAC / payment tabs in background
+      if (tab.autoDiscardable !== false && tab.id) {
+        try {
+          chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
+        } catch (_e) {}
+      }
       if (tab.status === 'loading') {
         if (!tabLoadingSinceMap.has(tab.id)) tabLoadingSinceMap.set(tab.id, now);
       } else {
         tabLoadingSinceMap.delete(tab.id);
       }
     }
+    // Gentle 4-minute session keep-alive during 11:45-14:30 BST window
+    runPreDropSessionKeepAlive(ivacTabs, now).catch(() => {});
 
     const prevState = s.tabWatchdogState && typeof s.tabWatchdogState === 'object' ? s.tabWatchdogState : {};
     await chrome.storage.local.set({
@@ -5005,6 +5520,103 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         count: serialized.length,
         json: JSON.stringify(serialized, null, 2),
       };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'CAPTURE_URL_COOKIES') {
+    return runMessageAsync(async () => {
+      if (!chrome.cookies || typeof chrome.cookies.getAll !== 'function') {
+        return { ok: false, count: 0, json: '', header: '', error: 'cookies_permission_missing' };
+      }
+      const normalizeSafeHttp = (raw) => {
+        const trimmed = String(raw || '').trim();
+        if (!trimmed) return '';
+        if (/^(javascript|data|vbscript|file|blob):/i.test(trimmed)) return '';
+        const candidate = /^https?:\\/\\//i.test(trimmed) ? trimmed : 'https://' + trimmed;
+        try {
+          const parsed = new URL(candidate);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+          if (!parsed.hostname || !parsed.hostname.includes('.')) return '';
+          return parsed.toString();
+        } catch {
+          return '';
+        }
+      };
+      const safeUrl = normalizeSafeHttp(msg.url);
+      const collected = [];
+      if (safeUrl) {
+        try {
+          const byUrl = await chrome.cookies.getAll({ url: safeUrl });
+          if (Array.isArray(byUrl)) collected.push(...byUrl);
+        } catch {}
+      }
+      let shouldIncludeIvac = !safeUrl;
+      if (safeUrl) {
+        try {
+          const host = new URL(safeUrl).hostname.toLowerCase();
+          if (host === 'ivacbd.com' || host.endsWith('.ivacbd.com')) {
+            shouldIncludeIvac = true;
+          }
+        } catch {}
+      }
+      if (shouldIncludeIvac || collected.length === 0) {
+        try {
+          const ivacList = await chrome.cookies.getAll({ domain: 'ivacbd.com' });
+          if (Array.isArray(ivacList)) collected.push(...ivacList);
+        } catch {}
+      }
+      const seen = new Set();
+      const deduped = [];
+      for (const c of collected) {
+        const key = \`\${c.domain || ''}|\${c.path || '/'}|\${c.name || ''}\`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        deduped.push({
+          name: c.name,
+          value: c.value,
+          domain: c.domain,
+          path: c.path,
+          secure: Boolean(c.secure),
+          httpOnly: Boolean(c.httpOnly),
+          ...(typeof c.expirationDate === 'number' ? { expirationDate: c.expirationDate } : {}),
+        });
+      }
+      if (deduped.length === 0) {
+        return { ok: false, count: 0, json: '', header: '', url: safeUrl, error: 'no_cookies_found' };
+      }
+      const header = deduped.map((c) => \`\${c.name}=\${c.value}\`).join('; ');
+      return {
+        ok: true,
+        count: deduped.length,
+        json: JSON.stringify(deduped, null, 2),
+        header,
+        url: safeUrl,
+      };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'OPEN_URL_NEW_TAB') {
+    return runMessageAsync(async () => {
+      const trimmed = String(msg.url || '').trim();
+      if (!trimmed || /^(javascript|data|vbscript|file|blob):/i.test(trimmed)) {
+        return { ok: false, error: 'invalid_url' };
+      }
+      const candidate = /^https?:\\/\\//i.test(trimmed) ? trimmed : 'https://' + trimmed;
+      let safeUrl = '';
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return { ok: false, error: 'unsupported_protocol' };
+        }
+        if (!parsed.hostname || !parsed.hostname.includes('.')) {
+          return { ok: false, error: 'invalid_host' };
+        }
+        safeUrl = parsed.toString();
+      } catch {
+        return { ok: false, error: 'invalid_url' };
+      }
+      const tab = await chrome.tabs.create({ url: safeUrl, active: true });
+      return { ok: true, tabId: (tab && tab.id) || 0, url: safeUrl };
     }, sendResponse);
   }
 
@@ -5256,20 +5868,22 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             autoSubmit: msg.autoSubmit !== false,
             forceManual,
             source,
+            targetProfileId: profileId,
           });
           if (res && res.ok) return res;
         }
       }
-      return injectOtpIntoActiveTab(cleanOtp, msg.autoSubmit !== false, { forceManual, source });
+      return injectOtpIntoActiveTab(cleanOtp, msg.autoSubmit !== false, { forceManual, source, targetProfileId: profileId });
     }, sendResponse);
   }
 
   if (msg.type === 'MARK_OTP_CONSUMED') {
     return runMessageAsync(async () => {
-      const prev = await chrome.storage.local.get(['lastReceivedOtp', 'lastSignInProfileId', 'activeProfileId']);
+      const prev = await chrome.storage.local.get(['lastReceivedOtp', 'otpByProfile', 'lastSignInProfileId', 'activeProfileId']);
+      const targetPid = String(msg.profileId || prev.lastSignInProfileId || prev.activeProfileId || '');
       const updates = {
         liveOtpTimerState: {
-          profileId: String(msg.profileId || prev.lastSignInProfileId || prev.activeProfileId || ''),
+          profileId: targetPid,
           active: false,
           otpInputVisible: false,
           remainingSec: 0,
@@ -5279,7 +5893,22 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           updatedAt: Date.now(),
         },
       };
-      if (prev.lastReceivedOtp && typeof prev.lastReceivedOtp === 'object') {
+      // Only mark consumed on this exact profile's stored OTP — never wipe another profile's pending OTP!
+      if (targetPid && prev.otpByProfile && typeof prev.otpByProfile === 'object' && prev.otpByProfile[targetPid]) {
+        updates.otpByProfile = {
+          ...prev.otpByProfile,
+          [targetPid]: {
+            ...prev.otpByProfile[targetPid],
+            consumed: true,
+            consumedAt: Date.now(),
+          },
+        };
+      }
+      if (
+        prev.lastReceivedOtp &&
+        typeof prev.lastReceivedOtp === 'object' &&
+        (!targetPid || !prev.lastReceivedOtp.targetProfileId || String(prev.lastReceivedOtp.targetProfileId) === targetPid)
+      ) {
         updates.lastReceivedOtp = {
           ...prev.lastReceivedOtp,
           consumed: true,
@@ -5496,7 +6125,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return runMessageAsync(async () => {
       const tabId = sender?.tab?.id || 0;
       const alertObj = {
-        id: \`cap-\${Date.now()}\`,
+        id: \`cap-\${tabId}-\${Date.now()}\`,
         active: true,
         tabId,
         profileId: String(msg.profileId || tabProfileMap.get(tabId) || ''),
@@ -5516,13 +6145,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   if (msg.type === 'CAPTCHA_CLEARED') {
     return runMessageAsync(async () => {
+      const tabId = sender?.tab?.id || 0;
       await chrome.storage.local
         .set({
           liveCaptchaAlert: {
-            id: \`cap-clr-\${Date.now()}\`,
+            id: \`cap-clr-\${tabId}-\${Date.now()}\`,
             active: false,
-            tabId: sender?.tab?.id || 0,
-            profileId: String(msg.profileId || ''),
+            tabId,
+            profileId: String(msg.profileId || tabProfileMap.get(tabId) || ''),
             profileLabel: String(msg.profileLabel || ''),
             url: '',
             ts: Date.now(),
@@ -5696,24 +6326,33 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const finalCookies = gathered.length > 0 ? gathered : prevVault;
       const domains = Array.from(new Set(finalCookies.map((c) => String(c.domain || '').replace(/^\\./, '')).filter(Boolean))).slice(0, 8);
       const holdSec = Math.max(60, Math.min(900, Number(meta.holdDurationSec || cfg.holdDurationSec) || 300));
+      const maxRetriesCfg = Math.max(1, Math.min(10, Number(cfg.paymentAutoRetryMax) || 5));
       const prevSnap = s.livePaymentRecoverySnapshot || {};
+      const nextPayUrl = safePayUrl || isSafeHttpsUrlBg(prevSnap.paymentUrl || '') || 'https://payment.ivacbd.com/';
+      const nextProfileId = String(meta.profileId || prevSnap.profileId || '');
+      const sameRecoveryTarget =
+        prevSnap &&
+        prevSnap.status === 'retrying' &&
+        prevSnap.paymentUrl === nextPayUrl &&
+        String(prevSnap.profileId || '') === nextProfileId;
       const snapshot = {
-        id: \`payrec-\${now}-\${Math.random().toString(36).slice(2, 6)}\`,
-        profileId: String(meta.profileId || prevSnap.profileId || ''),
+        id: sameRecoveryTarget && prevSnap.id ? prevSnap.id : \`payrec-\${now}-\${Math.random().toString(36).slice(2, 6)}\`,
+        profileId: nextProfileId,
         profileLabel: String(meta.profileLabel || prevSnap.profileLabel || 'Active Profile'),
         date: String(meta.date || prevSnap.date || ''),
         timeSlot: String(meta.timeSlot || prevSnap.timeSlot || 'Locked Slot'),
         provider: String(meta.provider || prevSnap.provider || 'IVAC'),
-        paymentUrl: safePayUrl || String(prevSnap.paymentUrl || 'https://payment.ivacbd.com/'),
+        paymentUrl: nextPayUrl,
         tabId: Number(meta.tabId || prevSnap.tabId || 0) || undefined,
         cookieCount: finalCookies.length,
         domains,
-        retryCount: 0,
-        maxRetries: 5,
-        lastErrorCode: '',
-        status: 'ready',
-        capturedAt: now,
+        retryCount: sameRecoveryTarget ? Number(prevSnap.retryCount) || 0 : 0,
+        maxRetries: maxRetriesCfg,
+        lastErrorCode: sameRecoveryTarget ? String(prevSnap.lastErrorCode || '') : '',
+        status: sameRecoveryTarget ? 'retrying' : 'ready',
+        capturedAt: sameRecoveryTarget && prevSnap.capturedAt ? prevSnap.capturedAt : now,
         expiresAt: now + holdSec * 1000,
+        ...(sameRecoveryTarget && prevSnap.lastRetryAt ? { lastRetryAt: prevSnap.lastRetryAt } : {}),
       };
       await chrome.storage.local.set({
         livePaymentRecoveryCookieVault: finalCookies,
@@ -5775,6 +6414,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         autoFocusPaymentTab: msg.config.autoFocusPaymentTab !== false,
         preserveSessionCookieOnLock: msg.config.preserveSessionCookieOnLock !== false,
         autoRetryPaymentLoad: msg.config.autoRetryPaymentLoad !== false,
+        paymentAutoRetryMax: Math.max(1, Math.min(10, Number(msg.config.paymentAutoRetryMax) || 3)),
+        paymentAutoRetryDelaySec: Math.max(1, Math.min(15, Number(msg.config.paymentAutoRetryDelaySec) || 3)),
         holdDurationSec: Math.max(60, Math.min(900, Number(msg.config.holdDurationSec) || 300)),
       };
       await chrome.storage.local.set({ slotLockConfig: cfg });
@@ -5785,28 +6426,60 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'RESTORE_PAYMENT_SESSION_AND_RETRY') {
     return runMessageAsync(async () => {
       const now = Date.now();
-      const s = await chrome.storage.local.get(['livePaymentRecoverySnapshot', 'slotLockConfig']);
+      const s = await chrome.storage.local.get(['livePaymentRecoverySnapshot', 'slotLockConfig', 'liveSlotLockHold']);
       const snap = s.livePaymentRecoverySnapshot || null;
+      const cfg = s.slotLockConfig || {};
       const isManual = Boolean(msg.manual);
       const errCode = String(msg.errorCode || 'LOAD_ERR').slice(0, 24);
       if (!snap || !snap.paymentUrl) {
         return { ok: false, error: 'no_recovery_snapshot' };
       }
-      const maxRetries = Math.max(1, Number(snap.maxRetries) || 5);
+      if (!isManual && Number(snap.expiresAt || 0) > 0 && Number(snap.expiresAt) <= now) {
+        return { ok: false, error: 'hold_expired', snapshot: snap };
+      }
+      if (!isManual && snap.lastRetryAt && now - Number(snap.lastRetryAt) < 1200) {
+        return { ok: false, error: 'retry_throttled', snapshot: snap };
+      }
+      const maxRetries = Math.max(1, Math.min(10, Number(snap.maxRetries || cfg.paymentAutoRetryMax) || 5));
       if (!isManual && (snap.retryCount || 0) >= maxRetries) {
         return { ok: false, error: 'max_retries_reached', snapshot: snap };
       }
       const cookieRes = await restorePaymentSessionCookiesBg();
       const nextRetry = isManual ? (snap.retryCount || 0) + 1 : Math.min(maxRetries, (snap.retryCount || 0) + 1);
-      const targetUrl = isSafeHttpsUrlBg(msg.url || '') || isSafeHttpsUrlBg(snap.paymentUrl) || 'https://payment.ivacbd.com/';
+      const targetUrl = isSafeHttpsUrlBg(msg.url || '') || isSafeHttpsUrlBg(snap.paymentUrl) || '';
+      if (!targetUrl) {
+        return { ok: false, error: 'invalid_payment_url', snapshot: snap };
+      }
+      const holdMs = Math.max(60, Math.min(900, Number(cfg.holdDurationSec) || 300)) * 1000;
       const updatedSnap = {
         ...snap,
+        maxRetries,
         retryCount: nextRetry,
         lastErrorCode: errCode,
         status: 'retrying',
         lastRetryAt: now,
+        expiresAt: Math.max(Number(snap.expiresAt) || 0, now + Math.min(holdMs, 180000)),
       };
-      await chrome.storage.local.set({ livePaymentRecoverySnapshot: updatedSnap }).catch(() => {});
+      const curHold = s.liveSlotLockHold || null;
+      const nextHold =
+        !curHold || Number(curHold.expiresAt || 0) <= now
+          ? {
+              slotKey: \`\${String(snap.date || new Date(now).toISOString().slice(0, 10)).split('(')[0].trim().toUpperCase()}|PAY\`,
+              profileId: String(snap.profileId || ''),
+              profileLabel: String(snap.profileLabel || 'Active Profile'),
+              date: String(snap.date || new Date(now).toISOString().slice(0, 10)).split('(')[0].trim(),
+              timeSlot: String(snap.provider || 'Payment Checkout'),
+              status: 'payment_locked',
+              tabId: Number(msg.tabId || sender?.tab?.id || snap.tabId || 0) || undefined,
+              paymentUrl: targetUrl,
+              claimedAt: Number(snap.capturedAt || now),
+              expiresAt: updatedSnap.expiresAt,
+            }
+          : curHold;
+      await chrome.storage.local.set({
+        livePaymentRecoverySnapshot: updatedSnap,
+        liveSlotLockHold: nextHold,
+      }).catch(() => {});
 
       const targetTabId = Number(msg.tabId || sender?.tab?.id || snap.tabId || 0);
       let navigated = false;
@@ -5888,27 +6561,47 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (mer === 'am' && hh === 12) hh = 0;
         slotMins = String(hh * 60 + mm);
       }
-      const slotKey = \`\${dateStr.toUpperCase()}|\${slotMins}\`;
+      const cleanDateKey = dateStr.split('(')[0].trim().toUpperCase();
+      const slotKey = \`\${cleanDateKey}|\${slotMins}\`;
       const profileId = String(msg.profileId || s.activeProfile?.id || sender?.tab?.id || 'default');
       const profileLabel = String(msg.profileLabel || s.activeProfile?.label || profileId);
-      const existing = claims[slotKey];
-      if (cfg.collisionGuard !== false && existing && existing.profileId !== profileId) {
-        await chrome.storage.local.set({ slotLockClaims: claims }).catch(() => {});
-        return { ok: false, granted: false, conflictOwner: existing.profileLabel || existing.profileId, slotKey };
+      const targetIsWildcard = slotMins === 'ANY' || slotMins === 'PAY';
+      let existingConflict = null;
+      for (const [k, v] of Object.entries(claims)) {
+        if (!v || !v.profileId || v.profileId === profileId) continue;
+        const cKey = String(v.slotKey || k || '').toUpperCase();
+        const cDate = String(v.date || cKey.split('|')[0] || '').split('(')[0].trim().toUpperCase();
+        if (cKey === slotKey) {
+          existingConflict = v;
+          break;
+        }
+        if (cDate && cDate === cleanDateKey) {
+          if (v.status === 'payment_locked' || targetIsWildcard || cKey.endsWith('|ANY') || cKey.endsWith('|PAY')) {
+            existingConflict = v;
+            break;
+          }
+        }
       }
-      const ttlMs = msg.status === 'payment_locked'
+      if (cfg.collisionGuard !== false && existingConflict) {
+        await chrome.storage.local.set({ slotLockClaims: claims }).catch(() => {});
+        return { ok: false, granted: false, conflictOwner: existingConflict.profileLabel || existingConflict.profileId, slotKey: existingConflict.slotKey || slotKey };
+      }
+      const existing = claims[slotKey];
+      const keepPayStatus = existing && existing.profileId === profileId && existing.status === 'payment_locked';
+      const nextStatus = msg.status === 'payment_locked' || keepPayStatus ? 'payment_locked' : 'locking';
+      const ttlMs = nextStatus === 'payment_locked'
         ? Math.max(60, Math.min(900, Number(cfg.holdDurationSec) || 300)) * 1000
-        : 15000;
+        : 20000;
       const claim = {
         slotKey,
         profileId,
         profileLabel,
-        date: dateStr,
-        timeSlot: slotStr || 'Any Open Slot',
-        status: msg.status === 'payment_locked' ? 'payment_locked' : 'locking',
-        tabId: Number(sender?.tab?.id || msg.tabId || 0) || undefined,
+        date: dateStr.split('(')[0].trim(),
+        timeSlot: slotStr || existing?.timeSlot || 'Any Open Slot',
+        status: nextStatus,
+        tabId: Number(sender?.tab?.id || msg.tabId || existing?.tabId || 0) || undefined,
         claimedAt: existing && existing.profileId === profileId ? existing.claimedAt : now,
-        expiresAt: now + ttlMs,
+        expiresAt: Math.max(Number(existing?.expiresAt) || 0, now + ttlMs),
       };
       claims[slotKey] = claim;
       await chrome.storage.local.set({ slotLockClaims: claims }).catch(() => {});
@@ -5934,18 +6627,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (v && Number(v.expiresAt) > ts) nextClaims[k] = v;
       }
       const dateOnly = String(msg.date || '').split('(')[0].trim();
-      const claimKey = \`\${dateOnly.toUpperCase()}|ANY\`;
-      if (dateOnly && !nextClaims[claimKey]) {
+      const dateKey = dateOnly.toUpperCase();
+      const foundProfileId = String(msg.profileId || s.activeProfile?.id || '');
+      const claimKey = \`\${dateKey}|ANY\`;
+      const hasOtherClaimOnDate = Object.values(nextClaims).some((v) => {
+        if (!v || !v.profileId || v.profileId === foundProfileId) return false;
+        const vd = String(v.date || String(v.slotKey || '').split('|')[0] || '').split('(')[0].trim().toUpperCase();
+        return vd === dateKey;
+      });
+      if (dateOnly && (!hasOtherClaimOnDate || s.slotLockConfig?.collisionGuard === false) && !nextClaims[claimKey]) {
         nextClaims[claimKey] = {
           slotKey: claimKey,
-          profileId: String(msg.profileId || s.activeProfile?.id || ''),
+          profileId: foundProfileId,
           profileLabel: String(msg.profileLabel || s.activeProfile?.label || 'Active'),
           date: dateOnly,
           timeSlot: openSlots[0] || 'Locking...',
           status: 'locking',
           tabId: Number(sender?.tab?.id || 0) || undefined,
           claimedAt: ts,
-          expiresAt: ts + 15000,
+          expiresAt: ts + 20000,
         };
       }
       await chrome.storage.local.set({
@@ -5953,7 +6653,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         slotLockClaims: nextClaims,
         liveSlotFoundEvent: {
           id: \`slot-\${ts}-\${Math.random().toString(36).slice(2, 6)}\`,
-          profileId: s.activeProfile?.id || '',
+          profileId: foundProfileId,
           date: String(msg.date || 'Available'),
           ts,
         },
@@ -5989,8 +6689,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const prevOpen = Boolean(prevStore.liveDateServerStatus?.serverOpen);
       const dates = Array.isArray(msg.status.availableDates) ? msg.status.availableDates.slice(0, 20) : [];
       const openSlots = Array.isArray(msg.status.availableSlots) ? msg.status.availableSlots.slice(0, 12) : [];
+      const rawCounts = msg.status.dateSlotCounts && typeof msg.status.dateSlotCounts === 'object' ? msg.status.dateSlotCounts : {};
+      const dateSlotCounts = {};
+      let summedCounts = 0;
+      for (const d of dates) {
+        const val = Number(rawCounts[d]);
+        if (Number.isFinite(val) && val > 0) {
+          const clean = Math.min(999, Math.round(val));
+          dateSlotCounts[d] = clean;
+          summedCounts += clean;
+        }
+      }
       const missionLabel = String(msg.status.missionLabel || prevStore.activeProfile?.centerName || prevStore.activeProfile?.missionName || prevStore.activeProfile?.missionId || '').trim();
-      const openSlotCount = Number(msg.status.openSlotCount || openSlots.length || dates.length || 0);
+      const openSlotCount = summedCounts > 0 ? summedCounts : Number(msg.status.openSlotCount || openSlots.length || dates.length || 0);
       const nextStatus = {
         source: 'live_ivac_tab',
         reachable: msg.status.reachable !== false,
@@ -5998,6 +6709,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         liveStatus: msg.status.liveStatus || 'no_slots_yet',
         availableDates: dates,
         availableSlots: openSlots,
+        dateSlotCounts,
         openSlotCount,
         missionLabel,
         portalUrl: String(msg.status.portalUrl || 'https://appointment.ivacbd.com/'),
@@ -6011,7 +6723,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
       if (nextStatus.serverOpen && !prevOpen) {
         updateBadge('open');
-        const dateText = nextStatus.availableDates.slice(0, 5).join(', ');
+        const dateText = nextStatus.availableDates
+          .slice(0, 5)
+          .map((d) => (dateSlotCounts[d] ? \`\${d} (\${dateSlotCounts[d]})\` : d))
+          .join(', ');
         const extraDates = nextStatus.availableDates.length > 5 ? \` +\${nextStatus.availableDates.length - 5}\` : '';
         const slotText = nextStatus.availableSlots.length > 0
           ? \` · Open Slots (\${nextStatus.availableSlots.length}): \${nextStatus.availableSlots.slice(0, 4).join(', ')}\`
@@ -6022,11 +6737,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           \`\${centerPrefix}\${nextStatus.availableDates.length} date(s) open: \${dateText}\${extraDates}\${slotText}\`,
           2
         );
-        await appendBgLog(\`LIVE DATE SERVER OPEN · \${centerPrefix}\${nextStatus.availableDates.length} dates: \${dateText}\${extraDates}\${slotText}\`);
+        await appendBgLog(\`LIVE DATE SERVER OPEN · \${centerPrefix}\${nextStatus.availableDates.length} dates (\${openSlotCount} slots): \${dateText}\${extraDates}\${slotText}\`);
         if (prevStore.telegramConfig?.enabled) {
+          const tgDates = nextStatus.availableDates
+            .map((d) => (dateSlotCounts[d] ? \`\${d} (\${dateSlotCounts[d]} slots)\` : d))
+            .join(', ');
           await sendTelegramAlert(
             prevStore.telegramConfig,
-            \`[DATE OPEN] ${EXT_BRAND}\${nextStatus.missionLabel ? '\\nCenter: ' + nextStatus.missionLabel : ''}\\nOpen Dates (\${nextStatus.availableDates.length}): \${nextStatus.availableDates.join(', ')}\${nextStatus.availableSlots.length > 0 ? '\\nOpen Slots (' + nextStatus.availableSlots.length + '): ' + nextStatus.availableSlots.join(', ') : ''}\`
+            \`[DATE OPEN] ${EXT_BRAND}\${nextStatus.missionLabel ? '\\nCenter: ' + nextStatus.missionLabel : ''}\\nOpen Dates (\${nextStatus.availableDates.length}): \${tgDates}\${nextStatus.availableSlots.length > 0 ? '\\nOpen Slots (' + nextStatus.availableSlots.length + '): ' + nextStatus.availableSlots.join(', ') : ''}\`
           );
         }
       } else if (!nextStatus.serverOpen && prevOpen) {
@@ -6050,8 +6768,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             const prevOpen = Boolean(prevStore.liveDateServerStatus?.serverOpen);
             const dates = Array.isArray(res.status.availableDates) ? res.status.availableDates.slice(0, 20) : [];
             const openSlots = Array.isArray(res.status.availableSlots) ? res.status.availableSlots.slice(0, 12) : [];
+            const rawCounts = res.status.dateSlotCounts && typeof res.status.dateSlotCounts === 'object' ? res.status.dateSlotCounts : {};
+            const dateSlotCounts = {};
+            let summedCounts = 0;
+            for (const d of dates) {
+              const val = Number(rawCounts[d]);
+              if (Number.isFinite(val) && val > 0) {
+                const clean = Math.min(999, Math.round(val));
+                dateSlotCounts[d] = clean;
+                summedCounts += clean;
+              }
+            }
             const missionLabel = String(res.status.missionLabel || prevStore.activeProfile?.centerName || prevStore.activeProfile?.missionName || prevStore.activeProfile?.missionId || '').trim();
-            const openSlotCount = Number(res.status.openSlotCount || openSlots.length || dates.length || 0);
+            const openSlotCount = summedCounts > 0 ? summedCounts : Number(res.status.openSlotCount || openSlots.length || dates.length || 0);
             const nextStatus = {
               source: 'live_ivac_tab',
               reachable: true,
@@ -6059,6 +6788,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
               liveStatus: res.status.liveStatus || 'no_slots_yet',
               availableDates: dates,
               availableSlots: openSlots,
+              dateSlotCounts,
               openSlotCount,
               missionLabel,
               portalUrl: tab.url || res.status.portalUrl || 'https://appointment.ivacbd.com/',
@@ -6071,7 +6801,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             await chrome.storage.local.set({ liveDateServerStatus: nextStatus });
             if (nextStatus.serverOpen && !prevOpen) {
               updateBadge('open');
-              const dateText = nextStatus.availableDates.slice(0, 5).join(', ');
+              const dateText = nextStatus.availableDates
+                .slice(0, 5)
+                .map((d) => (dateSlotCounts[d] ? \`\${d} (\${dateSlotCounts[d]})\` : d))
+                .join(', ');
               const extraDates = nextStatus.availableDates.length > 5 ? \` +\${nextStatus.availableDates.length - 5}\` : '';
               const slotText = nextStatus.availableSlots.length > 0
                 ? \` · Open Slots (\${nextStatus.availableSlots.length}): \${nextStatus.availableSlots.slice(0, 4).join(', ')}\`
@@ -6082,11 +6815,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
                 \`\${centerPrefix}\${nextStatus.availableDates.length} date(s) open: \${dateText}\${extraDates}\${slotText}\`,
                 2
               );
-              await appendBgLog(\`LIVE DATE SERVER OPEN · \${centerPrefix}\${nextStatus.availableDates.length} dates: \${dateText}\${extraDates}\${slotText}\`);
+              await appendBgLog(\`LIVE DATE SERVER OPEN · \${centerPrefix}\${nextStatus.availableDates.length} dates (\${openSlotCount} slots): \${dateText}\${extraDates}\${slotText}\`);
               if (prevStore.telegramConfig?.enabled) {
+                const tgDates = nextStatus.availableDates
+                  .map((d) => (dateSlotCounts[d] ? \`\${d} (\${dateSlotCounts[d]} slots)\` : d))
+                  .join(', ');
                 await sendTelegramAlert(
                   prevStore.telegramConfig,
-                  \`[DATE OPEN] ${EXT_BRAND}\${nextStatus.missionLabel ? '\\nCenter: ' + nextStatus.missionLabel : ''}\\nOpen Dates (\${nextStatus.availableDates.length}): \${nextStatus.availableDates.join(', ')}\${nextStatus.availableSlots.length > 0 ? '\\nOpen Slots (' + nextStatus.availableSlots.length + '): ' + nextStatus.availableSlots.join(', ') : ''}\`
+                  \`[DATE OPEN] ${EXT_BRAND}\${nextStatus.missionLabel ? '\\nCenter: ' + nextStatus.missionLabel : ''}\\nOpen Dates (\${nextStatus.availableDates.length}): \${tgDates}\${nextStatus.availableSlots.length > 0 ? '\\nOpen Slots (' + nextStatus.availableSlots.length + '): ' + nextStatus.availableSlots.join(', ') : ''}\`
                 );
               }
             }
@@ -6198,9 +6934,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       };
 
       updateBadge('pay');
+      const prevClaimsStore = await chrome.storage.local.get(['slotLockClaims']);
+      const prevClaimsObj = prevClaimsStore.slotLockClaims && typeof prevClaimsStore.slotLockClaims === 'object' ? prevClaimsStore.slotLockClaims : {};
+      const nextPayClaims = {};
+      for (const [k, v] of Object.entries(prevClaimsObj)) {
+        if (v && Number(v.expiresAt) > ts) nextPayClaims[k] = v;
+      }
+      nextPayClaims[holdObj.slotKey] = holdObj;
       await chrome.storage.local.set({
         livePaymentLinkAlert: alertObj,
         liveSlotLockHold: holdObj,
+        slotLockClaims: nextPayClaims,
         stageLabel: \`Locked → Payment (\${provider})\`,
       }).catch(() => {});
 
@@ -6277,6 +7021,76 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             profileId: '',
             profileLabel: '',
             provider: '',
+            url: '',
+            ts: Date.now(),
+          },
+        })
+        .catch(() => {});
+      const s = await chrome.storage.local.get(['ivacState']);
+      updateBadge(s.ivacState || 'idle');
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'PAYMENT_FAIL_ALERT') {
+    return runMessageAsync(async () => {
+      const tabId = sender?.tab?.id || 0;
+      const now = Date.now();
+      const rawUrl = String(msg.url || sender?.tab?.url || '');
+      const safeUrl = isPortalUrl(rawUrl) ? rawUrl : '';
+      const provider = String(msg.provider || 'Payment Gateway');
+      const reason = String(msg.reason || 'failed');
+      const profileId = String(msg.profileId || tabProfileMap.get(tabId) || '');
+      const profileLabel = String(msg.profileLabel || '');
+      const autoRetrying = Boolean(msg.autoRetrying);
+      const retryAttempt = Math.max(0, Math.round(Number(msg.retryAttempt) || 0));
+      const maxRetries = Math.max(0, Math.round(Number(msg.maxRetries) || 3));
+      const alertObj = {
+        id: \`payfail-\${tabId}-\${now}\`,
+        active: true,
+        tabId,
+        profileId,
+        profileLabel,
+        provider,
+        reason,
+        message: String(msg.message || 'Payment failed or expired'),
+        url: safeUrl,
+        autoRetrying,
+        retryAttempt,
+        maxRetries,
+        ts: now,
+      };
+      await chrome.storage.local.set({ livePaymentFailAlert: alertObj }).catch(() => {});
+      try {
+        chrome.action.setBadgeText({ text: autoRetrying ? 'RTY' : 'ERR' });
+        chrome.action.setBadgeBackgroundColor({ color: '#e11d48' });
+      } catch (_e) {}
+      const retryNote = autoRetrying ? \` [Auto-Retry \${retryAttempt}/\${maxRetries}]\` : '';
+      await appendBgLog(
+        \`PAYMENT \${reason.toUpperCase()} (\${provider}) on \${profileLabel || 'tab #' + tabId}: \${alertObj.message}\${retryNote}\`
+      );
+      await safeNotify(
+        \`Payment \${reason === 'timeout' ? 'Timed Out' : 'Failed'} (\${provider})\`,
+        \`\${profileLabel || 'IVAC Tab'} — \${alertObj.message}\${autoRetrying ? \` · Auto-retrying (\${retryAttempt}/\${maxRetries})...\` : '. Open tab or retry payment now.'}\`,
+        2
+      );
+      return { ok: true, alert: alertObj };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'CLEAR_PAYMENT_FAIL_ALERT') {
+    return runMessageAsync(async () => {
+      await chrome.storage.local
+        .set({
+          livePaymentFailAlert: {
+            id: \`payfail-clr-\${Date.now()}\`,
+            active: false,
+            tabId: 0,
+            profileId: '',
+            profileLabel: '',
+            provider: '',
+            reason: '',
+            message: '',
             url: '',
             ts: Date.now(),
           },
@@ -6372,13 +7186,22 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       };
 
       updateBadge('paid');
-      const curRec = await chrome.storage.local.get(['livePaymentRecoverySnapshot']);
+      const curRec = await chrome.storage.local.get(['livePaymentRecoverySnapshot', 'slotLockClaims']);
+      const nowRelease = Date.now();
+      const rawPaidClaims = curRec.slotLockClaims && typeof curRec.slotLockClaims === 'object' ? curRec.slotLockClaims : {};
+      const cleanedPaidClaims = {};
+      for (const [k, v] of Object.entries(rawPaidClaims)) {
+        if (!v || Number(v.expiresAt) <= nowRelease) continue;
+        if (profileId && v.profileId === profileId) continue;
+        cleanedPaidClaims[k] = v;
+      }
       const completedSnap = curRec.livePaymentRecoverySnapshot
         ? { ...curRec.livePaymentRecoverySnapshot, status: 'completed' }
         : null;
       await chrome.storage.local.set({
         livePaymentSlipEvent: slipEvt,
         liveSlotLockHold: null,
+        slotLockClaims: cleanedPaidClaims,
         ...(completedSnap ? { livePaymentRecoverySnapshot: completedSnap } : {}),
       }).catch(() => {});
       await safeNotify(
@@ -7123,7 +7946,7 @@ export function getExtensionContentJs(): string {
   let autoFillOnLoad = true;
   let autoAdvanceSteps = true;
   let turboMode = false;
-  let slotLockConfig = { enabled: true, preferredTimeWindow: 'earliest', collisionGuard: true, autoFocusPaymentTab: true, preserveSessionCookieOnLock: true, autoRetryPaymentLoad: true, holdDurationSec: 300 };
+  let slotLockConfig = { enabled: true, preferredTimeWindow: 'earliest', collisionGuard: true, autoFocusPaymentTab: true, preserveSessionCookieOnLock: true, autoRetryPaymentLoad: true, paymentAutoRetryMax: 3, paymentAutoRetryDelaySec: 3, holdDurationSec: 300 };
   let slotLockClaimsCache = {};
   let currentState = 'idle';
   let activeProfile = null;
@@ -7134,6 +7957,8 @@ export function getExtensionContentJs(): string {
   let lastPdfAttachedAt = 0;
   let lastModalDismissAt = 0;
   let lastConfirmModalAt = 0;
+  let lastDateConfirmModalClickAt = 0;
+  let lastDateConfirmModalKey = '';
   let confirmModalRetryCount = 0;
   let mainWorldActionSeq = 0;
   let lastConfirmDetailsClickAt = 0;
@@ -7146,7 +7971,19 @@ export function getExtensionContentJs(): string {
   let calendarNavCount = 0;
   let calendarNavDirection = 'next';
   let exhaustedDates = new Map();
+  let exhaustedDateHits = new Map();
+  let latestDateSlotCountsMap = {};
+  let lastBlockedOtpNotice = { at: 0, text: '' };
   let activeHuntedDateIso = '';
+
+  function getBstDropWindowPhase() {
+    const bst = new Date(Date.now() + 6 * 60 * 60 * 1000);
+    const sec = bst.getUTCHours() * 3600 + bst.getUTCMinutes() * 60 + bst.getUTCSeconds();
+    if (sec >= 11 * 3600 + 59 * 60 + 30 && sec <= 12 * 3600 + 20 * 60) return 'golden_rush';
+    if (sec > 12 * 3600 + 20 * 60 && sec <= 14 * 3600 + 30 * 60) return 'open_window';
+    if (sec >= 11 * 3600 + 50 * 60 && sec < 11 * 3600 + 59 * 60 + 30) return 'pre_drop_warmup';
+    return 'outside';
+  }
   let activeHuntedDateClickedAt = 0;
   let activeDateContinueClickedAt = 0;
   let activeDateContinueClickCount = 0;
@@ -7208,6 +8045,9 @@ export function getExtensionContentJs(): string {
   let observer = null;
   let liveAutomationRules = null;
   let lastServerUpdateHealAt = 0;
+  let lastServerToastHealAt = 0;
+  let lastServerToastSig = '';
+  let blankPageDetectedAt = 0;
   let lastAdaptiveFallbackAt = 0;
   let lastAdaptiveFallbackSig = '';
   let lastUnknownModalHealAt = 0;
@@ -10157,6 +10997,23 @@ export function getExtensionContentJs(): string {
           }
         } catch (_e3) {}
       }, 160);
+      // Stall escalation: after 3+ attempts on the same modal, scroll into view, click inner span/icon, and flag stuck
+      if (confirmModalRetryCount >= 3) {
+        try {
+          clickTarget.scrollIntoView?.({ behavior: 'instant', block: 'center' });
+          const innerNode = clickTarget.querySelector?.('span, div, svg');
+          if (innerNode) {
+            innerNode.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+          }
+        } catch (_e4) {}
+        reportStepDebug(
+          'confirm_modal',
+          'stuck',
+          \`Confirm modal still open after \${confirmModalRetryCount} clicks — retrying.\`,
+          \`\${confirmModalRetryCount} বার ক্লিকের পরও কনফার্ম মডাল খোলা আছে — পুনরায় চেষ্টা চলছে।\`,
+          confirmModalRetryCount
+        );
+      }
       flashHud(confirmModalRetryCount > 1 ? \`CONFIRM #\${confirmModalRetryCount}\` : 'CONFIRMED');
       setHudHint(\`Auto-clicked "\${chosenLabel || 'Confirm to continue'}"\`);
       reportLiveStep(
@@ -10714,14 +11571,15 @@ export function getExtensionContentJs(): string {
   }
 
   function detectServerErrorCode() {
-    if (!isIvacSite || !isTopFrame) return '';
+    if ((!isIvacSite && !isPaymentGatewaySite) || !isTopFrame) return '';
     // Never treat an interactive Captcha screen as a reloadable error page
     if (hasUnsolvedCaptcha()) return '';
     const title = String(document.title || '').toLowerCase();
     const bodyText = String(document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
-    const lower = \`\${title} \${bodyText.slice(0, 1200)}\`.toLowerCase();
+    const lower = \`\${title} \${bodyText.slice(0, 1400)}\`.toLowerCase();
 
     if (/\\b408\\b|request time[- ]?out/.test(lower)) return '408';
+    if (/\\b429\\b|too many requests|rate limit(?:ed)?(?:\\s+exceeded)?/.test(lower)) return '429';
     if (/\\b502\\b|bad gateway/.test(lower)) return '502';
     if (/\\b503\\b|service unavailable|temporarily unavailable/.test(lower)) return '503';
     if (/\\b504\\b|gateway time[- ]?out/.test(lower)) return '504';
@@ -10729,8 +11587,17 @@ export function getExtensionContentJs(): string {
       const m = lower.match(/\\b(52\\d)\\b/);
       return m ? m[1] : 'CF-52X';
     }
-    if (/application error: a client-side exception|500 internal server error/.test(lower)) {
+    if (
+      /application error: a client-side exception|500 internal server error|error establishing a database connection|internal server error/.test(lower) &&
+      bodyText.length < 1800
+    ) {
       return '500';
+    }
+    if (
+      (/under maintenance|maintenance mode|site is temporarily down|server is (?:too )?busy|high traffic|too many users|সার্ভার ব্যস্ত|রক্ষণাবেক্ষণ|সাময়িকভাবে বন্ধ/.test(lower)) &&
+      bodyText.length < 1000
+    ) {
+      return 'MAINT';
     }
     if (
       (lower.includes('checking your browser') || lower.includes('just a moment')) &&
@@ -10738,6 +11605,25 @@ export function getExtensionContentJs(): string {
     ) {
       return 'CF-WAIT';
     }
+    if (
+      isIvacSite &&
+      document.readyState === 'complete' &&
+      document.visibilityState === 'visible' &&
+      bodyText.length === 0 &&
+      location.pathname &&
+      location.pathname !== '/'
+    ) {
+      if (!blankPageDetectedAt) {
+        blankPageDetectedAt = Date.now();
+        return '';
+      }
+      if (Date.now() - blankPageDetectedAt >= 3200) {
+        blankPageDetectedAt = 0;
+        return 'BLANK';
+      }
+      return '';
+    }
+    blankPageDetectedAt = 0;
     return '';
   }
 
@@ -10783,12 +11669,20 @@ export function getExtensionContentJs(): string {
 
     const baseDelayMs = code === 'CF-WAIT'
       ? 12000
+      : code === '429'
+      ? Math.min(14000, 8500 + retries * 1500)
+      : code === 'MAINT'
+      ? Math.min(16000, 9500 + retries * 1500)
+      : code === 'BLANK'
+      ? 3800
       : shouldRestoreCookiesFirst
       ? Math.min(4200, 1200 + retries * 650)
       : Math.min(5500, 1800 + retries * 650);
     // Apply ±22% jitter so multiple open IVAC tabs never reload in lockstep
     const delayMs = code === 'CF-WAIT'
       ? Math.round(baseDelayMs + Math.random() * 3200)
+      : code === '429' || code === 'MAINT'
+      ? Math.round(baseDelayMs + Math.random() * 2800)
       : Math.max(1100, Math.round(baseDelayMs * (0.78 + Math.random() * 0.44)));
     const delaySec = (delayMs / 1000).toFixed(1);
     flashHud(shouldRestoreCookiesFirst ? \`PAY ERR \${code}\` : \`ERR \${code}\`);
@@ -10936,12 +11830,17 @@ export function getExtensionContentJs(): string {
   }
 
   // ---- Live bKash / Nagad / SSLCommerz Checkout Auto-Fill & 3:00 Session Countdown HUD ----
+  function getActivePaymentWalletNumber() {
+    const rawNum = String(
+      activeProfile?.paymentWalletNumber || activeProfile?.simPhone || activeProfile?.phone || ''
+    ).replace(/[^\\d]/g, '');
+    return rawNum.length >= 11 ? rawNum.slice(-11) : rawNum;
+  }
+
   function autoFillPaymentWalletNumber(force) {
     if (!isPaymentGatewaySite && computeCurrentTabStage() !== 'payment') return false;
     if (paymentWalletFilled && !force) return false;
-    const rawNum = String(activeProfile?.paymentWalletNumber || activeProfile?.phone || '')
-      .replace(/[^\\d]/g, '');
-    const wallet11 = rawNum.length >= 11 ? rawNum.slice(-11) : rawNum;
+    const wallet11 = getActivePaymentWalletNumber();
     if (wallet11.length < 10) return false;
 
     const inputs = Array.from(
@@ -10971,36 +11870,137 @@ export function getExtensionContentJs(): string {
     return true;
   }
 
+  function focusPaymentPinInput() {
+    const candidates = Array.from(
+      document.querySelectorAll(
+        'input[type="password"], input[name*="pin" i], input[id*="pin" i], input[placeholder*="pin" i]'
+      )
+    ).filter((el) => isVisible(el) && !el.disabled && !el.readOnly);
+    if (candidates.length === 0) return false;
+    const target = candidates[0];
+    try {
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch (_e) {}
+    target.focus();
+    if (typeof target.select === 'function') {
+      try {
+        target.select();
+      } catch (_e) {}
+    }
+    const prevOutline = target.style.outline;
+    const prevOffset = target.style.outlineOffset;
+    target.style.outline = '2px solid #10b981';
+    target.style.outlineOffset = '2px';
+    setTimeout(() => {
+      try {
+        target.style.outline = prevOutline;
+        target.style.outlineOffset = prevOffset;
+      } catch (_e) {}
+    }, 1800);
+    return true;
+  }
+
+  function clickPaymentConfirmButton() {
+    const btns = Array.from(
+      document.querySelectorAll('button, input[type="submit"], input[type="button"], a[role="button"]')
+    ).filter((el) => {
+      if (!isVisible(el) || el.disabled) return false;
+      if (el.getAttribute('aria-disabled') === 'true') return false;
+      const text = String(el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '')
+        .replace(/\\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+      if (!text || text.length > 42) return false;
+      if (/cancel|close|back|resend|reset|change|edit|clear|no\\b/.test(text)) return false;
+      return /^(confirm|proceed|verify|submit|pay\\b|pay now|next|continue|ok\\b)/.test(text) ||
+        /\\b(confirm|proceed|verify|pay now|submit payment)\\b/.test(text);
+    });
+    if (btns.length === 0) return '';
+    const target = btns[0];
+    const label = String(target.innerText || target.textContent || target.value || 'Confirm')
+      .replace(/\\s+/g, ' ')
+      .trim();
+    target.focus();
+    target.click();
+    return label;
+  }
+
+  async function copyTextSafely(text) {
+    if (!text) return false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (_e) {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return Boolean(ok);
+    } catch (_e) {
+      return false;
+    }
+  }
+
   function mountPaymentCheckoutHud() {
     if (!isTopFrame || !isPaymentGatewaySite || paymentHudMounted) return;
     if (document.getElementById('smp-pay-hud')) return;
     paymentHudMounted = true;
     paymentCountdownStartedAt = Date.now();
-    const providerLabel = /bkash|bka\\.sh/i.test(location.hostname)
+    const host = location.hostname || '';
+    const providerLabel = /bkash|bka\\.sh/i.test(host)
       ? 'bKash Checkout'
-      : /nagad/i.test(location.hostname)
+      : /nagad/i.test(host)
       ? 'Nagad Checkout'
+      : /sslcommerz/i.test(host)
+      ? 'SSLCommerz'
+      : /shurjopay/i.test(host)
+      ? 'ShurjoPay'
+      : /aamarpay/i.test(host)
+      ? 'aamarPay'
+      : /portwallet/i.test(host)
+      ? 'PortWallet'
+      : /upaybd/i.test(host)
+      ? 'Upay Checkout'
+      : /dutchbanglabank/i.test(host)
+      ? 'DBBL Checkout'
       : 'Payment Checkout';
 
     const box = document.createElement('div');
     box.id = 'smp-pay-hud';
     box.style.cssText =
-      'position:fixed;top:14px;right:14px;z-index:2147483647;background:#0b1322;color:#f8fafc;border:1px solid rgba(16,185,129,0.65);border-radius:12px;padding:10px 13px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;font-size:12px;box-shadow:0 12px 28px rgba(0,0,0,0.45);min-width:235px;';
+      'position:fixed;top:14px;right:14px;z-index:2147483647;background:#0b1322;color:#f8fafc;border:1px solid rgba(16,185,129,0.65);border-radius:12px;padding:10px 12px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;font-size:12px;box-shadow:0 12px 28px rgba(0,0,0,0.45);min-width:255px;max-width:280px;';
     box.innerHTML = \`
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:5px;">
         <span style="font-weight:800;color:#34d399;letter-spacing:0.2px;">\${providerLabel}</span>
         <span id="smp-pay-timer" style="font-family:ui-monospace,monospace;font-variant-numeric:tabular-nums;font-weight:800;font-size:13px;color:#38bdf8;">03:00</span>
       </div>
-      <div id="smp-pay-status" style="font-size:11px;color:#cbd5e1;margin-bottom:8px;">Ready · Auto wallet & OTP active</div>
-      <div style="display:flex;gap:6px;">
-        <button id="smp-pay-fill-btn" type="button" style="flex:1;background:#10b981;color:#022c22;border:none;border-radius:7px;padding:5px 8px;font-size:11px;font-weight:800;cursor:pointer;">Fill Number</button>
-        <button id="smp-pay-otp-btn" type="button" style="flex:1;background:#0284c7;color:#ffffff;border:none;border-radius:7px;padding:5px 8px;font-size:11px;font-weight:800;cursor:pointer;">Fill OTP</button>
+      <div id="smp-pay-status" style="font-size:11px;color:#cbd5e1;margin-bottom:8px;">Ready · 1-click wallet, PIN & OTP</div>
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin-bottom:5px;">
+        <button id="smp-pay-fill-btn" type="button" style="background:#10b981;color:#022c22;border:none;border-radius:6px;padding:5px 6px;font-size:11px;font-weight:800;cursor:pointer;">Fill #</button>
+        <button id="smp-pay-copy-btn" type="button" style="background:#334155;color:#f8fafc;border:1px solid #475569;border-radius:6px;padding:5px 6px;font-size:11px;font-weight:700;cursor:pointer;">Copy #</button>
+        <button id="smp-pay-pin-btn" type="button" style="background:#f59e0b;color:#1e1b04;border:none;border-radius:6px;padding:5px 6px;font-size:11px;font-weight:800;cursor:pointer;">PIN</button>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px;">
+        <button id="smp-pay-otp-btn" type="button" style="background:#0284c7;color:#ffffff;border:none;border-radius:6px;padding:5px 6px;font-size:11px;font-weight:800;cursor:pointer;">OTP</button>
+        <button id="smp-pay-confirm-btn" type="button" style="background:#059669;color:#ffffff;border:none;border-radius:6px;padding:5px 6px;font-size:11px;font-weight:800;cursor:pointer;">Confirm</button>
+        <button id="smp-pay-retry-btn" type="button" style="background:#e11d48;color:#ffffff;border:none;border-radius:6px;padding:5px 6px;font-size:11px;font-weight:800;cursor:pointer;">Retry</button>
       </div>
     \`;
     document.documentElement.appendChild(box);
 
     const fillBtn = box.querySelector('#smp-pay-fill-btn');
+    const copyBtn = box.querySelector('#smp-pay-copy-btn');
+    const pinBtn = box.querySelector('#smp-pay-pin-btn');
     const otpBtn = box.querySelector('#smp-pay-otp-btn');
+    const confirmBtn = box.querySelector('#smp-pay-confirm-btn');
+    const retryBtn = box.querySelector('#smp-pay-retry-btn');
     const timerEl = box.querySelector('#smp-pay-timer');
     const statusEl = box.querySelector('#smp-pay-status');
 
@@ -11010,6 +12010,27 @@ export function getExtensionContentJs(): string {
         statusEl.textContent = ok
           ? 'Wallet number filled!'
           : 'No empty wallet input detected on this step.';
+      }
+    });
+    copyBtn?.addEventListener('click', async () => {
+      const wallet = getActivePaymentWalletNumber();
+      if (!wallet) {
+        if (statusEl) statusEl.textContent = 'No wallet number saved on active profile.';
+        return;
+      }
+      const ok = await copyTextSafely(wallet);
+      if (statusEl) {
+        statusEl.textContent = ok
+          ? \`Copied \${wallet.slice(0, 5)}****\${wallet.slice(-2)}\`
+          : 'Copy blocked — use Fill # instead.';
+      }
+    });
+    pinBtn?.addEventListener('click', () => {
+      const focused = focusPaymentPinInput();
+      if (statusEl) {
+        statusEl.textContent = focused
+          ? 'PIN box focused — type PIN now!'
+          : 'No visible PIN box on this step yet.';
       }
     });
     otpBtn?.addEventListener('click', () => {
@@ -11024,8 +12045,25 @@ export function getExtensionContentJs(): string {
         statusEl.textContent = 'Waiting for incoming payment SMS OTP...';
       }
     });
+    confirmBtn?.addEventListener('click', () => {
+      const clickedLabel = clickPaymentConfirmButton();
+      if (statusEl) {
+        statusEl.textContent = clickedLabel
+          ? \`Clicked "\${clickedLabel}"\`
+          : 'No enabled Confirm/Pay button found yet.';
+      }
+    });
+    retryBtn?.addEventListener('click', () => {
+      if (payAutoRetryInterval) {
+        cancelPaymentAutoRetry('Auto-retry paused — click Retry anytime.');
+        return;
+      }
+      if (statusEl) statusEl.textContent = 'Retrying payment checkout...';
+      void executePaymentRetryAction();
+    });
 
     const totalSec = 180;
+    let timeoutAlertSent = false;
     paymentCountdownTimer = setInterval(() => {
       if (!contextAlive || !document.getElementById('smp-pay-hud')) {
         if (paymentCountdownTimer) clearInterval(paymentCountdownTimer);
@@ -11036,21 +12074,308 @@ export function getExtensionContentJs(): string {
       const mm = String(Math.floor(rem / 60)).padStart(2, '0');
       const ss = String(rem % 60).padStart(2, '0');
       if (timerEl) {
-        timerEl.textContent = \`\${mm}:\${ss}\`;
+        timerEl.textContent = rem === 0 ? 'EXP' : \`\${mm}:\${ss}\`;
         timerEl.style.color = rem <= 20 ? '#fb7185' : rem <= 45 ? '#fbbf24' : '#38bdf8';
       }
       if (rem === 30) {
         playUrgentCaptchaBeep();
         if (statusEl) statusEl.textContent = 'Hurry — 30s left before payment timeout!';
       }
+      if (rem === 0 && !timeoutAlertSent) {
+        timeoutAlertSent = true;
+        playUrgentCaptchaBeep();
+        const retryMeta = schedulePaymentAutoRetry('timeout', statusEl, retryBtn);
+        safeSendMessage({
+          type: 'PAYMENT_FAIL_ALERT',
+          reason: 'timeout',
+          provider: providerLabel,
+          message: 'Payment checkout countdown reached 00:00 (timeout).',
+          url: location.href,
+          profileId: activeProfile?.id || '',
+          profileLabel: activeProfile?.label || '',
+          autoRetrying: retryMeta.autoRetrying,
+          retryAttempt: retryMeta.retryAttempt,
+          maxRetries: retryMeta.maxRetries || PAY_AUTO_RETRY_MAX,
+        });
+      }
     }, 1000);
 
     setTimeout(() => {
       const filled = autoFillPaymentWalletNumber(false);
       if (filled && statusEl) {
-        statusEl.textContent = 'Wallet number auto-filled · Enter PIN / Wait OTP';
+        statusEl.textContent = 'Wallet auto-filled · Click PIN or wait OTP';
       }
-    }, 600);
+    }, 220);
+    setTimeout(() => {
+      if (!paymentWalletFilled) {
+        const filled = autoFillPaymentWalletNumber(false);
+        if (filled && statusEl) {
+          statusEl.textContent = 'Wallet auto-filled · Click PIN or wait OTP';
+        }
+      }
+    }, 900);
+  }
+
+  const PAY_AUTO_RETRY_KEY = 'smp_pay_auto_retry_v1';
+  const PAY_AUTO_RETRY_MAX = 3;
+  let payAutoRetryInterval = null;
+
+  function readPayRetryState() {
+    try {
+      const raw = sessionStorage.getItem(PAY_AUTO_RETRY_KEY);
+      if (!raw) return { count: 0, lastAt: 0 };
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return { count: 0, lastAt: 0 };
+      if (Date.now() - Number(parsed.lastAt || 0) > 10 * 60 * 1000) {
+        sessionStorage.removeItem(PAY_AUTO_RETRY_KEY);
+        return { count: 0, lastAt: 0 };
+      }
+      return {
+        count: Math.max(0, Math.round(Number(parsed.count) || 0)),
+        lastAt: Number(parsed.lastAt || 0),
+      };
+    } catch (_e) {
+      return { count: 0, lastAt: 0 };
+    }
+  }
+
+  function writePayRetryState(count) {
+    try {
+      sessionStorage.setItem(
+        PAY_AUTO_RETRY_KEY,
+        JSON.stringify({ count, lastAt: Date.now() })
+      );
+    } catch (_e) {}
+  }
+
+  function clearPayRetryState() {
+    try {
+      sessionStorage.removeItem(PAY_AUTO_RETRY_KEY);
+    } catch (_e) {}
+  }
+
+  function cancelPaymentAutoRetry(msg) {
+    if (payAutoRetryInterval) {
+      clearInterval(payAutoRetryInterval);
+      payAutoRetryInterval = null;
+    }
+    const retryBtn = document.getElementById('smp-pay-retry-btn');
+    if (retryBtn) retryBtn.textContent = 'Retry';
+    const statusEl = document.getElementById('smp-pay-status');
+    if (statusEl && msg) {
+      statusEl.textContent = msg;
+      statusEl.style.color = '#fbbf24';
+    }
+  }
+
+  function findInPagePaymentRetryButton() {
+    const candidates = Array.from(
+      document.querySelectorAll('button, a[href], input[type="button"], input[type="submit"]')
+    ).filter((el) => {
+      if (!isVisible(el) || el.disabled) return false;
+      if (el.closest && el.closest('#smp-pay-hud')) return false;
+      if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
+      const txt = String(el.innerText || el.textContent || el.value || el.getAttribute?.('aria-label') || '')
+        .replace(/\\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+      if (!txt || txt.length > 44) return false;
+      if (/cancel|close|back|home|logout|sign out|delete|remove/.test(txt)) return false;
+      return /(try again|retry payment|pay again|proceed again|\\bretry\\b|পুনরায় চেষ্টা|আবার চেষ্টা|আবার পেমেন্ট)/.test(txt);
+    });
+    return candidates[0] || null;
+  }
+
+  async function executePaymentRetryAction() {
+    cancelPaymentAutoRetry('');
+    const inPageBtn = findInPagePaymentRetryButton();
+    if (inPageBtn) {
+      try {
+        inPageBtn.focus?.();
+        inPageBtn.click();
+        return 'clicked_button';
+      } catch (_e) {}
+    }
+    try {
+      const store = await chrome.storage.local.get([
+        'livePaymentLinkAlert',
+        'livePaymentRecoverySnapshot',
+      ]);
+      const savedUrl =
+        String(store?.livePaymentLinkAlert?.url || '') ||
+        String(store?.livePaymentRecoverySnapshot?.paymentUrl || '');
+      if (
+        savedUrl &&
+        /^https?:\\/\\//i.test(savedUrl) &&
+        isAllowedPaymentOrPortalUrlClient(savedUrl) &&
+        savedUrl !== location.href
+      ) {
+        location.href = savedUrl;
+        return 'reopened_saved_url';
+      }
+    } catch (_e) {}
+    location.reload();
+    return 'reloaded';
+  }
+
+  function isAllowedPaymentOrPortalUrlClient(urlStr) {
+    try {
+      const h = new URL(urlStr).hostname.toLowerCase();
+      if (h === 'appointment.ivacbd.com' || h === 'payment.ivacbd.com') return true;
+      const allowed = [
+        'bka.sh', 'bkash.com', 'mynagad.com', 'nagad.com.bd',
+        'sslcommerz.com', 'shurjopay.com', 'shurjopay.com.bd',
+        'aamarpay.com', 'portwallet.com', 'upaybd.com', 'dutchbanglabank.com',
+      ];
+      return allowed.some((d) => h === d || h.endsWith('.' + d));
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function getPaymentRetryPolicy() {
+    const enabled = slotLockConfig?.autoRetryPaymentLoad !== false;
+    const rawMax = Number(slotLockConfig?.paymentAutoRetryMax);
+    const maxRetries = Number.isFinite(rawMax) ? Math.max(1, Math.min(10, Math.round(rawMax))) : PAY_AUTO_RETRY_MAX;
+    const rawDelay = Number(slotLockConfig?.paymentAutoRetryDelaySec);
+    const delaySec = Number.isFinite(rawDelay) ? Math.max(1, Math.min(15, Math.round(rawDelay))) : 3;
+    return { enabled, maxRetries, delaySec };
+  }
+
+  function schedulePaymentAutoRetry(reason, statusEl, retryBtn) {
+    const policy = getPaymentRetryPolicy();
+    if (!policy.enabled) {
+      if (statusEl) {
+        statusEl.textContent = \`⚠ Payment \${reason} — auto-retry is OFF, click Retry.\`;
+        statusEl.style.color = '#fb7185';
+      }
+      return { autoRetrying: false, retryAttempt: 0, maxRetries: policy.maxRetries };
+    }
+    // Safety: NEVER auto-retry insufficient balance or wrong PIN/OTP to avoid locking the wallet
+    if (reason === 'balance' || reason === 'credentials') {
+      if (statusEl) {
+        statusEl.textContent =
+          reason === 'balance'
+            ? '⚠ Insufficient balance — check wallet & click Retry.'
+            : '⚠ Wrong PIN/OTP — fix & click Retry.';
+        statusEl.style.color = '#fb7185';
+      }
+      return { autoRetrying: false, retryAttempt: 0, maxRetries: policy.maxRetries };
+    }
+    const st = readPayRetryState();
+    if (st.count >= policy.maxRetries) {
+      if (statusEl) {
+        statusEl.textContent = \`⚠ Max auto-retries (\${policy.maxRetries}/\${policy.maxRetries}) hit — click Retry.\`;
+        statusEl.style.color = '#fb7185';
+      }
+      return { autoRetrying: false, retryAttempt: st.count, maxRetries: policy.maxRetries };
+    }
+    if (payAutoRetryInterval) {
+      clearInterval(payAutoRetryInterval);
+      payAutoRetryInterval = null;
+    }
+    const nextAttempt = st.count + 1;
+    let countdown = policy.delaySec;
+    const btnEl = retryBtn || document.getElementById('smp-pay-retry-btn');
+    const stEl = statusEl || document.getElementById('smp-pay-status');
+    const paint = () => {
+      if (stEl) {
+        stEl.textContent = \`⚠ Payment \${reason} — auto-retry \${nextAttempt}/\${policy.maxRetries} in \${countdown}s...\`;
+        stEl.style.color = '#fb7185';
+      }
+      if (btnEl) {
+        btnEl.textContent = \`Stop (\${countdown}s)\`;
+      }
+    };
+    paint();
+    payAutoRetryInterval = setInterval(() => {
+      countdown -= 1;
+      if (countdown <= 0) {
+        clearInterval(payAutoRetryInterval);
+        payAutoRetryInterval = null;
+        writePayRetryState(nextAttempt);
+        if (stEl) stEl.textContent = \`Auto-retrying payment (\${nextAttempt}/\${policy.maxRetries})...\`;
+        if (btnEl) btnEl.textContent = 'Retry';
+        void executePaymentRetryAction();
+        return;
+      }
+      paint();
+    }, 1000);
+    return { autoRetrying: true, retryAttempt: nextAttempt, maxRetries: policy.maxRetries };
+  }
+
+  let lastPayFailAlertKey = '';
+  let lastPayFailAlertAt = 0;
+  function detectPaymentFailOrTimeout(profile) {
+    if (!isTopFrame) return false;
+    if (!isPaymentGatewaySite && computeCurrentTabStage() !== 'payment') return false;
+    const hrefLower = String(location.href || '').toLowerCase();
+    const bodyLower = String(document.body?.innerText || '').slice(0, 4500).toLowerCase();
+
+    const urlLooksFail = /\\/(failed|fail|cancel|cancelled|canceled|declined|expired|timeout|payment-fail|payment-error)/i.test(hrefLower);
+    const failRules = [
+      { key: 'timeout', re: /(session expired|payment expired|transaction expired|timed out|request timeout|link expired)/i, msg: 'Payment session expired / timed out.' },
+      { key: 'cancelled', re: /(payment cancelled|payment canceled|transaction cancelled|transaction canceled|cancelled by user)/i, msg: 'Payment was cancelled.' },
+      { key: 'balance', re: /(insufficient balance|insufficient fund|not enough balance)/i, msg: 'Insufficient wallet balance.' },
+      { key: 'credentials', re: /(invalid pin|wrong pin|incorrect pin|invalid otp|wrong otp|otp expired)/i, msg: 'Wrong PIN or expired OTP.' },
+      { key: 'failed', re: /(payment failed|transaction failed|payment declined|card declined|gateway error|unable to process payment)/i, msg: 'Payment transaction failed or declined.' },
+    ];
+    let matched = failRules.find((r) => r.re.test(bodyLower)) || null;
+    if (!matched && urlLooksFail) {
+      matched = {
+        key: /expired|timeout/.test(hrefLower) ? 'timeout' : /cancel/.test(hrefLower) ? 'cancelled' : 'failed',
+        re: /./,
+        msg: 'Gateway returned a failed/cancelled payment page.',
+      };
+    }
+    if (!matched) return false;
+
+    const dedupKey = \`\${location.pathname}|\${matched.key}\`;
+    const now = Date.now();
+    if (dedupKey === lastPayFailAlertKey && now - lastPayFailAlertAt < 15000) {
+      return false;
+    }
+    lastPayFailAlertKey = dedupKey;
+    lastPayFailAlertAt = now;
+
+    const host = location.hostname || '';
+    const provider = /bkash|bka\\.sh/i.test(host)
+      ? 'bKash'
+      : /nagad/i.test(host)
+      ? 'Nagad'
+      : /sslcommerz/i.test(host)
+      ? 'SSLCommerz'
+      : /shurjopay/i.test(host)
+      ? 'ShurjoPay'
+      : /aamarpay/i.test(host)
+      ? 'aamarPay'
+      : /portwallet/i.test(host)
+      ? 'PortWallet'
+      : /upaybd/i.test(host)
+      ? 'Upay'
+      : /dutchbanglabank/i.test(host)
+      ? 'DBBL'
+      : 'Payment Gateway';
+
+    playUrgentCaptchaBeep();
+    const retryMeta = schedulePaymentAutoRetry(
+      matched.key,
+      document.getElementById('smp-pay-status'),
+      document.getElementById('smp-pay-retry-btn')
+    );
+    safeSendMessage({
+      type: 'PAYMENT_FAIL_ALERT',
+      reason: matched.key,
+      provider,
+      message: matched.msg,
+      url: location.href,
+      profileId: profile?.id || activeProfile?.id || '',
+      profileLabel: profile?.label || activeProfile?.label || '',
+      autoRetrying: retryMeta.autoRetrying,
+      retryAttempt: retryMeta.retryAttempt,
+      maxRetries: retryMeta.maxRetries || PAY_AUTO_RETRY_MAX,
+    });
+    return true;
   }
 
   function handleCaptchaSafeguard() {
@@ -11134,6 +12459,37 @@ export function getExtensionContentJs(): string {
       .map((x) => x.item);
   }
 
+  let gatewayPreconnectDone = false;
+  function warmPaymentGatewayConnections() {
+    if (gatewayPreconnectDone || !document.head) return;
+    gatewayPreconnectDone = true;
+    const origins = [
+      'https://payment.ivacbd.com',
+      'https://securepay.sslcommerz.com',
+      'https://tokenized.pay.bka.sh',
+      'https://api.mynagad.com',
+      'https://pay.aamarpay.com',
+      'https://engine.shurjopayment.com',
+    ];
+    for (const origin of origins) {
+      try {
+        if (!document.querySelector(\`link[rel="preconnect"][href="\${origin}"]\`)) {
+          const pc = document.createElement('link');
+          pc.rel = 'preconnect';
+          pc.href = origin;
+          pc.crossOrigin = 'anonymous';
+          document.head.appendChild(pc);
+        }
+        if (!document.querySelector(\`link[rel="dns-prefetch"][href="\${origin}"]\`)) {
+          const dp = document.createElement('link');
+          dp.rel = 'dns-prefetch';
+          dp.href = origin;
+          document.head.appendChild(dp);
+        }
+      } catch (_e) {}
+    }
+  }
+
   function selectAvailableTimeSlot(windowPref) {
     const timeSelects = Array.from(document.querySelectorAll('select')).filter((sel) => {
       if (!isVisible(sel)) return false;
@@ -11149,7 +12505,9 @@ export function getExtensionContentJs(): string {
       if (validOpts.length > 0) {
         const ranked = rankByTimeWindow(validOpts, (opt) => opt.textContent || opt.value, windowPref);
         const best = ranked[0];
-        setNativeValue(sel, best.value);
+        if (sel.value !== best.value) {
+          setNativeValue(sel, best.value);
+        }
         return best.textContent.trim();
       }
     }
@@ -11162,8 +12520,13 @@ export function getExtensionContentJs(): string {
       const ranked = rankByTimeWindow(slotInputs, getLbl, windowPref);
       const target = ranked[0];
       const lbl = getLbl(target);
-      if (!target.checked) {
-        smartClickElement(target);
+      const alreadyPicked = target.checked || target.getAttribute('aria-checked') === 'true' || target.getAttribute('aria-selected') === 'true';
+      if (!alreadyPicked) {
+        try {
+          triggerMainWorldClick(target, { forceReact: true });
+        } catch (_e) {
+          smartClickElement(target);
+        }
       }
       return lbl;
     }
@@ -11189,7 +12552,11 @@ export function getExtensionContentJs(): string {
         first.getAttribute('aria-pressed') === 'true' ||
         first.getAttribute('data-state') === 'checked';
       if (!alreadyChecked) {
-        smartClickElement(first);
+        try {
+          triggerMainWorldClick(first, { forceReact: true });
+        } catch (_e) {
+          smartClickElement(first);
+        }
       }
       return getChipTxt(first);
     }
@@ -12228,13 +13595,26 @@ export function getExtensionContentJs(): string {
         ordered.push({ ...exact, isPreferred: true });
       }
     }
-    // 2. ALL remaining open dates on this calendar (earliest first) for instant zero-waste hunting
+    // 2. Remaining open dates in this calendar view.
+    // During the critical 12:00-12:20 BST rush, prefer dates with higher known open slot counts (>= 2)
+    // so we lock onto real headroom instead of losing seconds on a 1-slot date that fills mid-click.
+    const rest = [];
     for (const it of calItems) {
       if (!seen.has(it.isoDate)) {
         seen.add(it.isoDate);
-        ordered.push({ ...it, isPreferred: false });
+        const knownCount = Number(latestDateSlotCountsMap?.[it.isoDate] || latestDateSlotCountsMap?.[it.labelText] || 0);
+        rest.push({ ...it, isPreferred: false, knownSlotCount: knownCount });
       }
     }
+    if (getBstDropWindowPhase() === 'golden_rush') {
+      rest.sort((a, b) => {
+        const ac = a.knownSlotCount >= 2 ? a.knownSlotCount : 0;
+        const bc = b.knownSlotCount >= 2 ? b.knownSlotCount : 0;
+        if (bc !== ac) return bc - ac;
+        return String(a.isoDate || '').localeCompare(String(b.isoDate || ''));
+      });
+    }
+    for (const it of rest) ordered.push(it);
     return ordered;
   }
 
@@ -12329,9 +13709,27 @@ export function getExtensionContentJs(): string {
 
     const target = btns[0];
     const lbl = normalizeModalBtnText(target) || 'confirm';
-    lastAdvanceAt = Date.now();
-    activeDateContinueClickedAt = Date.now();
-    triggerMainWorldClick(target, { forceReact: true });
+    const modalKey = \`\${activeHuntedDateIso || 'any'}|\${lbl}\`;
+    const nowModalMs = Date.now();
+    // Prevent duplicate rapid clicks while the server processes the confirmation modal
+    if (lastDateConfirmModalKey === modalKey && nowModalMs - lastDateConfirmModalClickAt < 220) {
+      return true;
+    }
+    lastDateConfirmModalKey = modalKey;
+    lastDateConfirmModalClickAt = nowModalMs;
+    lastAdvanceAt = nowModalMs;
+    activeDateContinueClickedAt = nowModalMs;
+    if (activeHuntedDateIso) {
+      safeSendMessage({
+        type: 'SLOT_CLAIM',
+        date: activeHuntedDateIso,
+        timeSlot: '',
+        status: 'locking',
+        profileId: profile?.id || '',
+        profileLabel: profile?.label || '',
+      });
+    }
+    triggerMainWorldClick(target, { forceReact: true, escalateAll: true });
     flashHud('CONFIRMED!');
     setHudHint(\`Auto-clicked modal "\${lbl}"\`);
     reportLiveStep(
@@ -12340,12 +13738,17 @@ export function getExtensionContentJs(): string {
       \`ডেট কনফার্মেশন পপআপে স্বয়ংক্রিয়ভাবে "\${lbl}" ক্লিক করা হয়েছে।\`,
       'slot'
     );
-    for (const ms of [140, 420, 900]) {
+    try {
+      requestAnimationFrame(() => {
+        if (contextAlive && appEnabled) scanAndNotifyPaymentLink(profile);
+      });
+    } catch (_e) {}
+    for (const ms of [35, 110, 260, 550, 950]) {
       setTimeout(() => {
         if (contextAlive && appEnabled) scanAndNotifyPaymentLink(profile);
       }, ms);
     }
-    setTimeout(() => runAutoAssistPass(true).catch(() => {}), 220);
+    setTimeout(() => runAutoAssistPass(true).catch(() => {}), 60);
     return true;
   }
 
@@ -12513,7 +13916,7 @@ export function getExtensionContentJs(): string {
         if (contextAlive && appEnabled && document.contains(targetBtn) && isVisible(targetBtn) && !targetBtn.disabled && isAppointmentDatePage()) {
           try { targetBtn.form.requestSubmit(targetBtn); } catch (_e3) {}
         }
-      }, 200);
+      }, slotLockConfig?.enabled !== false ? 85 : 180);
     }
     flashHud('BOOKING!');
     setHudHint(\`Booked \${activeHuntedDateIso || 'date'} → "\${bookingBtn.label}"\`);
@@ -12524,7 +13927,14 @@ export function getExtensionContentJs(): string {
       'slot'
     );
     // Immediately check for newly opened Confirm modal OR payment gateway link right after clicking Continue Booking
-    const fastDelays = slotLockConfig?.enabled !== false ? [100, 260, 600, 1100] : [200, 550, 1100];
+    try {
+      requestAnimationFrame(() => {
+        if (!contextAlive || !appEnabled) return;
+        handleDatePageConfirmModal(profile);
+        scanAndNotifyPaymentLink(profile);
+      });
+    } catch (_e) {}
+    const fastDelays = slotLockConfig?.enabled !== false ? [30, 80, 160, 300, 550, 900] : [60, 180, 420, 850];
     for (const ms of fastDelays) {
       setTimeout(() => {
         if (!contextAlive || !appEnabled) return;
@@ -12540,7 +13950,12 @@ export function getExtensionContentJs(): string {
     continueBookingRetryTimers = [];
     const startPath = location.pathname;
     const startDate = activeHuntedDateIso;
-    const delays = [35, 110, 220, 380, 600, 900];
+    // Try synchronously right away before queuing retry timers (avoids browser timer clamping)
+    try {
+      selectAvailableTimeSlot(slotLockConfig?.preferredTimeWindow);
+      if (clickContinueBookingButton(profile)) return;
+    } catch (_e) {}
+    const delays = [25, 65, 130, 220, 360, 550, 820];
     for (const ms of delays) {
       const tid = setTimeout(() => {
         if (!contextAlive || !appEnabled) return;
@@ -12578,13 +13993,13 @@ export function getExtensionContentJs(): string {
         const prevOutline = el.style.outline;
         el.dataset.smpOutline = '1';
         el.style.outline = '3px solid #10b981';
-        triggerMainWorldClick(el, { forceReact: false });
+        triggerMainWorldClick(el, { forceReact: true });
         setTimeout(() => {
           try {
             if (el.dataset) delete el.dataset.smpOutline;
             el.style.outline = prevOutline || '';
           } catch (_e) {}
-        }, 650);
+        }, 450);
       }
       return true;
     } catch (_e) {
@@ -12594,8 +14009,21 @@ export function getExtensionContentJs(): string {
 
   function markDateExhausted(isoDate, reason) {
     if (!isoDate) return;
-    const cooldownMs = turboMode ? 7000 : 10000;
-    exhaustedDates.set(isoDate, { until: Date.now() + cooldownMs, reason: String(reason || 'No slot') });
+    const now = Date.now();
+    const prevHit = exhaustedDateHits.get(isoDate);
+    const hits = prevHit && now - prevHit.lastAt < 25000 ? prevHit.count + 1 : 1;
+    exhaustedDateHits.set(isoDate, { count: hits, lastAt: now });
+    const inRush = getBstDropWindowPhase() === 'golden_rush';
+    // Fast re-check on first 2 misses so fresh cancellations get caught; back off briefly after 3+ misses in rush
+    const cooldownMs =
+      inRush && hits >= 3
+        ? 6000
+        : inRush
+        ? 2200
+        : turboMode || slotLockConfig?.enabled !== false
+        ? 2500
+        : 4000;
+    exhaustedDates.set(isoDate, { until: now + cooldownMs, reason: String(reason || 'No slot') });
   }
 
   function pruneExhaustedDates(nowMs) {
@@ -12604,11 +14032,16 @@ export function getExtensionContentJs(): string {
         exhaustedDates.delete(iso);
       }
     }
+    for (const [iso, hit] of exhaustedDateHits.entries()) {
+      if (!hit || nowMs - hit.lastAt > 60000) {
+        exhaustedDateHits.delete(iso);
+      }
+    }
   }
 
   function huntAndBookAvailableSlot(profile) {
     const now = Date.now();
-    const minStepGap = turboMode ? 40 : 75;
+    const minStepGap = turboMode || slotLockConfig?.enabled !== false ? 12 : 28;
     if (now - lastDateHuntStepAt < minStepGap) return { handled: true };
     lastDateHuntStepAt = now;
 
@@ -12676,9 +14109,10 @@ export function getExtensionContentJs(): string {
       hasMutatedError ||
       hasDismissedModalError
     );
-    // Rotate INSTANTLY on an explicit No-Slot error; otherwise give IVAC's server realistic time to load slots / advance!
-    const failWaitMs = turboMode ? 2800 : 4000;
-    const noBtnWaitMs = turboMode ? 2200 : 3200;
+    // Rotate INSTANTLY on an explicit No-Slot error; tighten waits slightly during 12:00-12:20 BST golden rush
+    const inGoldenRush = getBstDropWindowPhase() === 'golden_rush';
+    const failWaitMs = inGoldenRush ? 2100 : turboMode ? 2800 : 4000;
+    const noBtnWaitMs = inGoldenRush ? 1600 : turboMode ? 2200 : 3200;
     const waitingTurnstile = hasUnsolvedCaptcha();
     const clickedContinueTimedOut =
       !waitingTurnstile &&
@@ -12726,12 +14160,19 @@ export function getExtensionContentJs(): string {
     // 2. If there are available calendar dates, hunt strictly through every non-exhausted date in priority order!
     if (allCandidates.length > 0) {
       let availablePool = allCandidates.filter((it) => !exhaustedDates.has(it.isoDate));
-      // Multi-tab Collision Guard: prefer dates not currently claimed/locked by another own profile
+      // Multi-tab Collision Guard: prefer dates not currently claimed/locked (ANY, PAY, or specific time slot) by another own profile
       if (slotLockConfig?.collisionGuard !== false && availablePool.length > 1) {
         const myId = String(profile?.id || '');
+        const claimsArr = Object.entries(slotLockClaimsCache || {});
         const uncollided = availablePool.filter((it) => {
-          const claim = slotLockClaimsCache?.[\`\${it.isoDate.toUpperCase()}|ANY\`];
-          return !(claim && Number(claim.expiresAt) > now && claim.profileId && claim.profileId !== myId);
+          const targetDateKey = String(it.isoDate || '').split('(')[0].trim().toUpperCase();
+          return !claimsArr.some(([k, claim]) => {
+            if (!claim || Number(claim.expiresAt) <= now) return false;
+            if (!claim.profileId || claim.profileId === myId) return false;
+            const cKey = String(claim.slotKey || k || '').toUpperCase();
+            const cDate = String(claim.date || cKey.split('|')[0] || '').split('(')[0].trim().toUpperCase();
+            return cDate === targetDateKey && (claim.status === 'payment_locked' || cKey.endsWith('|ANY') || cKey.endsWith('|PAY') || cKey.startsWith(\`\${targetDateKey}|\`));
+          });
         });
         if (uncollided.length > 0) availablePool = uncollided;
       }
@@ -12785,11 +14226,11 @@ export function getExtensionContentJs(): string {
       if (activeHuntedDateIso && !exhaustedDates.has(activeHuntedDateIso)) {
         const currentCand = availablePool.find((it) => it.isoDate === activeHuntedDateIso);
         if (currentCand) {
-          // If the calendar still highlights a different date after 300ms and Continue Booking wasn't clicked yet, re-click once!
+          // If the calendar still highlights a different date after 120ms and Continue Booking wasn't clicked yet, re-click immediately!
           if (
             !activeDateRetryClickDone &&
             activeDateContinueClickedAt === 0 &&
-            now - activeHuntedDateClickedAt >= 300 &&
+            now - activeHuntedDateClickedAt >= 120 &&
             cal.displayedSelectedIso &&
             cal.displayedSelectedIso !== currentCand.isoDate
           ) {
@@ -12797,9 +14238,9 @@ export function getExtensionContentJs(): string {
             clickCalendarDateCandidate(currentCand);
           }
           const timeChosen = selectAvailableTimeSlot(slotLockConfig?.preferredTimeWindow);
-          if (timeChosen || now - activeHuntedDateClickedAt >= 50) {
-            if (profile?.autoJumpToPayment !== false && canAutoBook && activeDateContinueClickCount < 3) {
-              const btnGap = activeDateContinueClickCount === 0 ? 0 : (turboMode ? 280 : 420);
+          if (timeChosen || now - activeHuntedDateClickedAt >= 20) {
+            if (profile?.autoJumpToPayment !== false && canAutoBook && activeDateContinueClickCount < 5) {
+              const btnGap = activeDateContinueClickCount === 0 ? 0 : (turboMode || slotLockConfig?.enabled !== false ? 110 : 200);
               if (now - activeDateContinueClickedAt >= btnGap) {
                 if (!clickContinueBookingButton(profile)) {
                   scheduleContinueBookingRetries(profile);
@@ -12878,24 +14319,25 @@ export function getExtensionContentJs(): string {
           scheduleContinueBookingRetries(profile);
         }
       }
-      // Guarantee fast follow-up tick even when currentState !== 'running'
+      // Guarantee ultra-fast follow-up tick even when currentState !== 'running'
       setTimeout(() => {
         if (contextAlive && appEnabled && isAppointmentDatePage() && activeHuntedDateIso === chosen.isoDate) {
           runAutoAssistPass(true).catch(() => {});
         }
-      }, turboMode ? 220 : 340);
+      }, turboMode || slotLockConfig?.enabled !== false ? 85 : 160);
       return { handled: true, date: label, newlySelected };
     }
 
-    // 3. No open dates visible in current month view: sweep forward up to 3 subsequent months, then cycle back continuously
-    if (now - lastCalendarNavAt > 750) {
+    // 3. No open dates visible in current month view: sweep forward up to 3 subsequent months rapidly, then cycle back continuously
+    const monthNavGap = turboMode || slotLockConfig?.enabled !== false ? 380 : 600;
+    if (now - lastCalendarNavAt > monthNavGap) {
       if (calendarNavDirection === 'next' && cal.nextMonthBtn && calendarNavCount < 3) {
         calendarNavCount += 1;
         lastCalendarNavAt = now;
         smartClickElement(cal.nextMonthBtn);
         flashHud('NEXT MONTH');
         setHudHint('No open date here — checking next month...');
-        setTimeout(() => runAutoAssistPass(true).catch(() => {}), 160);
+        setTimeout(() => runAutoAssistPass(true).catch(() => {}), 60);
         return { handled: true, waiting: true };
       }
       if (cal.prevMonthBtn && calendarNavCount > 0) {
@@ -12906,7 +14348,7 @@ export function getExtensionContentJs(): string {
         smartClickElement(cal.prevMonthBtn);
         flashHud('PREV MONTH');
         setHudHint('No open date ahead — rechecking earlier month...');
-        setTimeout(() => runAutoAssistPass(true).catch(() => {}), 160);
+        setTimeout(() => runAutoAssistPass(true).catch(() => {}), 60);
         return { handled: true, waiting: true };
       }
       if (calendarNavCount >= 3 && !cal.prevMonthBtn) {
@@ -12956,12 +14398,58 @@ export function getExtensionContentJs(): string {
     return false;
   }
 
+  function isOtpPayloadForActiveProfile(meta) {
+    if (!meta || typeof meta !== 'object') return false;
+    const myPid = String((activeProfile && activeProfile.id) || '');
+    const targetPid = String(meta.targetProfileId || '');
+    // 1. Explicit profile ID match is mandatory whenever both sides know their profile ID
+    if (targetPid && myPid && targetPid !== myPid) return false;
+
+    const myPhones10 = [];
+    const addMyPhone = (val) => {
+      const d = String(val || '').replace(/\\D/g, '');
+      if (d.length >= 10) myPhones10.push(d.slice(-10));
+    };
+    if (activeProfile) {
+      addMyPhone(activeProfile.simPhone);
+      addMyPhone(activeProfile.phone);
+      addMyPhone(activeProfile.extractedApplicant && activeProfile.extractedApplicant.mobileNo);
+      if (meta.kind === 'payment' || !meta.kind) addMyPhone(activeProfile.paymentWalletNumber);
+    }
+
+    // 2. Incoming SIM phone must match this profile's SIM/phone/wallet
+    const recSimDigits = String(meta.simPhone || '').replace(/\\D/g, '');
+    if (recSimDigits.length >= 10 && myPhones10.length > 0 && !myPhones10.includes(recSimDigits.slice(-10))) {
+      return false;
+    }
+
+    // 3. Target phone metadata must match this profile if both sides have phones
+    const targetDigits = String(
+      meta.kind === 'payment' ? (meta.targetWalletPhone || meta.targetPhone || '') : (meta.targetPhone || '')
+    ).replace(/\\D/g, '');
+    if (targetDigits.length >= 10 && myPhones10.length > 0 && !myPhones10.includes(targetDigits.slice(-10))) {
+      return false;
+    }
+
+    // 4. Pairing code mismatch guard
+    const recPair = String(meta.pairingCode || '').trim().toUpperCase();
+    const myPair = String((activeProfile && activeProfile.androidPairingCode) || '').trim().toUpperCase();
+    if (recPair && myPair && recPair !== myPair) return false;
+
+    return true;
+  }
+
   async function tryConsumeStoredOtp() {
     if (!hasEmptyOtpField()) return false;
-    const store = await safeStorageGet(['lastReceivedOtp']);
-    if (!store || !store.lastReceivedOtp || !store.lastReceivedOtp.otpCode) return false;
-    const rec = store.lastReceivedOtp;
+    const store = await safeStorageGet(['otpByProfile', 'lastReceivedOtp']);
+    if (!store) return false;
+    const myPid = String((activeProfile && activeProfile.id) || '');
+    const rec =
+      (myPid && store.otpByProfile && store.otpByProfile[myPid]) ||
+      store.lastReceivedOtp;
+    if (!rec || !rec.otpCode) return false;
     if (rec.consumed) return false;
+    if (!isOtpPayloadForActiveProfile(rec)) return false;
     const forceManual = Boolean(rec.forceManual);
     if (!forceManual && activeProfile && activeProfile.autoFillOtp === false) return false;
     const ageMs = Date.now() - Number(rec.receivedAt || 0);
@@ -14092,6 +15580,7 @@ export function getExtensionContentJs(): string {
 
   function detectAndResolveServerUpdate() {
     if (!isTopFrame) return false;
+    if (hasUnsolvedCaptcha() || hasEmptyOtpField()) return false;
     if (Date.now() - lastServerUpdateHealAt < 8000) return false;
     const rawText = String(document.body?.innerText || '').slice(0, 4500).toLowerCase();
     if (!rawText) return false;
@@ -14104,6 +15593,11 @@ export function getExtensionContentJs(): string {
       'newer version',
       'outdated version',
       'version mismatch',
+      'deployment mismatch',
+      'stale deployment',
+      'build changed',
+      'server restarted',
+      'maintenance complete',
       'service worker',
       'hard refresh',
       'please refresh',
@@ -14121,6 +15615,8 @@ export function getExtensionContentJs(): string {
       'system update',
       'new update',
       'নতুন আপডেট',
+      'নতুন ভার্সন',
+      'সার্ভার আপডেট',
       'রিলোড করুন',
       'রিফ্রেশ করুন',
       ...(Array.isArray(liveAutomationRules?.serverUpdatePhrases) ? liveAutomationRules.serverUpdatePhrases : []),
@@ -14128,6 +15624,10 @@ export function getExtensionContentJs(): string {
 
     const matchedPhrase = phrases.find((p) => p && rawText.includes(String(p).toLowerCase()));
     if (!matchedPhrase) return false;
+    // On active payment checkout, only auto-reload for fatal chunk/app crash errors
+    if (isPaymentGatewaySite && !/chunk|dynamically imported|application error|hydration failed/.test(matchedPhrase)) {
+      return false;
+    }
 
     lastServerUpdateHealAt = Date.now();
     flashHud('AUTO HEAL');
@@ -14170,6 +15670,46 @@ export function getExtensionContentJs(): string {
       } catch (_e) {}
     }, 850);
     return true;
+  }
+
+  function detectAndResolveLiveServerToast() {
+    if (!isIvacSite || !isTopFrame) return false;
+    if (hasUnsolvedCaptcha() || hasEmptyOtpField()) return false;
+    const now = Date.now();
+    if (now - lastServerToastHealAt < 2200) return false;
+    const nodes = document.querySelectorAll('[role="alert"], .swal2-popup, [data-sonner-toast], .toast, .Toastify__toast, .ant-notification-notice');
+    for (const el of nodes) {
+      if (!isVisible(el) || (hudHost && hudHost.contains(el))) continue;
+      const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (!txt || txt.length > 420) continue;
+      const low = txt.toLowerCase();
+      if (NO_SLOT_ERROR_REGEX.test(low)) continue;
+      const isTransientServerErr = /request failed|network error|failed to fetch|internal server error|server error|something went wrong|gateway timeout|service unavailable|timed out|timeout|unexpected error|please try again|সার্ভার এরর|নেটওয়ার্ক সমস্যা|আবার চেষ্টা করুন/.test(low);
+      if (!isTransientServerErr) continue;
+      const sig = low.slice(0, 90);
+      if (sig === lastServerToastSig && now - lastServerToastHealAt < 6500) continue;
+      const actionBtn = Array.from(el.querySelectorAll('button, [role="button"], a')).find((b) => {
+        if (!isVisible(b) || b.disabled) return false;
+        const bt = normalizeModalBtnText(b);
+        return /^(retry|try again|reload|refresh|ok|okay|dismiss|close|আবার চেষ্টা|পুনরায় চেষ্টা|ঠিক আছে)$/.test(bt);
+      });
+      if (actionBtn) {
+        lastServerToastHealAt = now;
+        lastServerToastSig = sig;
+        smartClickElement(actionBtn);
+        flashHud('ERR RETRY');
+        setHudHint('Auto-retried transient server error...');
+        reportLiveStep(
+          'server_toast_heal',
+          \`Auto-resolved live server toast ("\` + txt.slice(0, 70) + \`") and resumed.\`,
+          \`লাইভ সার্ভার এরর নোটিশ ("\` + txt.slice(0, 70) + \`") স্বয়ংক্রিয়ভাবে সমাধান করে পুনরায় চালু হয়েছে।\`,
+          'warn'
+        );
+        setTimeout(() => runAutoAssistPass(true).catch(() => {}), isAppointmentDatePage() ? 180 : 450);
+        return true;
+      }
+    }
+    return false;
   }
 
   function tryAdaptiveNextPageFallback(profile, sig) {
@@ -14316,6 +15856,18 @@ export function getExtensionContentJs(): string {
       }
     }
 
+    if (!foundUrl) {
+      const metaRefresh = document.querySelector('meta[http-equiv="refresh" i]');
+      if (metaRefresh) {
+        const contentVal = String(metaRefresh.getAttribute('content') || '');
+        const urlMatch = /url\\s*=\\s*['"]?([^'">\\s]+)/i.exec(contentVal);
+        if (urlMatch && urlMatch[1]) {
+          const matched = isPayUrl(urlMatch[1]);
+          if (matched) foundUrl = matched;
+        }
+      }
+    }
+
     if (!foundUrl) return false;
     const dedupKey = foundUrl.slice(0, 180);
     if (notifiedPayLinks.has(dedupKey)) return false;
@@ -14329,6 +15881,7 @@ export function getExtensionContentJs(): string {
       type: 'PAYMENT_LINK_FOUND',
       url: foundUrl,
       provider,
+      date: activeHuntedDateIso || '',
       profileId: profile?.id || '',
       profileLabel: profile?.label || '',
       applicantName: profile?.applicantName || profile?.label || '',
@@ -14373,6 +15926,8 @@ export function getExtensionContentJs(): string {
 
     const slipKey = \`\${location.pathname}|\${refId}\`;
     if (capturedPaymentSlipKeys.has(slipKey)) return false;
+    clearPayRetryState();
+    cancelPaymentAutoRetry('');
 
     // Find direct server slip/invoice PDF or image URL
     const slipPatterns = [
@@ -14602,15 +16157,28 @@ export function getExtensionContentJs(): string {
         return;
       }
 
+      // Immediately alert & flag payment failures, declines, or session timeouts
+      detectPaymentFailOrTimeout(prof);
+
+      // Recover payment gateway 5xx / timeout pages with preserved session cookies
+      if (isPaymentGatewaySite && checkAndRecoverServerError()) {
+        return;
+      }
+
       if (!isIvacSite) return;
 
-      // 0. Auto-recover from 502 / 503 / 504 / Cloudflare gateway stalls
+      // 0. Auto-recover from 408 / 429 / 500 / 502 / 503 / 504 / maintenance / Cloudflare / blank SPA stalls
       if (checkAndRecoverServerError()) {
         return;
       }
 
       // 0.25 Auto-detect & resolve IVAC server/SPA updates ("New version available", chunk errors, refresh prompts)
       if (detectAndResolveServerUpdate()) {
+        return;
+      }
+
+      // 0.3 Auto-dismiss/retry transient in-page server error toasts without resetting live sessions
+      if (detectAndResolveLiveServerToast()) {
         return;
       }
 
@@ -14719,20 +16287,26 @@ export function getExtensionContentJs(): string {
       }
       if (pdfRes.incomplete) {
         stepRetryCounts.pdf_upload = Number(stepRetryCounts.pdf_upload || 0) + 1;
+        const pdfStuck = stepRetryCounts.pdf_upload >= 4;
         reportStepDebug(
           'pdf_upload',
-          stepRetryCounts.pdf_upload >= 5 ? 'stuck' : 'running',
-          stepRetryCounts.pdf_upload >= 5
-            ? 'PDF upload waiting too long — check files or Retry.'
+          pdfStuck ? 'stuck' : 'running',
+          pdfStuck
+            ? \`PDF upload stalled (\${stepRetryCounts.pdf_upload} checks) — auto-retrying...\`
             : 'Uploading PDF files...',
-          stepRetryCounts.pdf_upload >= 5
-            ? 'PDF আপলোড আটকে আছে — ফাইল চেক বা রিট্রাই করুন।'
+          pdfStuck
+            ? \`PDF আপলোড আটকে আছে (\${stepRetryCounts.pdf_upload} বার চেক) — অটো-রিট্রাই চলছে...\`
             : 'PDF ফাইল আপলোড হচ্ছে...',
           stepRetryCounts.pdf_upload
         );
+        if (stepRetryCounts.pdf_upload > 0 && stepRetryCounts.pdf_upload % 6 === 0) {
+          setTimeout(() => {
+            autoAttachProfilePdfs(prof, true).catch(() => {});
+          }, 120);
+        }
         setTimeout(() => {
           runAutoAssistPass(true).catch(() => {});
-        }, turboMode ? 260 : 420);
+        }, turboMode ? 240 : 400);
         return;
       }
 
@@ -14805,6 +16379,7 @@ export function getExtensionContentJs(): string {
 
   let lastDateReportAt = 0;
   let lastDateReportOpen = null;
+  let lastDateCountsSig = '';
 
   function scanOpenTimeSlots() {
     const out = [];
@@ -14910,10 +16485,55 @@ export function getExtensionContentJs(): string {
       };
     }
 
-    // Collect ONLY genuinely enabled appointment dates (excluding DOB inputs)
+    // Collect ONLY genuinely enabled appointment dates (excluding DOB inputs) + per-date open slot counts
     const foundDates = [];
+    const dateSlotCounts = {};
     const seen = new Set();
-    const addDateToken = (raw) => {
+    const bnToAsciiDigits = (str) => String(str || '').replace(/[০-৯]/g, (d) => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
+    const extractSlotCountFromText = (rawText) => {
+      const cleaned = bnToAsciiDigits(rawText).replace(/\\s+/g, ' ').trim();
+      if (!cleaned) return 0;
+      const patterns = [
+        /(?:slots?|available|avail|left|remaining|count|ফাঁকা|খালি)\\s*[:=-]?\\s*(\\d{1,3})\\b/i,
+        /\\b(\\d{1,3})\\s*(?:slots?|available|avail|left|remaining|open|টি\\s*স্লট|টি\\s*ফাঁকা|টি)\\b/i,
+        /[(\\[]\\s*(\\d{1,3})\\s*[)\\]]/,
+      ];
+      for (const re of patterns) {
+        const m = re.exec(cleaned);
+        if (m) {
+          const n = Number(m[1]);
+          if (Number.isFinite(n) && n > 0 && n <= 999) return Math.round(n);
+        }
+      }
+      return 0;
+    };
+    const extractSlotCountFromElement = (el, fallbackText) => {
+      if (el && typeof el.getAttribute === 'function') {
+        const attrNames = ['data-slots', 'data-slot-count', 'data-available-slots', 'data-remaining', 'data-count'];
+        for (const attr of attrNames) {
+          const rawAttr = el.getAttribute(attr);
+          if (rawAttr !== null && rawAttr !== '') {
+            const n = Number(bnToAsciiDigits(rawAttr));
+            if (Number.isFinite(n) && n > 0 && n <= 999) return Math.round(n);
+          }
+        }
+        const badgeNode = el.querySelector?.('[class*="badge" i], [class*="count" i], [class*="slot" i], small, sup');
+        if (badgeNode) {
+          const bnTxt = bnToAsciiDigits(badgeNode.textContent || '').trim();
+          const numOnly = /^(\\d{1,3})$/.exec(bnTxt);
+          if (numOnly) {
+            const n = Number(numOnly[1]);
+            if (n > 0 && n <= 999) return n;
+          }
+          const fromBadge = extractSlotCountFromText(bnTxt);
+          if (fromBadge > 0) return fromBadge;
+        }
+        const fromAttrs = extractSlotCountFromText(\`\${el.getAttribute('title') || ''} \${el.getAttribute('aria-label') || ''}\`);
+        if (fromAttrs > 0) return fromAttrs;
+      }
+      return extractSlotCountFromText(fallbackText || el?.textContent || '');
+    };
+    const addDateToken = (raw, elRef) => {
       const clean = String(raw || '').trim();
       if (!clean) return;
       const lower = clean.toLowerCase();
@@ -14929,16 +16549,21 @@ export function getExtensionContentJs(): string {
       const isoMatch = clean.match(/\\b(\\d{4}-\\d{2}-\\d{2})\\b/);
       const dmyMatch = clean.match(/\\b(\\d{1,2}[/-]\\d{1,2}[/-]\\d{4})\\b/);
       const labelVal = isoMatch ? isoMatch[1] : dmyMatch ? dmyMatch[1] : clean.length <= 24 ? clean : '';
-      if (labelVal && !seen.has(labelVal)) {
+      if (!labelVal) return;
+      if (!seen.has(labelVal)) {
         seen.add(labelVal);
         foundDates.push(labelVal);
+      }
+      const cnt = extractSlotCountFromElement(elRef, clean);
+      if (cnt > 0) {
+        dateSlotCounts[labelVal] = Math.max(dateSlotCounts[labelVal] || 0, cnt);
       }
     };
 
     // Include dates from IVAC's modern /appointment/time-slot custom calendar
     const calSnap = scanAppointmentCalendarDates();
     for (const item of calSnap.items) {
-      addDateToken(item.isoDate || item.labelText);
+      addDateToken(item.isoDate || item.labelText, item.el || null);
     }
 
     const dateSelects = Array.from(document.querySelectorAll('select')).filter((sel) => {
@@ -14949,7 +16574,7 @@ export function getExtensionContentJs(): string {
     for (const sel of dateSelects) {
       for (const opt of Array.from(sel.options)) {
         if (opt.disabled || !opt.value) continue;
-        addDateToken(opt.textContent || opt.value);
+        addDateToken(opt.textContent || opt.value, opt);
       }
     }
 
@@ -14963,11 +16588,27 @@ export function getExtensionContentJs(): string {
       return true;
     });
     for (const cell of calendarCells) {
-      addDateToken(cell.getAttribute('data-date') || cell.getAttribute('aria-label') || cell.textContent);
+      addDateToken(cell.getAttribute('data-date') || cell.getAttribute('aria-label') || cell.textContent, cell);
     }
 
     if (foundDates.length > 0) {
       const openSlots = scanOpenTimeSlots();
+      const activeKey = activeHuntedDateIso && seen.has(activeHuntedDateIso) ? activeHuntedDateIso : (foundDates.length === 1 ? foundDates[0] : '');
+      if (activeKey && openSlots.length > 0) {
+        dateSlotCounts[activeKey] = Math.max(dateSlotCounts[activeKey] || 0, openSlots.length);
+      }
+      const cappedDates = foundDates.slice(0, 20);
+      const cappedCounts = {};
+      let summedCounts = 0;
+      for (const d of cappedDates) {
+        if (dateSlotCounts[d] > 0) {
+          cappedCounts[d] = dateSlotCounts[d];
+          summedCounts += dateSlotCounts[d];
+        }
+      }
+      latestDateSlotCountsMap = cappedCounts;
+      const totalOpenCount = summedCounts > 0 ? summedCounts : (openSlots.length || cappedDates.length);
+      const formatDateBrief = (d) => (cappedCounts[d] ? \`\${d} (\${cappedCounts[d]})\` : d);
       const missionLabel = String(
         activeProfile?.centerName || activeProfile?.missionName || activeProfile?.missionId || ''
       ).trim();
@@ -14984,15 +16625,16 @@ export function getExtensionContentJs(): string {
         reachable: true,
         serverOpen: true,
         liveStatus: 'dates_open',
-        availableDates: foundDates.slice(0, 20),
+        availableDates: cappedDates,
         availableSlots: openSlots,
-        openSlotCount: openSlots.length || foundDates.length,
+        dateSlotCounts: cappedCounts,
+        openSlotCount: totalOpenCount,
         missionLabel,
         portalUrl: location.href,
         httpStatus: 200,
         latencyMs: Math.max(1, Date.now() - started),
-        noteEn: \`LIVE DATE SERVER OPEN on \${location.hostname}! \${centerTag}\${foundDates.length} date(s) available: \${foundDates.slice(0, 4).join(', ')}.\${slotInfoEn}\`,
-        noteBn: \`লাইভ \${location.hostname} সার্ভারে ডেট ওপেন হয়েছে! \${centerTag}\${foundDates.length}টি তারিখ খালি পাওয়া গেছে: \${foundDates.slice(0, 4).join(', ')}।\${slotInfoBn}\`,
+        noteEn: \`LIVE DATE SERVER OPEN on \${location.hostname}! \${centerTag}\${cappedDates.length} date(s), \${totalOpenCount} slot(s): \${cappedDates.slice(0, 4).map(formatDateBrief).join(', ')}.\${slotInfoEn}\`,
+        noteBn: \`লাইভ \${location.hostname} সার্ভারে ডেট ওপেন হয়েছে! \${centerTag}\${cappedDates.length}টি তারিখ, \${totalOpenCount}টি স্লট খালি: \${cappedDates.slice(0, 4).map(formatDateBrief).join(', ')}।\${slotInfoBn}\`,
       };
     }
 
@@ -15009,6 +16651,7 @@ export function getExtensionContentJs(): string {
       liveStatus: 'no_slots_yet',
       availableDates: [],
       availableSlots: [],
+      dateSlotCounts: {},
       openSlotCount: 0,
       portalUrl: location.href,
       httpStatus: 200,
@@ -15024,17 +16667,26 @@ export function getExtensionContentJs(): string {
     if (!isTopFrame || !isIvacSite || !contextAlive || !isContextValid()) return;
     const now = Date.now();
     const snap = scanLiveDateServerStatus();
-    if (!force && snap.serverOpen === lastDateReportOpen && now - lastDateReportAt < 4500) {
+    const countsSig = snap.serverOpen
+      ? \`\${(snap.availableDates || []).join(',')}| \${Object.entries(snap.dateSlotCounts || {}).map(([k, v]) => \`\${k}:\${v}\`).join(',')}\`
+      : '';
+    const countsChanged = countsSig !== lastDateCountsSig;
+    if (!force && snap.serverOpen === lastDateReportOpen && !countsChanged && now - lastDateReportAt < 4500) {
       return;
     }
     lastDateReportAt = now;
     lastDateReportOpen = snap.serverOpen;
+    lastDateCountsSig = countsSig;
     if (snap.serverOpen) {
       flashHud('DATE OPEN!');
+      const dateBrief = snap.availableDates
+        .slice(0, 3)
+        .map((d) => (snap.dateSlotCounts && snap.dateSlotCounts[d] ? \`\${d}(\${snap.dateSlotCounts[d]})\` : d))
+        .join(', ');
       const slotHint = Array.isArray(snap.availableSlots) && snap.availableSlots.length > 0
         ? \` · Slots: \${snap.availableSlots.slice(0, 2).join(', ')}\`
         : '';
-      setHudHint(\`LIVE OPEN: \${snap.availableDates.slice(0, 3).join(', ')}\${slotHint}\`);
+      setHudHint(\`LIVE OPEN: \${dateBrief}\${slotHint}\`);
     }
     safeSendMessage({ type: 'REPORT_LIVE_DATE_SERVER_STATUS', status: snap });
   }
@@ -15090,6 +16742,55 @@ export function getExtensionContentJs(): string {
             checkCycleInFlight = false;
             if (checkLoopActive) scheduleNextCheckCycle();
           });
+      });
+
+      const handleRuntimeChunkErr = (rawMsg) => {
+        if (!contextAlive || !appEnabled || !isTopFrame) return;
+        if (hasUnsolvedCaptcha() || hasEmptyOtpField()) return;
+        const msgLower = String(rawMsg || '').toLowerCase();
+        if (!msgLower) return;
+        const isChunkOrDeployErr = /chunkloaderror|loading chunk .* failed|failed to fetch dynamically imported module|importing a module script failed|hydration failed|unexpected token '<'/.test(msgLower);
+        if (!isChunkOrDeployErr) return;
+        const nowErr = Date.now();
+        if (nowErr - lastServerUpdateHealAt < 8000) return;
+        lastServerUpdateHealAt = nowErr;
+        flashHud('AUTO HEAL');
+        setHudHint('Server chunk update detected — reloading cleanly...');
+        reportLiveStep(
+          'server_update_heal',
+          \`Caught runtime server update error (\${msgLower.slice(0, 64)}) — refreshing rules & reloading.\`,
+          \`রানটাইম সার্ভার আপডেট এরর ধরা পড়েছে (\${msgLower.slice(0, 64)}) — রুলস রিফ্রেশ করে অটো-রিলোড হচ্ছে।\`,
+          'warn'
+        );
+        safeSendMessage({ type: 'SYNC_LIVE_RULES_NOW' });
+        try {
+          if ('caches' in window && window.caches?.keys) {
+            window.caches.keys().then((ks) => Promise.all(ks.map((k) => window.caches.delete(k)))).catch(() => {});
+          }
+        } catch (_e) {}
+        setTimeout(() => {
+          if (contextAlive && appEnabled && !hasUnsolvedCaptcha() && !hasEmptyOtpField()) {
+            try { location.reload(); } catch (_e) {}
+          }
+        }, 700 + Math.round(Math.random() * 500));
+      };
+
+      window.addEventListener('error', (ev) => {
+        handleRuntimeChunkErr(ev?.message || ev?.error?.message || '');
+      });
+      window.addEventListener('unhandledrejection', (ev) => {
+        const reason = ev?.reason;
+        handleRuntimeChunkErr(typeof reason === 'string' ? reason : reason?.message || '');
+      });
+      window.addEventListener('online', () => {
+        if (!contextAlive || !appEnabled || !isTopFrame) return;
+        reportLiveStep(
+          'error_recovery',
+          'Connection restored — resuming live check immediately.',
+          'ইন্টারনেট সংযোগ ফিরে এসেছে — সাথে সাথেই লাইভ চেক পুনরায় চালু হয়েছে।',
+          'info'
+        );
+        runAutoAssistPass(true).catch(() => {});
       });
     }
     if (!checkCycleInFlight) {
@@ -15147,9 +16848,34 @@ export function getExtensionContentJs(): string {
     });
   }
 
+  function formatHudMaskedPhone(raw) {
+    const d = String(raw || '').replace(/\\D/g, '');
+    if (d.length < 10) return '';
+    const last11 = d.length >= 11 ? d.slice(-11) : '0' + d.slice(-10);
+    return \`\${last11.slice(0, 3)}••••\${last11.slice(-4)}\`;
+  }
+
+  function switchHudProfileById(targetId) {
+    const chosen = cachedProfiles.find((p) => p && String(p.id) === String(targetId || ''));
+    if (!chosen) return false;
+    activeProfile = chosen;
+    attachedPdfKeys.clear();
+    lastBlockedOtpNotice = { at: 0, text: '' };
+    safeStorageSet({ activeProfile: chosen, activeProfileId: chosen.id });
+    flashHud('SWITCHED');
+    setHudHint(\`Profile: \${chosen.label}\`);
+    updateHud();
+    reportLiveTabStage();
+    scheduleAutoPass();
+    return true;
+  }
+
   function syncHudProfileDropdown() {
     if (!hudRefs?.profSelect || !hudRefs?.profile) return;
-    if (cachedProfiles.length > 1) {
+    const multi = cachedProfiles.length > 1;
+    if (hudRefs.prevProfBtn) hudRefs.prevProfBtn.style.display = multi ? 'inline-flex' : 'none';
+    if (hudRefs.nextProfBtn) hudRefs.nextProfBtn.style.display = multi ? 'inline-flex' : 'none';
+    if (multi) {
       hudRefs.profSelect.style.display = 'inline-block';
       hudRefs.profile.style.display = 'none';
       const sig = cachedProfiles.map((p) => \`\${p.id}:\${p.label}\`).join('|');
@@ -15245,6 +16971,30 @@ export function getExtensionContentJs(): string {
     if (hudRefs.hint && lastHudHint) {
       hudRefs.hint.textContent = lastHudHint;
     }
+    if (hudRefs.phoneOtpPhone && hudRefs.phoneOtpStatus) {
+      const boundRaw =
+        activeProfile?.simPhone ||
+        activeProfile?.phone ||
+        activeProfile?.extractedApplicant?.mobileNo ||
+        '';
+      const masked = formatHudMaskedPhone(boundRaw);
+      hudRefs.phoneOtpPhone.textContent = masked ? \`SIM: \${masked}\` : 'SIM: Not Set';
+      hudRefs.phoneOtpPhone.style.color = masked ? '#e2e8f0' : '#fbbf24';
+      const blockedFresh = lastBlockedOtpNotice.at > 0 && Date.now() - lastBlockedOtpNotice.at < 20000;
+      if (blockedFresh) {
+        hudRefs.phoneOtpStatus.textContent = lastBlockedOtpNotice.text || 'Blocked Foreign OTP';
+        hudRefs.phoneOtpStatus.style.color = '#fda4af';
+      } else if (latestOtpCodeDisplay && !otpBarDismissed) {
+        hudRefs.phoneOtpStatus.textContent = \`OTP Ready: \${latestOtpCodeDisplay}\`;
+        hudRefs.phoneOtpStatus.style.color = '#6ee7b7';
+      } else if (activeProfile && activeProfile.autoFillOtp === false) {
+        hudRefs.phoneOtpStatus.textContent = 'OTP: Manual';
+        hudRefs.phoneOtpStatus.style.color = '#fcd34d';
+      } else {
+        hudRefs.phoneOtpStatus.textContent = 'Strict OTP · ON';
+        hudRefs.phoneOtpStatus.style.color = '#38bdf8';
+      }
+    }
   }
 
   function mountFloatingHud() {
@@ -15264,6 +17014,8 @@ export function getExtensionContentJs(): string {
         .pname{max-width:155px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
         .pselect{display:none;max-width:160px;background:#0f1d31;color:#e2e8f0;border:1px solid #335580;border-radius:7px;padding:2px 6px;font-size:11px;font-weight:700;cursor:pointer;outline:none;}
         .pselect:focus{border-color:#10b981;}
+        .pnav{display:none;padding:1px 5px;font-size:10px;border-radius:6px;border-color:#335580;background:#0f1d31;color:#cbd5e1;line-height:1.2;}
+        .phonebar{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;padding:3.5px 7px;border-radius:7px;background:rgba(15,23,42,.88);border:1px solid #1e3a5f;font-family:ui-monospace,monospace;font-size:10px;font-weight:700;}
         .dot{width:8px;height:8px;border-radius:999px;background:#64748b;flex-shrink:0;}
         .badge{font-size:10px;font-weight:800;padding:2px 7px;border-radius:999px;background:rgba(16,185,129,.18);color:#34d399;white-space:nowrap;}
         .steps{display:grid;grid-template-columns:repeat(5,1fr);gap:3px;margin-bottom:6px;}
@@ -15289,7 +17041,7 @@ export function getExtensionContentJs(): string {
         .stop{background:rgba(244,63,94,.16);border-color:#f43f5e;color:#fda4af;}
         .pdfbtn{background:rgba(14,165,233,.16);border-color:#0ea5e9;color:#7dd3fc;}
         .min{padding:2px 7px;font-size:11px;}
-        .collapsed .btns,.collapsed .hint,.collapsed .otpbar,.collapsed .liveotp,.collapsed .steps{display:none!important;}
+        .collapsed .btns,.collapsed .hint,.collapsed .otpbar,.collapsed .liveotp,.collapsed .steps,.collapsed .phonebar{display:none!important;}
         .collapsed{min-width:220px;}
       </style>
       <div class="box" id="hudBox">
@@ -15297,12 +17049,18 @@ export function getExtensionContentJs(): string {
           <div class="title">
             <span class="dot" id="hudDot"></span>
             <span class="pname" id="hudProfile">Slot Master Pro</span>
+            <button type="button" class="pnav" id="hudPrevProf" title="Previous profile">◀</button>
             <select class="pselect" id="hudProfSelect" title="Switch active profile"></select>
+            <button type="button" class="pnav" id="hudNextProf" title="Next profile">▶</button>
           </div>
           <div style="display:flex;align-items:center;gap:5px;">
             <span class="badge" id="hudStatus">AUTO ON</span>
             <button type="button" class="min" id="hudMin" title="Compact mode">−</button>
           </div>
+        </div>
+        <div class="phonebar" id="hudPhoneOtp">
+          <span id="hudBoundPhone" style="color:#e2e8f0;">SIM: Not Set</span>
+          <span id="hudOtpGuardStatus" style="color:#38bdf8;">Strict OTP · ON</span>
         </div>
         <div class="capbar" id="hudCaptchaBanner">
           <span>⚠️ CAPTCHA! Solve now · Auto-resumes</span>
@@ -15349,6 +17107,10 @@ export function getExtensionContentJs(): string {
       dot: shadow.getElementById('hudDot'),
       profile: shadow.getElementById('hudProfile'),
       profSelect: shadow.getElementById('hudProfSelect'),
+      prevProfBtn: shadow.getElementById('hudPrevProf'),
+      nextProfBtn: shadow.getElementById('hudNextProf'),
+      phoneOtpPhone: shadow.getElementById('hudBoundPhone'),
+      phoneOtpStatus: shadow.getElementById('hudOtpGuardStatus'),
       status: shadow.getElementById('hudStatus'),
       hint: shadow.getElementById('hudHint'),
       autoBtn: shadow.getElementById('hudAuto'),
@@ -15399,18 +17161,19 @@ export function getExtensionContentJs(): string {
       updateHud();
     });
     shadow.getElementById('hudProfSelect').addEventListener('change', (ev) => {
-      const targetId = String(ev.target.value || '');
-      const chosen = cachedProfiles.find((p) => p && p.id === targetId);
-      if (chosen) {
-        activeProfile = chosen;
-        attachedPdfKeys.clear();
-        safeStorageSet({ activeProfile: chosen, activeProfileId: chosen.id });
-        flashHud('SWITCHED');
-        setHudHint(\`Profile: \${chosen.label}\`);
-        updateHud();
-        reportLiveTabStage();
-        scheduleAutoPass();
-      }
+      switchHudProfileById(String(ev.target.value || ''));
+    });
+    shadow.getElementById('hudPrevProf').addEventListener('click', () => {
+      if (cachedProfiles.length < 2) return;
+      const idx = cachedProfiles.findIndex((p) => p && String(p.id) === String(activeProfile?.id || ''));
+      const nextIdx = (idx <= 0 ? cachedProfiles.length : idx) - 1;
+      if (cachedProfiles[nextIdx]) switchHudProfileById(cachedProfiles[nextIdx].id);
+    });
+    shadow.getElementById('hudNextProf').addEventListener('click', () => {
+      if (cachedProfiles.length < 2) return;
+      const idx = cachedProfiles.findIndex((p) => p && String(p.id) === String(activeProfile?.id || ''));
+      const nextIdx = idx < 0 ? 0 : (idx + 1) % cachedProfiles.length;
+      if (cachedProfiles[nextIdx]) switchHudProfileById(cachedProfiles[nextIdx].id);
     });
     shadow.getElementById('hudCloseLiveOtp').addEventListener('click', () => {
       clearOtpUiAfterSubmit('user_dismissed');
@@ -15546,17 +17309,43 @@ export function getExtensionContentJs(): string {
     updateHud();
   }
 
+  let lastInstantDateSniperAt = 0;
+  function fireInstantDateSniper() {
+    if (!contextAlive || !appEnabled || !activeProfile) return;
+    const now = Date.now();
+    // Non-starving throttle: fires immediately on burst mutations without debounce reset delays
+    if (now - lastInstantDateSniperAt < 14) return;
+    lastInstantDateSniperAt = now;
+    try {
+      warmPaymentGatewayConnections();
+      if (scanAndNotifyPaymentLink(activeProfile)) return;
+      if (handleDatePageConfirmModal(activeProfile)) return;
+      huntAndBookAvailableSlot(activeProfile);
+    } catch (_e) {}
+  }
+
   function scheduleAutoPass() {
     if (!contextAlive || !appEnabled) return;
-    if (document.hidden && currentState !== 'running') return;
-    if (mutationDebounceTimer) clearTimeout(mutationDebounceTimer);
     const onDatePage = isAppointmentDatePage();
-    const delayMs = onDatePage
-      ? 45
-      : turboMode
-      ? (currentState === 'running' ? 75 : 160)
-      : (currentState === 'running' ? 180 : 450);
+    // Never drop mutations on a live date page while Express Slot-Lock is active (even in background tabs)
+    if (document.hidden && currentState !== 'running' && !(onDatePage && slotLockConfig?.enabled !== false)) {
+      return;
+    }
+    if (onDatePage) {
+      fireInstantDateSniper();
+      if (mutationDebounceTimer) return;
+      mutationDebounceTimer = setTimeout(() => {
+        mutationDebounceTimer = null;
+        runAutoAssistPass(false).catch(() => {});
+      }, 24);
+      return;
+    }
+    if (mutationDebounceTimer) clearTimeout(mutationDebounceTimer);
+    const delayMs = turboMode
+      ? (currentState === 'running' ? 70 : 150)
+      : (currentState === 'running' ? 170 : 420);
     mutationDebounceTimer = setTimeout(() => {
+      mutationDebounceTimer = null;
       runAutoAssistPass(false).catch(() => {});
     }, delayMs);
   }
@@ -15581,8 +17370,9 @@ export function getExtensionContentJs(): string {
         return;
       }
     }
+    const onDateNow = isAppointmentDatePage();
     // Instant no-slot error mutation capture on /appointment/time-slot so repeated identical error toasts trigger instant date rotation!
-    if (isAppointmentDatePage() && activeHuntedDateIso) {
+    if (onDateNow && activeHuntedDateIso) {
       for (const m of mutations) {
         if (!m.addedNodes || m.addedNodes.length === 0) continue;
         for (const node of m.addedNodes) {
@@ -15596,9 +17386,18 @@ export function getExtensionContentJs(): string {
         }
       }
     }
+    // Zero-delay sniper when a date button or Continue Booking button flips from disabled -> enabled or mounts fresh
+    if (onDateNow && activeProfile && (currentState === 'running' || slotLockConfig?.enabled !== false)) {
+      fireInstantDateSniper();
+    }
     scheduleAutoPass();
   });
-  observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
+  observer.observe(document.body || document.documentElement, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['disabled', 'aria-disabled', 'data-disabled'],
+  });
 
   if (isContextValid()) {
     try {
@@ -15695,6 +17494,9 @@ export function getExtensionContentJs(): string {
         }
         if (changes.lastReceivedOtp?.newValue?.otpCode) {
           const rec = changes.lastReceivedOtp.newValue;
+          if (!isOtpPayloadForActiveProfile(rec)) {
+            return;
+          }
           if (rec.consumed) {
             latestOtpCodeDisplay = '';
             updateHud();
@@ -15702,13 +17504,6 @@ export function getExtensionContentJs(): string {
           }
           const ageMs = Date.now() - Number(rec.receivedAt || 0);
           if (ageMs > 2 * 60 * 1000) return;
-
-          // Strict profile primary phone check on received OTP
-          const activePhone11 = getProfilePrimaryPhone11(activeProfile);
-          const recSim11 = normalizeBdPhone11(rec.simPhone || rec.targetPhone || '');
-          if (activePhone11.length >= 10 && recSim11.length >= 10 && activePhone11.slice(-10) !== recSim11.slice(-10)) {
-            return;
-          }
 
           // Fresh incoming OTP clears previous dismissal if an OTP box is visible
           if (findOtpInputs()) {
@@ -15826,6 +17621,12 @@ export function getExtensionContentJs(): string {
         }
 
         if (msg.type === 'EXT_FILL_OTP' && msg.otp) {
+          if (!isOtpPayloadForActiveProfile(msg)) {
+            lastBlockedOtpNotice = { at: Date.now(), text: 'Blocked Mismatch' };
+            updateHud();
+            reply({ ok: false, filled: false, skipped: 'profile_mismatch' });
+            return false;
+          }
           const forceManual = Boolean(msg.forceManual);
           pendingOtp = String(msg.otp).trim();
           pendingOtpExpiresAt = Date.now() + 120000;
@@ -15991,18 +17792,29 @@ export function getExtensionContentJs(): string {
           const onDate = isAppointmentDatePage();
           let huntRes = null;
           if (onDate) {
-            if (!hasUnsolvedCaptcha() && activeDateContinueClickedAt > 0 && nowMs - activeDateContinueClickedAt >= 280) {
+            warmPaymentGatewayConnections();
+            if (!hasUnsolvedCaptcha() && activeDateContinueClickedAt > 0 && nowMs - activeDateContinueClickedAt >= 220) {
               activeDateContinueClickedAt = 0;
             }
             const prof = activeProfile || null;
             if (prof) {
-              huntRes = huntAndBookAvailableSlot(prof);
-            }
-            setTimeout(() => {
-              if (contextAlive && appEnabled && isAppointmentDatePage()) {
-                runAutoAssistPass(true).catch(() => {});
+              if (!scanAndNotifyPaymentLink(prof) && !handleDatePageConfirmModal(prof)) {
+                huntRes = huntAndBookAvailableSlot(prof);
+              } else {
+                huntRes = { handled: true, date: activeHuntedDateIso || '' };
               }
-            }, 110);
+            }
+            for (const ms of [40, 105]) {
+              setTimeout(() => {
+                if (contextAlive && appEnabled && isAppointmentDatePage()) {
+                  if (prof) {
+                    scanAndNotifyPaymentLink(prof);
+                    handleDatePageConfirmModal(prof);
+                  }
+                  runAutoAssistPass(true).catch(() => {});
+                }
+              }, ms);
+            }
           } else {
             runAutoAssistPass(true).catch(() => {});
           }

@@ -11,7 +11,11 @@ import {LiveBroadcastBanner} from './components/LiveBroadcastBanner';
 import {ExpiryRenewalBanner} from './components/ExpiryRenewalBanner';
 import {SelfRenewalModal} from './components/SelfRenewalModal';
 import {findProfileIdentityMismatches} from './components/PreDropReadinessBar';
-import {computeCooldownJitterSec, computeJitteredBackoffSec} from './utils/retryBackoff';
+import {
+  computeAdaptivePollDelayMs,
+  computeCooldownJitterSec,
+  computeJitteredBackoffSec,
+} from './utils/retryBackoff';
 import {
   evaluateFailoverTrigger,
   evaluateStrictPreUploadIdentity,
@@ -164,9 +168,11 @@ import {
   DEFAULT_AUDIO_CONFIG,
   mergeAudioConfig,
   playBackgroundProfileOtpSound,
+  playCaptchaAlertSound,
   playOtpSlowWarningSound,
   playOtpSound,
   playPaymentConfirmedSound,
+  playPaymentFailSound,
   playSlotFoundSound,
   requestNotificationPermission,
   stopPaymentEmergencySiren,
@@ -199,13 +205,18 @@ import {
   evaluateSimOtpRouting,
 } from './utils/otpRouting';
 import {extractPaymentRefFromUrl} from './utils/agencyTargets';
+import {analyzeProfileCookies} from './utils/cookieHealth';
 import {
   DEFAULT_WATCHDOG_CONFIG,
   sanitizeWatchdogConfig,
   WATCHDOG_CONFIG_STORAGE_KEY,
 } from './utils/tabHealth';
 import {
+  buildSlotLockKey,
   DEFAULT_SLOT_LOCK_CONFIG,
+  findConflictingSlotClaim,
+  rankTimeSlotLabels,
+  releaseProfileSlotClaims,
   sanitizeSlotLockConfig,
   type PaymentSessionRecoverySnapshot,
   type SlotLockClaim,
@@ -214,10 +225,13 @@ import {
 import {downloadPaymentSlipPng, printPaymentSlip, sharePaymentSlip} from './utils/paymentSlip';
 import {
   buildExtProfilePayload,
+  claimExtSlotLock,
   clearExtCaptchaAlert,
+  clearExtPaymentFailAlert,
   clearExtPaymentLinkAlert,
   clearExtPaymentRecoverySnapshot,
   clearExtSessionLogoutAlert,
+  type LivePaymentFailAlert,
   focusExtTab,
   getExtPaymentRecoveryCookies,
   getInstalledExtensionBuildId,
@@ -270,6 +284,27 @@ const STORAGE_PREFS_KEY = 'ivac_pro_prefs_v1';
 const STORAGE_BOOKING_HISTORY_KEY = 'smp_local_booking_history_v1';
 const STORAGE_SLOT_DROP_HISTORY_KEY = 'smp_slot_drop_history_v1';
 const STORAGE_SLOT_LOCK_CONFIG_KEY = 'smp_slot_lock_config_v1';
+
+const ISO_DATE_EXTRACT_RE = /\b(\d{4}-\d{2}-\d{2})\b/;
+
+function sortAvailableIsoDates(rawDates: ReadonlyArray<string>, todayIso?: string): string[] {
+  if (!Array.isArray(rawDates) || rawDates.length === 0) return [];
+  const unique = new Set<string>();
+  for (let i = 0; i < rawDates.length; i += 1) {
+    const match = ISO_DATE_EXTRACT_RE.exec(String(rawDates[i] || ''));
+    if (match) unique.add(match[1]);
+  }
+  if (unique.size === 0) return [];
+  const sorted = Array.from(unique).sort((a, b) => a.localeCompare(b));
+  const refToday = todayIso || new Date().toISOString().slice(0, 10);
+  const upcoming = sorted.filter((d) => d >= refToday);
+  return upcoming.length > 0 ? upcoming : sorted;
+}
+
+function pickEarliestAvailableDate(rawDates: ReadonlyArray<string>, todayIso?: string): string | null {
+  const sorted = sortAvailableIsoDates(rawDates, todayIso);
+  return sorted.length > 0 ? sorted[0] : null;
+}
 
 function loadDeletedProfileIds(): Set<string> {
   try {
@@ -720,8 +755,74 @@ export default function App() {
   const slotLockConfigRef = useRef(slotLockConfig);
   slotLockConfigRef.current = slotLockConfig;
   const [liveSlotLockHold, setLiveSlotLockHold] = useState<SlotLockClaim | null>(null);
+  const liveSlotLockHoldRef = useRef<SlotLockClaim | null>(liveSlotLockHold);
+  liveSlotLockHoldRef.current = liveSlotLockHold;
+  const [slotLockClaims, setSlotLockClaims] = useState<Record<string, SlotLockClaim>>({});
+  const slotLockClaimsRef = useRef<Record<string, SlotLockClaim>>(slotLockClaims);
+  slotLockClaimsRef.current = slotLockClaims;
+  const instantLockedDateDispatchRef = useRef<Map<string, {date: string; at: number}>>(new Map());
   const [paymentRecoverySnapshot, setPaymentRecoverySnapshot] =
     useState<PaymentSessionRecoverySnapshot | null>(null);
+  const [livePaymentFailAlert, setLivePaymentFailAlert] =
+    useState<LivePaymentFailAlert | null>(null);
+  const [paymentUrlsByProfile, setPaymentUrlsByProfile] = useState<Record<string, string>>(() => {
+    try {
+      const raw = window.localStorage.getItem('smp_saved_payment_urls_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          const clean: Record<string, string> = {};
+          for (const [k, v] of Object.entries(parsed)) {
+            if (typeof v === 'string' && /^https?:\/\//i.test(v)) {
+              clean[k] = v;
+            }
+          }
+          return clean;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return {};
+  });
+  const persistProfilePaymentUrl = useCallback((profileId: string, url: string) => {
+    if (!profileId || !url || !/^https?:\/\//i.test(url)) return;
+    setPaymentUrlsByProfile((prev) => {
+      if (prev[profileId] === url) return prev;
+      const next = {...prev, [profileId]: url};
+      try {
+        window.localStorage.setItem('smp_saved_payment_urls_v1', JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+  const handleReopenPaymentLink = useCallback(
+    (profileId: string) => {
+      const savedUrl =
+        paymentUrlsByProfile[profileId] ||
+        (livePaymentLinkAlert?.profileId === profileId ? livePaymentLinkAlert.url : '') ||
+        (paymentRecoverySnapshot?.profileId === profileId ? paymentRecoverySnapshot.paymentUrl : '');
+      if (!savedUrl || !/^https?:\/\//i.test(savedUrl)) return;
+      const matchingLiveTab = liveTabStagesRef.current.find(
+        (t) => t.profileId === profileId && t.stage === 'payment' && t.tabId > 0
+      );
+      if (matchingLiveTab) {
+        focusExtTab(matchingLiveTab.tabId);
+      } else {
+        openSafeExternalUrl(savedUrl);
+      }
+      const pLabel = profilesRef.current.find((p) => p.id === profileId)?.label || 'Profile';
+      addLog(
+        'payment',
+        `Re-opened saved payment link for "${pLabel}".`,
+        `"${pLabel}"-এর সেভ করা পেমেন্ট লিংক পুনরায় খোলা হয়েছে।`,
+        {id: profileId, label: pLabel}
+      );
+    },
+    [livePaymentLinkAlert, paymentRecoverySnapshot, paymentUrlsByProfile]
+  );
   const [restoringPaymentSession, setRestoringPaymentSession] = useState(false);
   const [copiedPayLink, setCopiedPayLink] = useState(false);
   const [copiedPayRef, setCopiedPayRef] = useState(false);
@@ -803,7 +904,7 @@ export default function App() {
     return [];
   });
   const lastCaptchaAlertIdRef = useRef<string>('');
-  const captchaAutoPausedProfileIdRef = useRef<string | null>(null);
+  const captchaAutoPausedProfileIdsRef = useRef<Set<string>>(new Set());
   const slipRetryTimersRef = useRef<Record<string, number>>({});
   const otpSlowAlertLastAtRef = useRef<number>(0);
   const [backgroundOtpBanner, setBackgroundOtpBanner] = useState<{
@@ -815,6 +916,7 @@ export default function App() {
   } | null>(null);
   const lastLogoutAlertIdRef = useRef<string>('');
   const lastPayLinkAlertIdRef = useRef<string>('');
+  const lastPayFailAlertIdRef = useRef<string>('');
   const lastCapturedSlipIdRef = useRef<string>('');
   const reportedClientVersionKeyRef = useRef<string>('');
   const [otpTimerNow, setOtpTimerNow] = useState<number>(() => Date.now());
@@ -3628,6 +3730,11 @@ export default function App() {
           : Array.isArray(snapshot.availableSlots)
           ? snapshot.availableSlots
           : prev.availableSlots,
+        dateSlotCounts: demoOnly
+          ? prev.dateSlotCounts
+          : snapshot.dateSlotCounts && typeof snapshot.dateSlotCounts === 'object'
+          ? snapshot.dateSlotCounts
+          : prev.dateSlotCounts,
         openSlotCount: demoOnly
           ? prev.openSlotCount
           : typeof snapshot.openSlotCount === 'number'
@@ -3810,11 +3917,199 @@ export default function App() {
     [addLog]
   );
 
+  const lockEarliestDateAndDispatchBooking = useCallback(
+    (
+      targetProfileId: string | undefined,
+      candidateDates: ReadonlyArray<string>,
+      opts?: {
+        preferredTimeSlots?: string[];
+        tabId?: number;
+        source?: 'slot_event' | 'server_status' | 'poll_tick';
+        forceBypassThrottle?: boolean;
+      }
+    ): string | null => {
+      if (!appEnabledRef.current) return null;
+      if (slotLockConfigRef.current.enabled === false) return null;
+      if (!Array.isArray(candidateDates) || candidateDates.length === 0) return null;
+
+      const target =
+        (targetProfileId
+          ? profilesRef.current.find((p) => p.id === targetProfileId)
+          : undefined) ||
+        profilesRef.current.find(
+          (p) => !p.isDemo && p.id !== DEMO_PROFILE_ID && profileStatesRef.current[p.id]?.status === 'running'
+        ) ||
+        activeProfileRef.current;
+
+      if (!target || target.isDemo || target.id === DEMO_PROFILE_ID) return null;
+
+      const nowMs = Date.now();
+      const todayIso = new Date(nowMs).toISOString().slice(0, 10);
+      const sortedDates = sortAvailableIsoDates(candidateDates, todayIso);
+      if (sortedDates.length === 0) return null;
+
+      const rankedSlots = rankTimeSlotLabels(
+        Array.isArray(opts?.preferredTimeSlots) ? opts.preferredTimeSlots : [],
+        slotLockConfigRef.current.preferredTimeWindow
+      );
+      const chosenSlot = rankedSlots[0] || 'Earliest Open Slot';
+
+      const currentHold = liveSlotLockHoldRef.current;
+      const collisionGuardOn = slotLockConfigRef.current.collisionGuard !== false;
+      const combinedClaims: Record<string, SlotLockClaim> = {...slotLockClaimsRef.current};
+      if (currentHold && currentHold.slotKey && currentHold.expiresAt > nowMs) {
+        combinedClaims[currentHold.slotKey] = currentHold;
+      }
+
+      let selectedDate = pickEarliestAvailableDate(sortedDates, todayIso);
+      if (collisionGuardOn) {
+        const nonColliding = sortedDates.find(
+          (d) =>
+            !findConflictingSlotClaim(combinedClaims, {
+              profileId: target.id,
+              date: d,
+              timeSlot: chosenSlot,
+              nowMs,
+            })
+        );
+        if (!nonColliding) return null;
+        selectedDate = nonColliding;
+      }
+      if (!selectedDate) return null;
+
+      const dispatchMap = instantLockedDateDispatchRef.current;
+      const lastDispatch = dispatchMap.get(target.id);
+      const isDuplicateBurst = Boolean(
+        !opts?.forceBypassThrottle &&
+          lastDispatch &&
+          lastDispatch.date === selectedDate &&
+          nowMs - lastDispatch.at < 1200
+      );
+      if (isDuplicateBurst) return selectedDate;
+
+      dispatchMap.set(target.id, {date: selectedDate, at: nowMs});
+      if (dispatchMap.size > 64) {
+        const cutoff = nowMs - 5 * 60_000;
+        for (const [k, v] of dispatchMap.entries()) {
+          if (v.at < cutoff) dispatchMap.delete(k);
+        }
+      }
+
+      const holdMs =
+        Math.max(60, Math.min(900, slotLockConfigRef.current.holdDurationSec || 300)) * 1000;
+      const slotKey = buildSlotLockKey(selectedDate, chosenSlot);
+      const keepExistingPayLock = Boolean(
+        currentHold &&
+          currentHold.status === 'payment_locked' &&
+          currentHold.profileId === target.id &&
+          currentHold.expiresAt > nowMs
+      );
+      if (!keepExistingPayLock) {
+        const nextHold: SlotLockClaim = {
+          slotKey,
+          profileId: target.id,
+          profileLabel: target.label || target.id,
+          date: selectedDate,
+          timeSlot: chosenSlot,
+          status: 'locking',
+          tabId: opts?.tabId ?? currentHold?.tabId,
+          claimedAt:
+            currentHold && currentHold.profileId === target.id && currentHold.date === selectedDate
+              ? currentHold.claimedAt
+              : nowMs,
+          expiresAt: nowMs + holdMs,
+        };
+        liveSlotLockHoldRef.current = nextHold;
+        setLiveSlotLockHold(nextHold);
+        const updatedClaims = {...combinedClaims, [slotKey]: nextHold};
+        slotLockClaimsRef.current = updatedClaims;
+        setSlotLockClaims(updatedClaims);
+        if (isChromeExtension()) {
+          void claimExtSlotLock({
+            profileId: target.id,
+            profileLabel: target.label || target.id,
+            date: selectedDate,
+            timeSlot: chosenSlot,
+            status: 'locking',
+            tabId: opts?.tabId,
+          }).then((res) => {
+            if (!res.granted && res.conflictOwner) {
+              addLog(
+                'warn',
+                `Collision Guard prevented "${target.label}" from overlapping ${selectedDate} (already held by "${res.conflictOwner}").`,
+                `কলিশন গার্ড "${target.label}"-কে ${selectedDate} তারিখে সংঘর্ষ থেকে বিরত রেখেছে (ইতোমধ্যে "${res.conflictOwner}" ধরে রেখেছে)।`,
+                target
+              );
+            }
+          });
+        }
+      }
+
+      const prevSt = profileStatesRef.current[target.id];
+      if (prevSt && prevSt.stage !== 'confirmed' && prevSt.paymentStep !== 'paid') {
+        const nextSt: RoundRobinState = {
+          ...prevSt,
+          currentDate: selectedDate,
+          foundDate: selectedDate,
+          foundTimeSlot: chosenSlot,
+          stage: target.autoJumpToPayment ? 'payment' : 'slot',
+          paymentStep: prevSt.paymentStep === 'idle' ? 'awaiting_method' : prevSt.paymentStep,
+        };
+        profileStatesRef.current = {...profileStatesRef.current, [target.id]: nextSt};
+        setProfileStates((prev) => {
+          const cur = prev[target.id];
+          if (!cur || cur.stage === 'confirmed' || cur.paymentStep === 'paid') return prev;
+          return {
+            ...prev,
+            [target.id]: {
+              ...cur,
+              currentDate: selectedDate,
+              foundDate: selectedDate,
+              foundTimeSlot: chosenSlot,
+              stage: target.autoJumpToPayment ? 'payment' : 'slot',
+              paymentStep: cur.paymentStep === 'idle' ? 'awaiting_method' : cur.paymentStep,
+            },
+          };
+        });
+      }
+
+      // Immediately dispatch booking confirmation with zero secondary-loop wait
+      lastInstantDateNudgeAtRef.current[`${target.id}#${opts?.tabId || 0}`] = nowMs;
+      requestExtHuntDateNow(target.id, true);
+
+      if (!lastDispatch || lastDispatch.date !== selectedDate || nowMs - lastDispatch.at >= 4000) {
+        addLog(
+          'slot',
+          `Auto-locked earliest date ${selectedDate} (${chosenSlot}) and dispatched instant booking confirmation.`,
+          `সর্বপ্রথম ফাঁকা তারিখ ${selectedDate} (${chosenSlot}) অটো-লক করে সাথে সাথে বুকিং কনফার্মেশন পাঠানো হয়েছে।`,
+          target
+        );
+      }
+
+      return selectedDate;
+    },
+    [addLog]
+  );
+
   const applyLiveDateServerStatus = useCallback(
     (status: ExtLiveDateServerStatus) => {
       const checkedStr = new Date(status.checkedAt || Date.now()).toLocaleTimeString();
       const dates = Array.isArray(status.availableDates) ? status.availableDates : [];
       const openSlots = Array.isArray(status.availableSlots) ? status.availableSlots : [];
+      const rawCounts =
+        status.dateSlotCounts && typeof status.dateSlotCounts === 'object'
+          ? status.dateSlotCounts
+          : {};
+      const dateSlotCounts: Record<string, number> = {};
+      let summedCounts = 0;
+      for (const d of dates) {
+        const val = Number(rawCounts[d]);
+        if (Number.isFinite(val) && val > 0) {
+          const clean = Math.min(999, Math.round(val));
+          dateSlotCounts[d] = clean;
+          summedCounts += clean;
+        }
+      }
       const isOpen = Boolean(status.serverOpen && dates.length > 0);
       const justOpened = !wasServerOpenRef.current && isOpen;
       wasServerOpenRef.current = isOpen;
@@ -3827,7 +4122,9 @@ export default function App() {
         status.missionLabel ||
         (cObj?.nameEn ? cObj.nameEn : mObj?.nameEn || '');
       const openSlotCount =
-        typeof status.openSlotCount === 'number' && status.openSlotCount > 0
+        summedCounts > 0
+          ? summedCounts
+          : typeof status.openSlotCount === 'number' && status.openSlotCount > 0
           ? status.openSlotCount
           : openSlots.length > 0
           ? openSlots.length
@@ -3862,6 +4159,7 @@ export default function App() {
           serverOpen: isOpen,
           availableDates: dates,
           availableSlots: openSlots,
+          dateSlotCounts: isOpen ? dateSlotCounts : {},
           openSlotCount: isOpen ? openSlotCount : 0,
           missionLabel: resolvedMissionLabel,
           serverOpenedAt: isOpen ? prev.serverOpenedAt || checkedStr : null,
@@ -3880,7 +4178,10 @@ export default function App() {
 
       if (justOpened && appEnabledRef.current) {
         playSlotFoundSound(audioRef.current);
-        const dateText = dates.slice(0, 5).join(', ');
+        const dateText = dates
+          .slice(0, 5)
+          .map((d) => (dateSlotCounts[d] ? `${d} (${dateSlotCounts[d]})` : d))
+          .join(', ');
         const extraDates = dates.length > 5 ? ` +${dates.length - 5}` : '';
         const slotTextEn =
           openSlots.length > 0 ? ` · Open Slots (${openSlots.length}): ${openSlots.slice(0, 4).join(', ')}` : '';
@@ -3947,8 +4248,20 @@ export default function App() {
       } else if (!isServerBlocked && smartRetryRef.current.consecutiveBlocks > 0) {
         setSmartRetry((prev) => ({...prev, consecutiveBlocks: 0}));
       }
+      if (isOpen && dates.length > 0 && appEnabledRef.current) {
+        const runningTarget =
+          profilesRef.current.find(
+            (p) => !p.isDemo && p.id !== DEMO_PROFILE_ID && profileStatesRef.current[p.id]?.status === 'running'
+          ) || activeProfileRef.current;
+        if (runningTarget && !runningTarget.isDemo && runningTarget.id !== DEMO_PROFILE_ID) {
+          lockEarliestDateAndDispatchBooking(runningTarget.id, dates, {
+            preferredTimeSlots: openSlots,
+            source: 'server_status',
+          });
+        }
+      }
     },
-    [addLog, recordSlotDropHistory]
+    [addLog, lockEarliestDateAndDispatchBooking, recordSlotDropHistory]
   );
 
   const probeRelayDateServer = useCallback(async () => {
@@ -3980,6 +4293,10 @@ export default function App() {
         liveStatus: data.liveStatus || (isOpen ? 'dates_open' : 'open_ivac_tab'),
         availableDates: dates,
         availableSlots: Array.isArray(data.availableSlots) ? data.availableSlots : [],
+        dateSlotCounts:
+          data.dateSlotCounts && typeof data.dateSlotCounts === 'object'
+            ? data.dateSlotCounts
+            : {},
         openSlotCount: typeof data.openSlotCount === 'number' ? data.openSlotCount : dates.length,
         missionLabel: data.missionLabel,
         portalUrl: data.portalUrl || 'https://appointment.ivacbd.com/signin',
@@ -4157,7 +4474,8 @@ export default function App() {
   const isLiveDatePageTab = useCallback((tab: LiveTabStageInfo | null | undefined): boolean => {
     if (!tab) return false;
     if (tab.stage === 'slot_check') return true;
-    const rawUrl = String(tab.url || '');
+    const rawUrl = tab.url;
+    if (!rawUrl) return false;
     return /time-slot|appointment[-_]?date|select[-_]?date|booking[-_]?date|schedule|\bslots?\b/i.test(rawUrl);
   }, []);
 
@@ -4166,9 +4484,18 @@ export default function App() {
       if (!appEnabledRef.current) return false;
       const key = `${profileId || 'any'}#${tabId || 0}`;
       const nowMs = Date.now();
-      const prevAt = lastInstantDateNudgeAtRef.current[key] || 0;
+      const nudgeMap = lastInstantDateNudgeAtRef.current;
+      const prevAt = nudgeMap[key] || 0;
       if (nowMs - prevAt < minGapMs) return false;
-      lastInstantDateNudgeAtRef.current[key] = nowMs;
+      nudgeMap[key] = nowMs;
+      // Lazily prune stale entries so long peak-hour sessions keep bounded memory
+      const keys = Object.keys(nudgeMap);
+      if (keys.length > 48) {
+        const cutoff = nowMs - 10 * 60_000;
+        for (const k of keys) {
+          if ((nudgeMap[k] || 0) < cutoff) delete nudgeMap[k];
+        }
+      }
       requestExtHuntDateNow(profileId, true);
       return true;
     },
@@ -4176,8 +4503,8 @@ export default function App() {
   );
 
   // Adaptive parallel automation coordinator for all running profiles simultaneously.
-  // Scales polling cadence based on active profile count, cooldown state, tab visibility,
-  // and immediately accelerates when any live IVAC tab reaches an appointment date page.
+  // Scales polling cadence with adaptive backoff jitter, memoizes hot per-tick structures
+  // for minimal CPU/GC overhead during peak drops, and still bursts instantly on live date pages.
   useEffect(() => {
     if (!appEnabled || !anyProfileRunning) return;
 
@@ -4186,27 +4513,135 @@ export default function App() {
     let lastTickMs = Date.now();
     let tickActive = false;
 
+    // Effect-scoped memory caches (rebuilt only when source references/buckets change)
+    let cachedDayBucket = -1;
+    let cachedTodayIso = '';
+    let cachedTimeSec = -1;
+    let cachedBatchTime = '';
+    let cachedAvailRef: string[] | undefined;
+    let cachedAvailLen = -1;
+    let cachedAvailSig = '';
+    let cachedAvailSet: Set<string> | null = null;
+    let cachedLiveStagesRef: LiveTabStageInfo[] | null = null;
+    let cachedDatePageTabs: LiveTabStageInfo[] = [];
+    let cachedDateTabByProfile = new Map<string, LiveTabStageInfo>();
+    let cachedDateTabByTabId = new Map<number, LiveTabStageInfo>();
+    const cachedDatePools = new Map<
+      string,
+      {datesRef: string[]; smartRot: boolean; todayIso: string; availSig: string; pool: string[]}
+    >();
+    const missionById = new Map(IVAC_MISSIONS.map((m) => [m.id, m]));
+    const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
+
+    const getCachedTodayIso = (nowMs: number): string => {
+      const bucket = Math.floor(nowMs / 60_000);
+      if (bucket !== cachedDayBucket || !cachedTodayIso) {
+        cachedDayBucket = bucket;
+        cachedTodayIso = new Date(nowMs).toISOString().slice(0, 10);
+      }
+      return cachedTodayIso;
+    };
+
+    const getCachedBatchTime = (nowMs: number): string => {
+      const sec = Math.floor(nowMs / 1000);
+      if (sec !== cachedTimeSec || !cachedBatchTime) {
+        cachedTimeSec = sec;
+        cachedBatchTime = new Date(nowMs).toLocaleTimeString();
+      }
+      return cachedBatchTime;
+    };
+
+    const getCachedAvailableSet = (rawDates: string[] | undefined): {set: Set<string> | null; sig: string} => {
+      const len = rawDates ? rawDates.length : 0;
+      const edgeSig = len > 0 ? `${len}:${rawDates![0]}:${rawDates![len - 1]}` : '0';
+      if (rawDates === cachedAvailRef && len === cachedAvailLen && edgeSig === cachedAvailSig) {
+        return {set: cachedAvailSet, sig: cachedAvailSig};
+      }
+      cachedAvailRef = rawDates;
+      cachedAvailLen = len;
+      cachedAvailSig = edgeSig;
+      cachedAvailSet = len > 0 ? new Set(rawDates) : null;
+      return {set: cachedAvailSet, sig: cachedAvailSig};
+    };
+
+    const refreshDateTabCache = (stages: LiveTabStageInfo[]): void => {
+      if (stages === cachedLiveStagesRef) return;
+      cachedLiveStagesRef = stages;
+      const nextDateTabs: LiveTabStageInfo[] = [];
+      const nextByProfile = new Map<string, LiveTabStageInfo>();
+      const nextByTabId = new Map<number, LiveTabStageInfo>();
+      for (let i = 0; i < stages.length; i += 1) {
+        const tab = stages[i];
+        if (!isLiveDatePageTab(tab)) continue;
+        nextDateTabs.push(tab);
+        nextByTabId.set(tab.tabId, tab);
+        if (tab.profileId && !nextByProfile.has(tab.profileId)) {
+          nextByProfile.set(tab.profileId, tab);
+        }
+      }
+      cachedDatePageTabs = nextDateTabs;
+      cachedDateTabByProfile = nextByProfile;
+      cachedDateTabByTabId = nextByTabId;
+    };
+
     const getAdaptiveDelayMs = (
       runningCount: number,
       isHidden: boolean,
       hasActiveDatePageTab: boolean
-    ): number => {
-      if (hasActiveDatePageTab) return isHidden ? 900 : 350;
-      if (isHidden) return 3000;
-      if (runningCount >= 6) return 1500;
-      if (runningCount >= 4) return 1250;
-      return 1000;
+    ): number =>
+      computeAdaptivePollDelayMs({
+        runningCount,
+        isHidden,
+        hasActiveDatePageTab,
+        preset: smartRetryRef.current.preset,
+        consecutiveBlocks: smartRetryRef.current.consecutiveBlocks,
+      });
+
+    const findMatchingDatePageTab = (profileId: string): LiveTabStageInfo | undefined => {
+      if (cachedDatePageTabs.length === 0) return undefined;
+      const byProfile = cachedDateTabByProfile.get(profileId);
+      if (byProfile) return byProfile;
+      const boundTabId = boundTabsRef.current[profileId]?.tabId;
+      return typeof boundTabId === 'number' ? cachedDateTabByTabId.get(boundTabId) : undefined;
     };
 
-    const findMatchingDatePageTab = (
-      profileId: string,
-      datePageTabs: LiveTabStageInfo[]
-    ): LiveTabStageInfo | undefined => {
-      if (datePageTabs.length === 0) return undefined;
-      const boundTabId = boundTabsRef.current[profileId]?.tabId;
-      return datePageTabs.find(
-        (t) => t.profileId === profileId || (typeof boundTabId === 'number' && t.tabId === boundTabId)
-      );
+    const getCachedPreferredPool = (
+      profile: ProfileSettings,
+      todayIso: string,
+      availSet: Set<string> | null,
+      availSig: string
+    ): string[] => {
+      const smartRot = profile.smartDateRotation !== false;
+      const rawDates = profile.preferredDates;
+      if (!smartRot || rawDates.length === 0) return rawDates;
+      const hit = cachedDatePools.get(profile.id);
+      if (
+        hit &&
+        hit.datesRef === rawDates &&
+        hit.smartRot === smartRot &&
+        hit.todayIso === todayIso &&
+        hit.availSig === availSig
+      ) {
+        return hit.pool;
+      }
+      const futureOrToday = rawDates.filter((d) => !isoDateRe.test(d) || d >= todayIso);
+      const activePool = futureOrToday.length > 0 ? futureOrToday : rawDates;
+      let pool = activePool;
+      if (availSet) {
+        const boosted: string[] = [];
+        const rest: string[] = [];
+        for (let i = 0; i < activePool.length; i += 1) {
+          const d = activePool[i];
+          if (availSet.has(d)) boosted.push(d);
+          else rest.push(d);
+        }
+        pool = boosted.length > 0 ? [...boosted, ...rest] : activePool;
+      }
+      if (cachedDatePools.size > 80) {
+        cachedDatePools.clear();
+      }
+      cachedDatePools.set(profile.id, {datesRef: rawDates, smartRot, todayIso, availSig, pool});
+      return pool;
     };
 
     const scheduleNext = (delayMs: number) => {
@@ -4223,12 +4658,14 @@ export default function App() {
         const isHidden = typeof document !== 'undefined' && document.hidden;
         const currentProfiles = profilesRef.current;
         const currentStates = profileStatesRef.current;
-        const datePageTabs = liveTabStagesRef.current.filter((t) => isLiveDatePageTab(t));
+        refreshDateTabCache(liveTabStagesRef.current);
+        const datePageTabs = cachedDatePageTabs;
         const hasActiveDatePageTab = datePageTabs.length > 0;
 
         let runningCount = 0;
         let hasRunningDemo = false;
-        for (const p of currentProfiles) {
+        for (let i = 0; i < currentProfiles.length; i += 1) {
+          const p = currentProfiles[i];
           const prev = currentStates[p.id];
           if (prev && prev.status === 'running') {
             runningCount += 1;
@@ -4260,21 +4697,34 @@ export default function App() {
           lastTickMs = nowMs;
         }
 
-        // Hoist shared per-tick allocations outside the per-profile loop
-        const todayIso = new Date(nowMs).toISOString().slice(0, 10);
-        const liveAvailableDates = serverSyncRef.current.availableDates;
-        const liveAvailableSet =
-          liveAvailableDates && liveAvailableDates.length > 0 ? new Set(liveAvailableDates) : null;
+        // Reuse cached per-minute day string and reference-keyed open-date Set
+        const todayIso = getCachedTodayIso(nowMs);
+        const {set: liveAvailableSet, sig: liveAvailableSig} = getCachedAvailableSet(
+          serverSyncRef.current.availableDates
+        );
 
-        const pendingLogs: Array<{
+        // Lazy-allocate transient tick buffers only when at least one profile emits an event
+        type TickPendingLog = {
           level: LogEntry['level'];
           en: string;
           bn: string;
           profile: ProfileSettings;
-        }> = [];
+        };
+        type TickSlotNote = {label: string; date: string; time: string};
+        const tickBuffers: {logs: TickPendingLog[] | null; notes: TickSlotNote[] | null} = {
+          logs: null,
+          notes: null,
+        };
+        const pushLog = (entry: TickPendingLog) => {
+          if (!tickBuffers.logs) tickBuffers.logs = [];
+          tickBuffers.logs.push(entry);
+        };
         let shouldPlayOtp = false;
         let shouldPlaySlot = false;
-        const slotNotifications: Array<{label: string; date: string; time: string}> = [];
+        const pushSlotNotification = (note: TickSlotNote) => {
+          if (!tickBuffers.notes) tickBuffers.notes = [];
+          tickBuffers.notes.push(note);
+        };
 
         // Lazy-clone state map only when at least one profile mutates on this tick
         let nextStates: Record<string, RoundRobinState> | null = null;
@@ -4284,20 +4734,21 @@ export default function App() {
         };
         let changed = false;
 
-        for (const p of currentProfiles) {
+        for (let pi = 0; pi < currentProfiles.length; pi += 1) {
+          const p = currentProfiles[pi];
           const prev = currentStates[p.id];
           if (!prev || prev.status !== 'running') continue;
 
           const isDemoProfile = Boolean(p.isDemo || p.id === DEMO_PROFILE_ID);
           const matchingDateTab = !isDemoProfile
-            ? findMatchingDatePageTab(p.id, datePageTabs)
+            ? findMatchingDatePageTab(p.id)
             : undefined;
           const isOnDatePage = Boolean(matchingDateTab);
 
           // Immediately nudge live IVAC tabs already sitting on an appointment date page
           // so date selection and 'Continue Booking' fire right away without waiting for countdown ticks.
           if (matchingDateTab && !matchingDateTab.captchaActive) {
-            triggerInstantDateHunt(p.id, matchingDateTab.tabId, 550);
+            triggerInstantDateHunt(p.id, matchingDateTab.tabId, 300);
           }
 
           // Pause real live date-hit cycles automatically while server-block cooldown is active,
@@ -4323,7 +4774,7 @@ export default function App() {
             }
 
             if (prev.stage === 'login') {
-              pendingLogs.push({
+              pushLog({
                 level: 'info',
                 en: '[Demo] Session verified. Selecting mission & center...',
                 bn: '[ডেমো] সেশন যাচাই হয়েছে। মিশন ও সেন্টার নির্বাচন করা হচ্ছে...',
@@ -4334,8 +4785,8 @@ export default function App() {
             }
 
             if (prev.stage === 'mission') {
-              const mission = IVAC_MISSIONS.find((m) => m.id === p.missionId);
-              pendingLogs.push({
+              const mission = missionById.get(p.missionId);
+              pushLog({
                 level: 'success',
                 en: `[Demo] Auto-selected ${mission?.nameEn || 'Dhaka'} mission & center.`,
                 bn: `[ডেমো] ${mission?.nameBn || 'ঢাকা'} মিশন ও সেন্টার স্বয়ংক্রিয়ভাবে নির্বাচিত হয়েছে।`,
@@ -4353,7 +4804,7 @@ export default function App() {
             if (prev.stage === 'otp') {
               const otp = String(Math.floor(100000 + Math.random() * 899999));
               shouldPlayOtp = true;
-              pendingLogs.push({
+              pushLog({
                 level: 'otp',
                 en: `[Demo] OTP sent & auto-filled (${otp}). Starting demo slot round-robin...`,
                 bn: `[ডেমো] OTP পাঠানো হয়েছে ও অটো-ফিলাপ (${otp})। ডেমো স্লট রাউন্ড-রবিন শুরু হচ্ছে...`,
@@ -4373,28 +4824,33 @@ export default function App() {
           }
 
           if (prev.stage === 'slot' || !isDemoProfile) {
-            let dates = p.preferredDates;
-            if (dates.length === 0) {
+            if (p.preferredDates.length === 0) {
               ensureNextStates()[p.id] = {...prev, status: 'paused'};
               continue;
             }
 
-            // Smart Preferred-Date Auto-Rotation: skip past dates and boost dates currently open on IVAC server
-            if (p.smartDateRotation !== false) {
-              const futureOrToday = dates.filter((d) => !/^\d{4}-\d{2}-\d{2}$/.test(d) || d >= todayIso);
-              const activePool = futureOrToday.length > 0 ? futureOrToday : dates;
-              if (liveAvailableSet) {
-                const boosted = activePool.filter((d) => liveAvailableSet.has(d));
-                const rest = activePool.filter((d) => !liveAvailableSet.has(d));
-                dates = [...boosted, ...rest];
-              } else {
-                dates = activePool;
-              }
+            // Smart Preferred-Date Auto-Rotation with per-profile memoized pool caching
+            const dates = getCachedPreferredPool(p, todayIso, liveAvailableSet, liveAvailableSig);
+
+            // Instantly lock the earliest live open date and dispatch booking confirmation
+            // without waiting for secondary countdown/polling ticks.
+            let lockedDate: string | null = null;
+            if (!isDemoProfile && liveAvailableSet && liveAvailableSet.size > 0) {
+              lockedDate = lockEarliestDateAndDispatchBooking(p.id, serverSyncRef.current.availableDates, {
+                preferredTimeSlots: serverSyncRef.current.availableSlots,
+                tabId: matchingDateTab?.tabId,
+                source: 'poll_tick',
+              });
             }
+            const latestPrev = lockedDate ? profileStatesRef.current[p.id] || prev : prev;
 
             if (clampedNext > stepSec || rawElapsedSec < 1) {
               if (rawElapsedSec >= 1) {
-                ensureNextStates()[p.id] = {...prev, stage: 'slot', nextInSec: clampedNext - stepSec};
+                ensureNextStates()[p.id] = {
+                  ...latestPrev,
+                  stage: lockedDate ? latestPrev.stage : 'slot',
+                  nextInSec: clampedNext - stepSec,
+                };
               }
               continue;
             }
@@ -4412,8 +4868,8 @@ export default function App() {
             if (isDemoProfile && nextAttempt >= 6 && prev.attempts < 6) {
               const chosenTime = TIME_SLOTS[idx % TIME_SLOTS.length];
               shouldPlaySlot = true;
-              slotNotifications.push({label: p.label, date, time: chosenTime});
-              pendingLogs.push({
+              pushSlotNotification({label: p.label, date, time: chosenTime});
+              pushLog({
                 level: 'slot',
                 en: `[Demo] Slot found on ${date} (${chosenTime})! Paused Demo Sandbox at payment.`,
                 bn: `[ডেমো] ${date} (${chosenTime}) তারিখে ডেমো স্লট পাওয়া গেছে! ডেমো প্রোফাইল পেমেন্ট ধাপে প্রস্তুত।`,
@@ -4490,7 +4946,7 @@ export default function App() {
                     detailBn: failoverEval.detailBn,
                   };
                   setFailoverHistory((old) => [rotEvent, ...old].slice(0, 8));
-                  pendingLogs.push({
+                  pushLog({
                     level: 'warn',
                     en: `Auto-Failover: ${p.label} — ${failoverEval.detailEn}. Rotated to verified profile ${nextCandidate.label}${skippedForIdentity.length > 0 ? ` (${skippedForIdentity.length} skipped for Passport/DOB)` : ''}.`,
                     bn: `অটো-ফেইলওভার: ${p.label} — ${failoverEval.detailBn}। ভেরিফায়েড প্রোফাইল ${nextCandidate.label}-এ অটো-রোটেট করা হয়েছে${skippedForIdentity.length > 0 ? ` (${skippedForIdentity.length}টি পাসপোর্ট/জন্মতারিখ ত্রুটিতে বাদ)` : ''}।`,
@@ -4509,7 +4965,7 @@ export default function App() {
               consecutiveBlocks: smartRetryRef.current.consecutiveBlocks,
               cycle: nextCycle,
             });
-            pendingLogs.push({
+            pushLog({
               level: 'info',
               en: isDemoProfile
                 ? `[Demo] Checking ${date} (attempt ${nextAttempt}, next ~${nextJitterSec}s w/ jitter) — no slot open yet.`
@@ -4520,21 +4976,25 @@ export default function App() {
               profile: p,
             });
             ensureNextStates()[p.id] = {
-              ...prev,
-              stage: 'slot',
+              ...latestPrev,
+              stage: lockedDate ? latestPrev.stage : 'slot',
               attempts: nextAttempt,
               cycle: nextCycle,
-              currentDate: date,
+              currentDate: lockedDate || date,
               currentDateAttempt: completedCycle ? 1 : dateAttempt,
               nextInSec: nextJitterSec,
             };
           }
         }
 
+        const logsList = tickBuffers.logs;
+        const notesList = tickBuffers.notes;
+        const logsCount = logsList ? logsList.length : 0;
+        const notesCount = notesList ? notesList.length : 0;
         if (changed && nextStates) {
           profileStatesRef.current = nextStates;
           const hasActionableEvent =
-            pendingLogs.length > 0 || shouldPlaySlot || shouldPlayOtp || slotNotifications.length > 0;
+            logsCount > 0 || shouldPlaySlot || shouldPlayOtp || notesCount > 0;
           if (!isHidden || hasActionableEvent) {
             setProfileStates(nextStates);
           }
@@ -4544,18 +5004,21 @@ export default function App() {
         } else if (shouldPlayOtp) {
           playOtpSound(audioRef.current);
         }
-        for (const note of slotNotifications) {
-          triggerNotification(
-            langRef.current === 'en' ? 'Appointment Slot Found!' : 'স্লট পাওয়া গেছে!',
-            `${note.label}: ${note.date} (${note.time})`,
-            audioRef.current.browserNotifications
-          );
+        if (notesList) {
+          for (let ni = 0; ni < notesList.length; ni += 1) {
+            const note = notesList[ni];
+            triggerNotification(
+              langRef.current === 'en' ? 'Appointment Slot Found!' : 'স্লট পাওয়া গেছে!',
+              `${note.label}: ${note.date} (${note.time})`,
+              audioRef.current.browserNotifications
+            );
+          }
         }
-        if (pendingLogs.length > 0) {
-          const batchTime = new Date(nowMs).toLocaleTimeString();
+        if (logsList && logsList.length > 0) {
+          const batchTime = getCachedBatchTime(nowMs);
           const newEntries: LogEntry[] = [];
-          for (let i = pendingLogs.length - 1; i >= 0; i -= 1) {
-            const log = pendingLogs[i];
+          for (let i = logsList.length - 1; i >= 0; i -= 1) {
+            const log = logsList[i];
             newEntries.push({
               id: `log-${nowMs}-${i}-${Math.random().toString(36).slice(2, 6)}`,
               timestamp: batchTime,
@@ -4620,7 +5083,7 @@ export default function App() {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
     };
-  }, [anyProfileRunning, appEnabled, isLiveDatePageTab, triggerInstantDateHunt]);
+  }, [anyProfileRunning, appEnabled, isLiveDatePageTab, lockEarliestDateAndDispatchBooking, triggerInstantDateHunt]);
 
   // Encrypted Vault handlers
   const handleCreateVault = async (pass: string): Promise<boolean> => {
@@ -4717,6 +5180,9 @@ export default function App() {
       const liveOtpProfileIds = liveTabStagesRef.current
         .filter((t) => t.stage === 'otp' && Boolean(t.profileId))
         .map((t) => t.profileId);
+      const livePaymentProfileIds = liveTabStagesRef.current
+        .filter((t) => t.stage === 'payment' && Boolean(t.profileId))
+        .map((t) => t.profileId);
       const routing = evaluateSimOtpRouting(evt, profilesRef.current, {
         signInProfileId: lastSignInProfileIdRef.current,
         pairingCode,
@@ -4724,6 +5190,7 @@ export default function App() {
         simFilter: simFilterRef.current,
         strictSimOnly: strictSimOnlyRef.current,
         liveOtpProfileIds,
+        livePaymentProfileIds,
         otpRequestedAtByProfile: otpRequestedAtRef.current,
       });
 
@@ -5022,6 +5489,10 @@ export default function App() {
         setExtSlotLockConfig(slotLockConfigRef.current);
       }
       if (sl.hold) setLiveSlotLockHold(sl.hold);
+      if (sl.claims && typeof sl.claims === 'object') {
+        slotLockClaimsRef.current = sl.claims;
+        setSlotLockClaims(sl.claims);
+      }
       if (sl.recovery) setPaymentRecoverySnapshot(sl.recovery);
     });
     return subscribeExtStorageEvents({
@@ -5049,6 +5520,26 @@ export default function App() {
         if (stepRec.step === 'otp_submit') {
           setLiveOtpTimer(null);
         }
+        if (
+          stepRec.step === 'error_recovery' ||
+          stepRec.step === 'server_update_heal' ||
+          stepRec.step === 'server_toast_heal'
+        ) {
+          const checkedStr = new Date(stepRec.ts || Date.now()).toLocaleTimeString();
+          setServerSync((prev) => ({
+            ...prev,
+            state:
+              stepRec.step === 'server_update_heal'
+                ? 'update_detected'
+                : stepRec.step === 'server_toast_heal'
+                ? 'resolved'
+                : 'adapting',
+            totalAutoHeals: (prev.totalAutoHeals || 0) + 1,
+            lastCheckedAt: checkedStr,
+            lastNoteEn: stepRec.detailEn || prev.lastNoteEn,
+            lastNoteBn: stepRec.detailBn || prev.lastNoteBn,
+          }));
+        }
         if (!stepRec.detailEn && !stepRec.detailBn) return;
         addLog(
           stepRec.level || 'info',
@@ -5068,7 +5559,13 @@ export default function App() {
           ) ||
           activeProfileRef.current;
         if (target) {
-          triggerSlotFound(slotEvt.date, target);
+          const lockedDate =
+            lockEarliestDateAndDispatchBooking(target.id, [slotEvt.date], {
+              preferredTimeSlots: serverSyncRef.current.availableSlots,
+              source: 'slot_event',
+              forceBypassThrottle: true,
+            }) || slotEvt.date;
+          triggerSlotFound(lockedDate, target);
         }
       },
       onLiveDateServerStatus: (status) => {
@@ -5080,6 +5577,35 @@ export default function App() {
       },
       onLiveTabStages: (tabs) => {
         setLiveTabStages(tabs);
+        // Per-tab isolated CAPTCHA pause & independent auto-resume
+        for (const tab of tabs) {
+          const tPid = tab.profileId || '';
+          if (!tPid || tPid === DEMO_PROFILE_ID) continue;
+          const tProfile = profilesRef.current.find((p) => p.id === tPid);
+          if (tProfile?.isDemo) continue;
+          if (tab.captchaActive) {
+            if (appEnabledRef.current && profileStatesRef.current[tPid]?.status === 'running') {
+              captchaAutoPausedProfileIdsRef.current.add(tPid);
+              updateProfileState(tPid, (prev) => ({...prev, status: 'paused'}));
+            }
+          } else if (captchaAutoPausedProfileIdsRef.current.has(tPid)) {
+            const stillHasCaptcha = tabs.some(
+              (other) => other.profileId === tPid && other.captchaActive
+            );
+            if (!stillHasCaptcha) {
+              captchaAutoPausedProfileIdsRef.current.delete(tPid);
+              if (profileStatesRef.current[tPid]?.status === 'paused' && appEnabledRef.current) {
+                updateProfileState(tPid, (prev) => ({...prev, status: 'running'}));
+                addLog(
+                  'success',
+                  `CAPTCHA cleared on "${tProfile?.label || tab.profileLabel || 'IVAC Tab'}" — resumed this profile automatically.`,
+                  `"${tProfile?.label || tab.profileLabel || 'IVAC ট্যাব'}"-এ ক্যাপচা সমাধান হয়েছে — এই প্রোফাইলটি আবার চালু হয়েছে।`,
+                  {id: tPid, label: tProfile?.label || tab.profileLabel || 'Live IVAC'}
+                );
+              }
+            }
+          }
+        }
         if (appEnabledRef.current) {
           for (const tab of tabs) {
             if (!isLiveDatePageTab(tab) || tab.captchaActive) continue;
@@ -5090,7 +5616,7 @@ export default function App() {
               (targetId && profileStatesRef.current[targetId]?.status === 'running') ||
               (targetId && targetId === activeProfileRef.current?.id);
             if (isRunningOrActive) {
-              triggerInstantDateHunt(targetId, tab.tabId, 450);
+              triggerInstantDateHunt(targetId, tab.tabId, 180);
             }
           }
         }
@@ -5103,18 +5629,33 @@ export default function App() {
       },
       onLiveCaptchaAlert: (alert) => {
         if (!alert.active) {
-          setLiveCaptchaAlert(null);
-          const pausedId = captchaAutoPausedProfileIdRef.current;
-          if (pausedId && (!alert.profileId || alert.profileId === pausedId)) {
-            captchaAutoPausedProfileIdRef.current = null;
-            if (profileStatesRef.current[pausedId]?.status === 'paused' && appEnabledRef.current) {
-              const target = profilesRef.current.find((p) => p.id === pausedId);
-              updateProfileState(pausedId, (prev) => ({...prev, status: 'running'}));
+          const clearedId = alert.profileId || '';
+          const pausedSet = captchaAutoPausedProfileIdsRef.current;
+          const idsToResume: string[] = [];
+          if (clearedId) {
+            if (pausedSet.has(clearedId)) {
+              pausedSet.delete(clearedId);
+              idsToResume.push(clearedId);
+            }
+          } else if (pausedSet.size > 0) {
+            idsToResume.push(...Array.from(pausedSet));
+            pausedSet.clear();
+          }
+          setLiveCaptchaAlert((prev) => {
+            if (!clearedId || !prev || !prev.profileId || prev.profileId === clearedId) {
+              return null;
+            }
+            return prev;
+          });
+          for (const resumeId of idsToResume) {
+            if (profileStatesRef.current[resumeId]?.status === 'paused' && appEnabledRef.current) {
+              const target = profilesRef.current.find((p) => p.id === resumeId);
+              updateProfileState(resumeId, (prev) => ({...prev, status: 'running'}));
               addLog(
                 'success',
                 `CAPTCHA cleared on "${target?.label || alert.profileLabel || 'IVAC Tab'}" — resumed this profile automatically.`,
                 `"${target?.label || alert.profileLabel || 'IVAC ট্যাব'}"-এ ক্যাপচা সমাধান হয়েছে — এই প্রোফাইলটি আবার চালু হয়েছে।`,
-                {id: pausedId, label: target?.label || alert.profileLabel || 'Live IVAC'}
+                {id: resumeId, label: target?.label || alert.profileLabel || 'Live IVAC'}
               );
             }
           }
@@ -5133,11 +5674,11 @@ export default function App() {
               profileStatesRef.current[p.id]?.status === 'running'
           ).length;
           if (targetId && profileStatesRef.current[targetId]?.status === 'running') {
-            captchaAutoPausedProfileIdRef.current = targetId;
+            captchaAutoPausedProfileIdsRef.current.add(targetId);
             updateProfileState(targetId, (prev) => ({...prev, status: 'paused'}));
           }
           if (audioRef.current.enabled) {
-            playSlotFoundSound(audioRef.current);
+            playCaptchaAlertSound(audioRef.current);
           }
           const othersNoteEn =
             otherRunningCount > 0
@@ -5171,7 +5712,7 @@ export default function App() {
         if (alert.id && alert.id !== lastLogoutAlertIdRef.current) {
           lastLogoutAlertIdRef.current = alert.id;
           if (audioRef.current.enabled) {
-            playSlotFoundSound(audioRef.current);
+            playPaymentFailSound(audioRef.current);
           }
           addLog(
             'warn',
@@ -5194,6 +5735,9 @@ export default function App() {
           return;
         }
         setLivePaymentLinkAlert(alert);
+        if (alert.profileId && alert.url) {
+          persistProfilePaymentUrl(alert.profileId, alert.url);
+        }
         setLiveSlotLockHold((prev) => {
           if (prev && prev.paymentUrl === alert.url && prev.expiresAt > Date.now()) {
             return prev;
@@ -5236,19 +5780,64 @@ export default function App() {
           }
         }
       },
+      onLivePaymentFailAlert: (alert) => {
+        if (!alert.active) {
+          setLivePaymentFailAlert(null);
+          return;
+        }
+        setLivePaymentFailAlert(alert);
+        if (alert.profileId && alert.url) {
+          persistProfilePaymentUrl(alert.profileId, alert.url);
+        }
+        if (alert.id && alert.id !== lastPayFailAlertIdRef.current) {
+          lastPayFailAlertIdRef.current = alert.id;
+          if (audioRef.current.enabled) {
+            playPaymentFailSound(audioRef.current);
+          }
+          addLog(
+            'error',
+            `Payment ${alert.reason || 'failed'} (${alert.provider}) on "${alert.profileLabel || 'IVAC Tab'}": ${alert.message}`,
+            `"${alert.profileLabel || 'IVAC ট্যাব'}"-এ পেমেন্ট ${alert.reason === 'timeout' ? 'টাইমআউট' : 'ফেইল'} (${alert.provider}): ${alert.message}`,
+            {id: alert.profileId || 'live-ivac', label: alert.profileLabel || 'Live IVAC'}
+          );
+          if (audioRef.current.browserNotifications) {
+            triggerNotification(
+              langRef.current === 'en'
+                ? `Payment ${alert.reason === 'timeout' ? 'Timed Out' : 'Failed'} (${alert.provider})`
+                : `পেমেন্ট ${alert.reason === 'timeout' ? 'টাইমআউট' : 'ফেইল হয়েছে'} (${alert.provider})`,
+              `${alert.profileLabel || 'IVAC Tab'} — ${alert.message}`,
+              true
+            );
+          }
+        }
+      },
       onLiveSlotLockHold: (hold) => {
+        liveSlotLockHoldRef.current = hold;
         setLiveSlotLockHold(hold);
+      },
+      onSlotLockClaims: (claims) => {
+        slotLockClaimsRef.current = claims;
+        setSlotLockClaims(claims);
       },
       onLivePaymentRecoverySnapshot: (snap) => {
         setPaymentRecoverySnapshot(snap);
+        if (snap?.profileId && snap.paymentUrl) {
+          persistProfilePaymentUrl(snap.profileId, snap.paymentUrl);
+        }
       },
       onLivePaymentSlipCaptured: (evt) => {
+        liveSlotLockHoldRef.current = null;
         setLiveSlotLockHold(null);
+        if (evt.profileId) {
+          const released = releaseProfileSlotClaims(slotLockClaimsRef.current, evt.profileId);
+          slotLockClaimsRef.current = released;
+          setSlotLockClaims(released);
+        }
         setPaymentRecoverySnapshot((prev) => (prev ? {...prev, status: 'completed'} : null));
         handleCapturedLivePaymentSlip(evt);
       },
     });
-  }, [addLog, applyLiveDateServerStatus, handleCapturedLivePaymentSlip, handleIncomingAndroidOtp, triggerNotification, triggerSlotFound, updateProfileState]);
+  }, [addLog, applyLiveDateServerStatus, handleCapturedLivePaymentSlip, handleIncomingAndroidOtp, lockEarliestDateAndDispatchBooking, triggerNotification, triggerSlotFound, updateProfileState]);
 
   const handleSlotLockConfigChange = useCallback((next: SlotLockConfig) => {
     const safe = sanitizeSlotLockConfig(next);
@@ -5260,6 +5849,39 @@ export default function App() {
     }
     setExtSlotLockConfig(safe);
   }, []);
+
+  const handleHuntAllNow = useCallback(() => {
+    const openDates = serverSyncRef.current.availableDates;
+    const openSlots = serverSyncRef.current.availableSlots;
+    const targets = profilesRef.current.filter(
+      (p) => !p.isDemo && p.id !== DEMO_PROFILE_ID && profileStatesRef.current[p.id]?.status === 'running'
+    );
+    const dispatchTargets =
+      targets.length > 0
+        ? targets
+        : activeProfileRef.current && !activeProfileRef.current.isDemo && activeProfileRef.current.id !== DEMO_PROFILE_ID
+        ? [activeProfileRef.current]
+        : [];
+    let lockedCount = 0;
+    for (const p of dispatchTargets) {
+      if (openDates.length > 0) {
+        const d = lockEarliestDateAndDispatchBooking(p.id, openDates, {
+          preferredTimeSlots: openSlots,
+          source: 'poll_tick',
+          forceBypassThrottle: true,
+        });
+        if (d) lockedCount += 1;
+      } else {
+        requestExtHuntDateNow(p.id, true);
+      }
+    }
+    requestExtHuntDateNow('', true);
+    addLog(
+      'slot',
+      `Instant Hunt triggered across all live date tabs${lockedCount > 0 ? ` — locked earliest slot for ${lockedCount} profile(s)` : ''}.`,
+      `সব লাইভ ডেট ট্যাবে তাৎক্ষণিক হান্ট চালু করা হয়েছে${lockedCount > 0 ? ` — ${lockedCount}টি প্রোফাইলে সর্বপ্রথম স্লট লক হয়েছে` : ''}।`
+    );
+  }, [addLog, lockEarliestDateAndDispatchBooking]);
 
   const handleFocusLockedPaymentTab = useCallback((tabId: number, paymentUrl?: string) => {
     if (tabId > 0 && isChromeExtension()) {
@@ -6983,6 +7605,76 @@ export default function App() {
         }}
       />
 
+      {/* Instant Payment Fail / Timeout Alert Banner — Visible on ALL Tabs */}
+      {livePaymentFailAlert?.active && (
+        <div
+          role="alert"
+          className="border-b-2 border-rose-500 bg-rose-600 text-white px-4 py-2.5 shadow-md"
+        >
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-white/20 shrink-0 font-black">
+                !
+              </span>
+              <div className="min-w-0">
+                <div className="font-extrabold tracking-tight flex flex-wrap items-center gap-1.5">
+                  <span>
+                    {lang === 'en'
+                      ? `Payment ${livePaymentFailAlert.reason === 'timeout' ? 'Timed Out' : 'Failed'} (${livePaymentFailAlert.provider})`
+                      : `পেমেন্ট ${livePaymentFailAlert.reason === 'timeout' ? 'টাইমআউট' : 'ফেইল হয়েছে'} (${livePaymentFailAlert.provider})`}
+                  </span>
+                  {livePaymentFailAlert.profileLabel && (
+                    <span className="rounded bg-white/20 px-1.5 py-0.5 text-[10px]">
+                      {livePaymentFailAlert.profileLabel}
+                    </span>
+                  )}
+                  {livePaymentFailAlert.autoRetrying && (
+                    <span className="rounded bg-amber-400 text-slate-950 px-1.5 py-0.5 text-[10px] font-black">
+                      {lang === 'en'
+                        ? `Auto-retrying ${livePaymentFailAlert.retryAttempt || 1}/${livePaymentFailAlert.maxRetries || 3}`
+                        : `অটো-রিট্রাই ${livePaymentFailAlert.retryAttempt || 1}/${livePaymentFailAlert.maxRetries || 3}`}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-rose-100 truncate">
+                  {livePaymentFailAlert.message}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  if (livePaymentFailAlert.tabId > 0) {
+                    focusExtTab(livePaymentFailAlert.tabId);
+                  }
+                  if (livePaymentFailAlert.profileId && paymentUrlsByProfile[livePaymentFailAlert.profileId]) {
+                    handleReopenPaymentLink(livePaymentFailAlert.profileId);
+                  } else if (livePaymentFailAlert.url) {
+                    openSafeExternalUrl(livePaymentFailAlert.url);
+                  } else {
+                    void handleRestoreAndRetryPayment();
+                  }
+                }}
+                className="rounded-md bg-white text-rose-700 hover:bg-rose-50 px-2.5 py-1 text-[11px] font-extrabold cursor-pointer whitespace-nowrap"
+              >
+                {lang === 'en' ? 'Retry Payment' : 'আবার পেমেন্ট'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLivePaymentFailAlert(null);
+                  clearExtPaymentFailAlert();
+                }}
+                className="rounded-md bg-rose-700 hover:bg-rose-800 px-2 py-1 text-[11px] font-semibold text-white cursor-pointer"
+              >
+                {lang === 'en' ? 'Dismiss' : 'বন্ধ'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Instant Payment Link Found Notification Banner — Visible on ALL Tabs */}
       {livePaymentLinkAlert?.active && livePaymentLinkAlert.url && (
         <div
@@ -7211,7 +7903,9 @@ export default function App() {
               );
             }}
             onClearSelectedProfiles={handleClearSelectedProfiles}
-            onStartSelected={(bypass?: boolean) => handleStartSelected(undefined, Boolean(bypass))}
+            onStartSelected={(bypass?: boolean, overrideIds?: string[]) =>
+              handleStartSelected(overrideIds, Boolean(bypass))
+            }
             onPauseSelected={handlePauseSelected}
             onStopSelected={handleStopSelected}
             onPauseAllRunning={handlePauseAllRunning}
@@ -7445,7 +8139,66 @@ export default function App() {
             slotLockConfig={slotLockConfig}
             liveSlotLockHold={liveSlotLockHold}
             paymentRecoverySnapshot={paymentRecoverySnapshot}
+            paymentUrlsByProfile={paymentUrlsByProfile}
+            onReopenPaymentLink={handleReopenPaymentLink}
+            onQuickUpdateMeta={(profileId, patch) => {
+              const target = profilesRef.current.find((p) => p.id === profileId);
+              if (!target) return;
+              updateProfile({
+                ...target,
+                assignedOperator: patch.assignedOperator ?? target.assignedOperator,
+                portalUserNote: patch.portalUserNote ?? target.portalUserNote,
+              });
+              addLog(
+                'info',
+                `Updated tag/note for "${target.label}".`,
+                `"${target.label}"-এর এজেন্ট ট্যাগ/নোট সেভ করা হয়েছে।`,
+                {id: target.id, label: target.label}
+              );
+            }}
+            onCheckAllSessions={() => {
+              const runAudit = (tabs: typeof liveTabStagesRef.current) => {
+                const nowMs = Date.now();
+                const real = profilesRef.current.filter((p) => !p.isDemo);
+                let okCount = 0;
+                let expiringCount = 0;
+                let expiredOrMissing: string[] = [];
+                let loggedOutTabs: string[] = [];
+                for (const p of real) {
+                  const ch = analyzeProfileCookies(p, nowMs);
+                  if (ch.status === 'fresh') okCount += 1;
+                  else if (ch.status === 'expiring_soon') expiringCount += 1;
+                  else expiredOrMissing.push(p.label);
+                  const liveTab = tabs.find((t) => t.profileId === p.id);
+                  if (liveTab && liveTab.stage === 'signin') {
+                    loggedOutTabs.push(p.label);
+                  }
+                }
+                const summaryEn = `Session check (${real.length} profile(s)): ${okCount} fresh, ${expiringCount} expiring soon, ${expiredOrMissing.length} expired/missing cookie${loggedOutTabs.length ? `, ${loggedOutTabs.length} tab(s) on Sign-In (${loggedOutTabs.join(', ')})` : ''}.`;
+                const summaryBn = `সেশন চেক (${real.length}টি প্রোফাইল): ${okCount}টি ভালো, ${expiringCount}টি মেয়াদ প্রায় শেষ, ${expiredOrMissing.length}টি কুকি নেই/এক্সপায়ার${loggedOutTabs.length ? `, ${loggedOutTabs.length}টি ট্যাব সাইন-ইনে (${loggedOutTabs.join(', ')})` : ''}।`;
+                addLog(
+                  expiredOrMissing.length > 0 || loggedOutTabs.length > 0 ? 'warn' : 'success',
+                  summaryEn,
+                  summaryBn
+                );
+              };
+              if (isChromeExtension()) {
+                void readExtLiveTabStages().then((tabs) => {
+                  setLiveTabStages(tabs);
+                  runAudit(tabs);
+                });
+              } else {
+                runAudit(liveTabStagesRef.current);
+              }
+            }}
             restoringPaymentSession={restoringPaymentSession}
+            activeClaimCount={
+              Object.values(slotLockClaims).filter((c) => c && c.expiresAt > otpTimerNow).length
+            }
+            slotLockClaims={Object.values(slotLockClaims).filter(
+              (c) => c && c.expiresAt > otpTimerNow
+            )}
+            onHuntAllNow={handleHuntAllNow}
             onSlotLockConfigChange={handleSlotLockConfigChange}
             onFocusLockedPaymentTab={handleFocusLockedPaymentTab}
             onRestoreAndRetryPayment={() => {

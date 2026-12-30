@@ -13,6 +13,7 @@ import {
   Send,
   Square,
   Square as UncheckedSquare,
+  Tag,
   User,
   Zap,
 } from 'lucide-react';
@@ -54,6 +55,12 @@ interface ProfileStatusMatrixProps {
   onPauseResumeProfile: (profileId: string) => void;
   onStopProfile: (profileId: string) => void;
   onConfirmPaymentForProfile: (profileId: string) => void;
+  paymentUrlsByProfile?: Record<string, string>;
+  onReopenPaymentLink?: (profileId: string) => void;
+  onQuickUpdateMeta?: (
+    profileId: string,
+    patch: {assignedOperator?: string; portalUserNote?: string}
+  ) => void;
   onDownloadSlip: (profile: ProfileSettings) => void;
   onEditProfile: (profileId: string) => void;
 }
@@ -134,6 +141,9 @@ export function ProfileStatusMatrix({
   onPauseResumeProfile,
   onStopProfile,
   onConfirmPaymentForProfile,
+  paymentUrlsByProfile = {},
+  onReopenPaymentLink,
+  onQuickUpdateMeta,
   onDownloadSlip,
   onEditProfile,
 }: ProfileStatusMatrixProps) {
@@ -141,6 +151,9 @@ export function ProfileStatusMatrix({
     'all' | 'attention' | 'running' | 'slot' | 'confirmed'
   >('all');
   const [exportedFlash, setExportedFlash] = useState(false);
+  const [editingMetaId, setEditingMetaId] = useState<string | null>(null);
+  const [draftAgentTag, setDraftAgentTag] = useState('');
+  const [draftNote, setDraftNote] = useState('');
   const inExt = isChromeExtension();
 
   const liveTabByProfileId = useMemo(() => {
@@ -223,6 +236,8 @@ export function ProfileStatusMatrix({
       'Payment Status',
       'Payment Ref',
       'PDFs Configured',
+      'Agent Tag',
+      'Note',
     ];
     const rows = profiles.map((p) => {
       const st = profileStates[p.id];
@@ -248,6 +263,8 @@ export function ProfileStatusMatrix({
         isPaid ? 'Confirmed' : st?.foundDate ? 'Slot Found' : 'Pending',
         p.lastConfirmed?.refId || '',
         pdfCount,
+        p.assignedOperator || '',
+        p.portalUserNote || '',
       ];
     });
     const csvContent =
@@ -460,17 +477,90 @@ export function ProfileStatusMatrix({
                           )}
                         </div>
                         <div className="min-w-0">
-                          <div className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[190px]">
-                            {applicantName}
+                          <div className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[205px] flex items-center gap-1.5">
+                            <span className="truncate">{applicantName}</span>
                             {p.isDemo && (
-                              <span className="ml-1.5 font-mono text-[10px] text-violet-600 dark:text-violet-400">
+                              <span className="font-mono text-[10px] text-violet-600 dark:text-violet-400 shrink-0">
                                 DEMO
                               </span>
                             )}
+                            {p.assignedOperator && editingMetaId !== p.id && (
+                              <span className="rounded bg-indigo-500/12 border border-indigo-500/30 px-1.5 py-0 text-[10px] font-bold text-indigo-700 dark:text-indigo-300 shrink-0">
+                                {p.assignedOperator}
+                              </span>
+                            )}
+                            {onQuickUpdateMeta && editingMetaId !== p.id && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setEditingMetaId(p.id);
+                                  setDraftAgentTag(p.assignedOperator || '');
+                                  setDraftNote(p.portalUserNote || '');
+                                }}
+                                title={
+                                  lang === 'en'
+                                    ? 'Edit agent tag & custom note'
+                                    : 'এজেন্ট ট্যাগ ও নোট লিখুন'
+                                }
+                                className="inline-flex items-center justify-center rounded p-0.5 text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 cursor-pointer shrink-0"
+                              >
+                                <Tag className="h-3 w-3" />
+                              </button>
+                            )}
                           </div>
-                          <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate max-w-[190px]">
+                          <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate max-w-[205px]">
                             {p.label} · {p.phone || p.extractedApplicant?.mobileNo || '—'}
                           </div>
+                          {editingMetaId === p.id ? (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="mt-1 flex flex-col gap-1 max-w-[215px]"
+                            >
+                              <input
+                                type="text"
+                                value={draftAgentTag}
+                                onChange={(e) => setDraftAgentTag(e.target.value)}
+                                placeholder={lang === 'en' ? 'Agent / tag...' : 'এজেন্ট ট্যাগ...'}
+                                className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#070E17] px-1.5 py-0.5 text-[10.5px] text-slate-800 dark:text-slate-100 outline-none focus:border-indigo-500"
+                              />
+                              <input
+                                type="text"
+                                value={draftNote}
+                                onChange={(e) => setDraftNote(e.target.value)}
+                                placeholder={lang === 'en' ? 'Short note...' : 'সংক্ষিপ্ত নোট...'}
+                                className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#070E17] px-1.5 py-0.5 text-[10.5px] text-slate-800 dark:text-slate-100 outline-none focus:border-indigo-500"
+                              />
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onQuickUpdateMeta?.(p.id, {
+                                      assignedOperator: draftAgentTag.trim(),
+                                      portalUserNote: draftNote.trim(),
+                                    });
+                                    setEditingMetaId(null);
+                                  }}
+                                  className="rounded bg-indigo-600 hover:bg-indigo-500 px-2 py-0.5 text-[10px] font-bold text-white cursor-pointer"
+                                >
+                                  {lang === 'en' ? 'Save' : 'সেভ'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingMetaId(null)}
+                                  className="rounded border border-slate-300 dark:border-slate-700 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
+                                >
+                                  {lang === 'en' ? 'Cancel' : 'বাতিল'}
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            p.portalUserNote && (
+                              <div className="text-[10px] text-indigo-700/90 dark:text-indigo-300/90 truncate max-w-[205px]">
+                                {p.portalUserNote}
+                              </div>
+                            )
+                          )}
                         </div>
                       </div>
                     </td>
@@ -721,6 +811,22 @@ export function ProfileStatusMatrix({
                           >
                             <CreditCard className="h-3 w-3 shrink-0" />
                             <span>{lang === 'en' ? 'Confirm' : 'পেমেন্ট'}</span>
+                          </button>
+                        )}
+
+                        {paymentUrlsByProfile?.[p.id] && onReopenPaymentLink && (
+                          <button
+                            type="button"
+                            onClick={() => onReopenPaymentLink(p.id)}
+                            title={
+                              lang === 'en'
+                                ? 'Re-open saved payment gateway link'
+                                : 'সেভ করা পেমেন্ট লিংক আবার খুলুন'
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-sky-500/45 bg-sky-500/12 px-2 py-1 text-[11px] font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 cursor-pointer"
+                          >
+                            <ExternalLink className="h-3 w-3 shrink-0" />
+                            <span>{lang === 'en' ? 'Pay Link' : 'লিংক'}</span>
                           </button>
                         )}
 

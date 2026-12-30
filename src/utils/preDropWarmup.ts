@@ -144,3 +144,98 @@ export function buildPreDropChecklist(input: {
     },
   ];
 }
+
+export type BstDropWindowPhase =
+  | 'outside'
+  | 'pre_drop_warmup'
+  | 'golden_rush'
+  | 'open_window';
+
+export interface BstDropWindowState {
+  phase: BstDropWindowPhase;
+  bstClockLabel: string;
+  targetCountdownLabel: string;
+  secondsToNextOpen: number;
+  secondsLeftInRush: number;
+  secondsLeftInWindow: number;
+  isRushActive: boolean;
+  isWindowOpen: boolean;
+}
+
+const BST_OFFSET_MS = 6 * 60 * 60 * 1000;
+const DAY_SEC = 24 * 60 * 60;
+const WARMUP_START_SEC = 11 * 3600 + 50 * 60; // 11:50:00 BST
+const WINDOW_OPEN_SEC = 12 * 3600; // 12:00:00 BST
+const RUSH_END_SEC = 12 * 3600 + 20 * 60; // 12:20:00 BST
+const WINDOW_CLOSE_SEC = 14 * 3600 + 30 * 60; // 14:30:00 BST
+
+function formatSecHms(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+/**
+ * Evaluates the IVAC 12:00–14:30 BST (UTC+6) 15-day drop window regardless of local PC timezone.
+ */
+export function evaluateBstDropWindow(nowDate: Date = new Date()): BstDropWindowState {
+  const bstNow = new Date(nowDate.getTime() + BST_OFFSET_MS);
+  const h = bstNow.getUTCHours();
+  const m = bstNow.getUTCMinutes();
+  const s = bstNow.getUTCSeconds();
+  const secOfDay = h * 3600 + m * 60 + s;
+  const bstClockLabel = formatSecHms(secOfDay);
+
+  if (secOfDay >= WINDOW_OPEN_SEC && secOfDay <= RUSH_END_SEC) {
+    const leftRush = Math.max(0, RUSH_END_SEC - secOfDay);
+    const leftWin = Math.max(0, WINDOW_CLOSE_SEC - secOfDay);
+    return {
+      phase: 'golden_rush',
+      bstClockLabel,
+      targetCountdownLabel: formatSecHms(leftRush),
+      secondsToNextOpen: 0,
+      secondsLeftInRush: leftRush,
+      secondsLeftInWindow: leftWin,
+      isRushActive: true,
+      isWindowOpen: true,
+    };
+  }
+
+  if (secOfDay > RUSH_END_SEC && secOfDay <= WINDOW_CLOSE_SEC) {
+    const leftWin = Math.max(0, WINDOW_CLOSE_SEC - secOfDay);
+    return {
+      phase: 'open_window',
+      bstClockLabel,
+      targetCountdownLabel: formatSecHms(leftWin),
+      secondsToNextOpen: 0,
+      secondsLeftInRush: 0,
+      secondsLeftInWindow: leftWin,
+      isRushActive: false,
+      isWindowOpen: true,
+    };
+  }
+
+  const secondsToNextOpen =
+    secOfDay < WINDOW_OPEN_SEC
+      ? WINDOW_OPEN_SEC - secOfDay
+      : DAY_SEC - secOfDay + WINDOW_OPEN_SEC;
+
+  const phase: BstDropWindowPhase =
+    secOfDay >= WARMUP_START_SEC && secOfDay < WINDOW_OPEN_SEC
+      ? 'pre_drop_warmup'
+      : 'outside';
+
+  return {
+    phase,
+    bstClockLabel,
+    targetCountdownLabel: formatSecHms(secondsToNextOpen),
+    secondsToNextOpen,
+    secondsLeftInRush: 0,
+    secondsLeftInWindow: 0,
+    isRushActive: false,
+    isWindowOpen: false,
+  };
+}
+

@@ -10,6 +10,7 @@ import {
   KeyRound,
   Pencil,
   Play,
+  RefreshCw,
   ShieldCheck,
   Volume2,
   VolumeX,
@@ -311,6 +312,7 @@ interface PreDropReadinessBarProps {
   onOpenVault: () => void;
   onOpenCookiesSettings: (profileId: string) => void;
   onOpenBackup?: () => void;
+  onCheckAllSessions?: () => void;
 }
 
 export function PreDropReadinessBar({
@@ -334,6 +336,7 @@ export function PreDropReadinessBar({
   onOpenVault,
   onOpenCookiesSettings,
   onOpenBackup,
+  onCheckAllSessions,
 }: PreDropReadinessBarProps) {
   const [lastBackupMs, setLastBackupMs] = useState<number>(() => {
     try {
@@ -474,6 +477,21 @@ export function PreDropReadinessBar({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {onCheckAllSessions && (
+            <button
+              type="button"
+              onClick={onCheckAllSessions}
+              title={
+                lang === 'en'
+                  ? 'Verify login cookies and live tab status across all profiles'
+                  : 'সব প্রোফাইলের লগইন কুকি ও লাইভ ট্যাব স্ট্যাটাস এক ক্লিকে চেক করুন'
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-cyan-500/45 bg-cyan-500/12 hover:bg-cyan-500/20 px-2.5 py-1 text-[11px] font-bold text-cyan-800 dark:text-cyan-200 cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className="h-3 w-3 shrink-0" />
+              <span>{lang === 'en' ? 'Check Sessions' : 'সেশন চেক'}</span>
+            </button>
+          )}
           {onOpenBackup && isBackupOverdue && (
             <button
               type="button"

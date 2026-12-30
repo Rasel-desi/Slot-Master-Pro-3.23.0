@@ -77,8 +77,10 @@ import {PreDropReadinessBar, evaluateProfilesReadiness} from './PreDropReadiness
 import {ProfileOtpTimerBar} from './ProfileOtpTimerBar';
 import {ProfileStatusMatrix} from './ProfileStatusMatrix';
 import {ScheduleTimerBar} from './ScheduleTimerBar';
+import {DateAvailabilityHeatmap} from './DateAvailabilityHeatmap';
 import {SlotDropHistoryChart} from './SlotDropHistoryChart';
 import {SlotLockControlBar} from './SlotLockControlBar';
+import {StuckUrlRecoveryBar} from './StuckUrlRecoveryBar';
 import {SmartRetryBar} from './SmartRetryBar';
 import {FailoverRecoveryBadge} from './FailoverRecoveryBadge';
 import {
@@ -146,7 +148,7 @@ interface RunConsoleProps {
   onSelectAllProfiles: () => void;
   onSelectVipProfiles?: () => void;
   onClearSelectedProfiles: () => void;
-  onStartSelected: (bypassReadiness?: boolean) => void;
+  onStartSelected: (bypassReadiness?: boolean, overrideIds?: string[]) => void;
   onPauseSelected: () => void;
   onStopSelected: () => void;
   onPauseAllRunning: () => void;
@@ -265,7 +267,17 @@ interface RunConsoleProps {
   slotLockConfig?: SlotLockConfig;
   liveSlotLockHold?: SlotLockClaim | null;
   paymentRecoverySnapshot?: PaymentSessionRecoverySnapshot | null;
+  paymentUrlsByProfile?: Record<string, string>;
+  onReopenPaymentLink?: (profileId: string) => void;
+  onQuickUpdateMeta?: (
+    profileId: string,
+    patch: {assignedOperator?: string; portalUserNote?: string}
+  ) => void;
+  onCheckAllSessions?: () => void;
   restoringPaymentSession?: boolean;
+  activeClaimCount?: number;
+  slotLockClaims?: SlotLockClaim[];
+  onHuntAllNow?: () => void;
   onSlotLockConfigChange?: (next: SlotLockConfig) => void;
   onFocusLockedPaymentTab?: (tabId: number, paymentUrl?: string) => void;
   onRestoreAndRetryPayment?: () => void;
@@ -521,7 +533,14 @@ export function RunConsole({
   slotLockConfig = DEFAULT_SLOT_LOCK_CONFIG,
   liveSlotLockHold = null,
   paymentRecoverySnapshot = null,
+  paymentUrlsByProfile = {},
+  onReopenPaymentLink,
+  onQuickUpdateMeta,
+  onCheckAllSessions,
   restoringPaymentSession = false,
+  activeClaimCount = 0,
+  slotLockClaims = [],
+  onHuntAllNow,
   onSlotLockConfigChange,
   onFocusLockedPaymentTab,
   onRestoreAndRetryPayment,
@@ -536,6 +555,7 @@ export function RunConsole({
   const [logProfileFilter, setLogProfileFilter] = useState<string>('all');
   const [logSearch, setLogSearch] = useState<string>('');
   const [showFullHealReport, setShowFullHealReport] = useState(false);
+  const [healFilter, setHealFilter] = useState<'all' | 'heals' | 'errors' | 'open'>('all');
   const [visiblePasswords, setVisiblePasswords] = useState<Record<string, boolean>>({});
   const [copiedPaymentField, setCopiedPaymentField] = useState<string | null>(null);
   const [readinessExpanded, setReadinessExpanded] = useState(false);
@@ -684,7 +704,23 @@ export function RunConsole({
       otpTimerNow
     );
     if (check.criticalIssueCount > 0 && !preStartWarningActive) {
+      const readyIds = check.items
+        .filter((it) => it.missingCritical.length === 0)
+        .map((it) => it.profile.id);
+      const skippedLabels = check.items
+        .filter((it) => it.missingCritical.length > 0)
+        .map((it) => it.profile.label);
       setReadinessExpanded(true);
+      if (readyIds.length > 0 && skippedLabels.length > 0) {
+        onLog(
+          'warn',
+          `Auto-skipped ${skippedLabels.length} incomplete profile(s) (${skippedLabels.join(', ')}) — starting ${readyIds.length} ready profile(s). Fix missing PDF/SIM/wallet above.`,
+          `${skippedLabels.length}টি অসম্পূর্ণ প্রোফাইল (${skippedLabels.join(', ')}) অটো-স্কিপ করে ${readyIds.length}টি প্রস্তুত প্রোফাইল চালু করা হলো। উপরের তালিকা থেকে সমস্যাগুলো ঠিক করুন।`
+        );
+        setPreStartWarningActive(false);
+        onStartSelected(true, readyIds);
+        return;
+      }
       setPreStartWarningActive(true);
       window.setTimeout(() => {
         document.getElementById('pre-drop-readiness-anchor')?.scrollIntoView({
@@ -1425,6 +1461,20 @@ export function RunConsole({
           </div>
         )}
 
+        {/* Stuck Page URL Recovery Box (New Tab + Copy Cookies) */}
+        <StuckUrlRecoveryBar
+          lang={lang}
+          suggestedUrl={
+            paymentRecoverySnapshot?.paymentUrl ||
+            liveSlotLockHold?.paymentUrl ||
+            paymentUrlsByProfile[profile.id] ||
+            ''
+          }
+          fallbackCookieString={profile.cookieString || ''}
+          onCopyFallbackCookies={onCopyPaymentSessionCookies}
+          onLog={onLog}
+        />
+
         {/* Live 5-Step Automation Debugger, 1-Click Retry, Selector Picker & Mini-HUD Toggle */}
         <IvacStepDebuggerBar
           lang={lang}
@@ -1480,10 +1530,13 @@ export function RunConsole({
               lang={lang}
               config={slotLockConfig}
               activeHold={liveSlotLockHold}
+              activeClaimCount={activeClaimCount}
+              slotLockClaims={slotLockClaims}
               recoverySnapshot={paymentRecoverySnapshot}
               nowMs={otpTimerNow}
               restoringPayment={restoringPaymentSession}
               onChange={onSlotLockConfigChange}
+              onHuntAllNow={onHuntAllNow}
               onFocusPaymentTab={onFocusLockedPaymentTab}
               onRestoreAndRetryPayment={onRestoreAndRetryPayment}
               onCopySessionCookies={onCopyPaymentSessionCookies}
@@ -1582,6 +1635,7 @@ export function RunConsole({
             onOpenVault={onOpenVault}
             onOpenCookiesSettings={onOpenCookiesSettings}
             onOpenBackup={onOpenBackup}
+            onCheckAllSessions={onCheckAllSessions}
           />
           </div>
         )}
@@ -2113,6 +2167,9 @@ export function RunConsole({
             onPauseResumeProfile={onPauseResumeProfile}
             onStopProfile={onStopProfile}
             onConfirmPaymentForProfile={onConfirmPaymentForProfile}
+            paymentUrlsByProfile={paymentUrlsByProfile}
+            onReopenPaymentLink={onReopenPaymentLink}
+            onQuickUpdateMeta={onQuickUpdateMeta}
             onDownloadSlip={onDownloadSlip}
             onEditProfile={onEditProfile}
           />
@@ -3347,15 +3404,17 @@ export function RunConsole({
           </p>
         </div>
 
-        {/* Expandable Complete Report History */}
-        {showFullHealReport && (
-          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-[#060C14] p-3 space-y-2 max-h-64 overflow-y-auto">
-            <div className="text-[11px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-              {lang === 'en'
-                ? 'Complete Date Server Check & Auto-Heal History'
-                : 'সম্পূর্ণ ডেট সার্ভার চেক ও অটো-সমাধান রিপোর্ট হিস্ট্রি'}
-            </div>
-            {(serverSync.reportHistory && serverSync.reportHistory.length > 0
+        {/* 24-Hour Visual Calendar Heatmap of Per-Date Slot Availability Peaks */}
+        <DateAvailabilityHeatmap
+          lang={lang}
+          serverSync={serverSync}
+          slotDropHistory={slotDropHistory}
+        />
+
+        {/* Expandable Complete Report History with Diagnostics Filter Tabs */}
+        {showFullHealReport && (() => {
+          const allEntries =
+            serverSync.reportHistory && serverSync.reportHistory.length > 0
               ? serverSync.reportHistory
               : [
                   {
@@ -3367,47 +3426,107 @@ export function RunConsole({
                     noteEn: serverSync.lastNoteEn,
                     noteBn: serverSync.lastNoteBn,
                   },
-                ]
-            ).map((entry) => (
-              <div
-                key={entry.id}
-                className="rounded-md border border-slate-200/80 dark:border-slate-800/90 bg-white dark:bg-[#0D1624] px-3 py-2 space-y-1"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span
-                      className={`rounded px-1.5 py-0.5 font-bold uppercase ${
-                        entry.source === 'demo_sim'
-                          ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                          : entry.status === 'dates_open'
-                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                ];
+          const isHealEntry = (e: (typeof allEntries)[number]) =>
+            /heal|update|adapt|resolv|recover|retry/i.test(`${e.status} ${e.noteEn}`);
+          const isErrorEntry = (e: (typeof allEntries)[number]) =>
+            /err|500|502|503|504|429|timeout|busy|offline|cloudflare|fail/i.test(
+              `${e.status} ${e.noteEn}`
+            );
+          const isOpenEntry = (e: (typeof allEntries)[number]) =>
+            e.status === 'dates_open' || /dates?\s+open|server\s+open/i.test(e.noteEn);
+          const healCount = allEntries.filter(isHealEntry).length;
+          const errCount = allEntries.filter(isErrorEntry).length;
+          const openCount = allEntries.filter(isOpenEntry).length;
+          const filteredEntries = allEntries.filter((e) => {
+            if (healFilter === 'heals') return isHealEntry(e);
+            if (healFilter === 'errors') return isErrorEntry(e);
+            if (healFilter === 'open') return isOpenEntry(e);
+            return true;
+          });
+          return (
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-[#060C14] p-3 space-y-2 max-h-72 overflow-y-auto">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  {lang === 'en'
+                    ? 'Pre-Drop Diagnostics & Auto-Heal History'
+                    : 'প্রি-ড্রপ ডায়াগনস্টিক ও অটো-সমাধান হিস্ট্রি'}
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  {(
+                    [
+                      {id: 'all', en: `All (${allEntries.length})`, bn: `সব (${allEntries.length})`},
+                      {id: 'heals', en: `Heals (${healCount})`, bn: `সমাধান (${healCount})`},
+                      {id: 'errors', en: `Errors (${errCount})`, bn: `ইরর (${errCount})`},
+                      {id: 'open', en: `Open (${openCount})`, bn: `ওপেন (${openCount})`},
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setHealFilter(tab.id)}
+                      className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold cursor-pointer transition-colors ${
+                        healFilter === tab.id
+                          ? 'border-cyan-500 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1624] text-slate-500 dark:text-slate-400'
                       }`}
                     >
-                      {entry.source === 'live_ivac_tab'
-                        ? 'LIVE TAB'
-                        : entry.source === 'live_probe'
-                        ? 'LIVE PROBE'
-                        : entry.source === 'demo_sim'
-                        ? 'DEMO TEST'
-                        : 'SERVER PROBE'}
-                    </span>
-                    <span className="text-slate-600 dark:text-slate-300 font-semibold">
-                      {entry.revision}
-                    </span>
-                    <span className="text-slate-500 dark:text-slate-400">({entry.status})</span>
-                  </div>
-                  <span className="text-slate-500 dark:text-slate-400 tabular-nums">
-                    {entry.time}
-                  </span>
+                      {lang === 'en' ? tab.en : tab.bn}
+                    </button>
+                  ))}
                 </div>
-                <p className="text-xs leading-relaxed text-slate-800 dark:text-slate-200 whitespace-normal break-words">
-                  {lang === 'en' ? entry.noteEn : entry.noteBn}
-                </p>
               </div>
-            ))}
-          </div>
-        )}
+              {filteredEntries.length === 0 ? (
+                <div className="rounded-md border border-dashed border-slate-300 dark:border-slate-700 px-3 py-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  {lang === 'en'
+                    ? 'No matching diagnostic entries in this filter.'
+                    : 'এই ফিল্টারে কোনো ডায়াগনস্টিক রিপোর্ট নেই।'}
+                </div>
+              ) : (
+                filteredEntries.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="rounded-md border border-slate-200/80 dark:border-slate-800/90 bg-white dark:bg-[#0D1624] px-3 py-2 space-y-1"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-bold uppercase ${
+                            entry.source === 'demo_sim'
+                              ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                              : isErrorEntry(entry)
+                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                              : entry.status === 'dates_open'
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                          }`}
+                        >
+                          {entry.source === 'live_ivac_tab'
+                            ? 'LIVE TAB'
+                            : entry.source === 'live_probe'
+                            ? 'LIVE PROBE'
+                            : entry.source === 'demo_sim'
+                            ? 'DEMO TEST'
+                            : 'SERVER PROBE'}
+                        </span>
+                        <span className="text-slate-600 dark:text-slate-300 font-semibold">
+                          {entry.revision}
+                        </span>
+                        <span className="text-slate-500 dark:text-slate-400">({entry.status})</span>
+                      </div>
+                      <span className="text-slate-500 dark:text-slate-400 tabular-nums">
+                        {entry.time}
+                      </span>
+                    </div>
+                    <p className="text-xs leading-relaxed text-slate-800 dark:text-slate-200 whitespace-normal break-words">
+                      {lang === 'en' ? entry.noteEn : entry.noteBn}
+                    </p>
+                  </div>
+                ))
+              )}
+            </div>
+          );
+        })()}
       </section>
       )}
 

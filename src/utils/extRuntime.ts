@@ -719,6 +719,7 @@ export interface ExtLiveDateServerStatus {
   liveStatus: 'dates_open' | 'no_slots_yet' | 'waiting_login' | 'cloudflare_or_busy' | 'offline' | 'open_ivac_tab';
   availableDates: string[];
   availableSlots?: string[];
+  dateSlotCounts?: Record<string, number>;
   openSlotCount?: number;
   missionLabel?: string;
   portalUrl: string;
@@ -888,17 +889,19 @@ export function setExtSlotLockConfig(config: SlotLockConfig): void {
 export async function readExtSlotLockState(): Promise<{
   config: SlotLockConfig | null;
   hold: SlotLockClaim | null;
+  claims: Record<string, SlotLockClaim>;
   recovery: PaymentSessionRecoverySnapshot | null;
 }> {
   if (!isChromeExtension() || !isExtContextValid()) {
-    return {config: null, hold: null, recovery: null};
+    return {config: null, hold: null, claims: {}, recovery: null};
   }
   const ch = getChrome();
-  if (!ch?.storage?.local?.get) return {config: null, hold: null, recovery: null};
+  if (!ch?.storage?.local?.get) return {config: null, hold: null, claims: {}, recovery: null};
   try {
     const res = await ch.storage.local.get([
       'slotLockConfig',
       'liveSlotLockHold',
+      'slotLockClaims',
       'livePaymentRecoverySnapshot',
     ]);
     return {
@@ -910,14 +913,81 @@ export async function readExtSlotLockState(): Promise<{
         res?.liveSlotLockHold && typeof res.liveSlotLockHold === 'object'
           ? (res.liveSlotLockHold as SlotLockClaim)
           : null,
+      claims:
+        res?.slotLockClaims && typeof res.slotLockClaims === 'object'
+          ? (res.slotLockClaims as Record<string, SlotLockClaim>)
+          : {},
       recovery:
         res?.livePaymentRecoverySnapshot && typeof res.livePaymentRecoverySnapshot === 'object'
           ? (res.livePaymentRecoverySnapshot as PaymentSessionRecoverySnapshot)
           : null,
     };
   } catch {
-    return {config: null, hold: null, recovery: null};
+    return {config: null, hold: null, claims: {}, recovery: null};
   }
+}
+
+export async function claimExtSlotLock(params: {
+  profileId: string;
+  profileLabel: string;
+  date: string;
+  timeSlot?: string;
+  status?: 'locking' | 'payment_locked';
+  tabId?: number;
+}): Promise<{
+  ok: boolean;
+  granted: boolean;
+  conflictOwner?: string;
+  slotKey?: string;
+  claim?: SlotLockClaim;
+}> {
+  if (!isChromeExtension() || !isExtContextValid()) {
+    return {ok: false, granted: true};
+  }
+  const ch = getChrome();
+  if (!ch?.runtime?.sendMessage) {
+    return {ok: false, granted: true};
+  }
+  return new Promise((resolve) => {
+    try {
+      ch.runtime?.sendMessage?.(
+        {
+          type: 'SLOT_CLAIM',
+          profileId: params.profileId,
+          profileLabel: params.profileLabel,
+          date: params.date,
+          timeSlot: params.timeSlot || '',
+          status: params.status || 'locking',
+          tabId: params.tabId || 0,
+        },
+        (resp?: unknown) => {
+          try {
+            void ch.runtime?.lastError;
+          } catch {
+            // ignore
+          }
+          const d = resp as
+            | {
+                ok?: boolean;
+                granted?: boolean;
+                conflictOwner?: string;
+                slotKey?: string;
+                claim?: SlotLockClaim;
+              }
+            | undefined;
+          resolve({
+            ok: Boolean(d?.ok),
+            granted: d?.granted !== false,
+            conflictOwner: d?.conflictOwner,
+            slotKey: d?.slotKey,
+            claim: d?.claim,
+          });
+        }
+      );
+    } catch {
+      resolve({ok: false, granted: true});
+    }
+  });
 }
 
 export async function restoreExtPaymentSessionAndRetry(opts?: {
@@ -1030,6 +1100,106 @@ export function clearExtPaymentRecoverySnapshot(): void {
   sendExtMessage({type: 'CLEAR_PAYMENT_RECOVERY_SNAPSHOT'});
 }
 
+export async function captureExtUrlCookies(targetUrl?: string): Promise<{
+  ok: boolean;
+  count: number;
+  json: string;
+  header: string;
+  url: string;
+  error?: string;
+}> {
+  if (!isChromeExtension() || !isExtContextValid()) {
+    return {ok: false, count: 0, json: '', header: '', url: '', error: 'not_extension'};
+  }
+  const ch = getChrome();
+  if (!ch?.runtime?.sendMessage) {
+    return {ok: false, count: 0, json: '', header: '', url: '', error: 'no_runtime'};
+  }
+  return new Promise((resolve) => {
+    try {
+      ch.runtime?.sendMessage?.(
+        {type: 'CAPTURE_URL_COOKIES', url: String(targetUrl || '').trim()},
+        (resp?: unknown) => {
+          try {
+            void ch.runtime?.lastError;
+          } catch {
+            // Ignore
+          }
+          const data = resp as
+            | {
+                ok?: boolean;
+                count?: number;
+                json?: string;
+                header?: string;
+                url?: string;
+                error?: string;
+              }
+            | undefined;
+          if (data?.ok) {
+            resolve({
+              ok: true,
+              count: Number(data.count) || 0,
+              json: String(data.json || ''),
+              header: String(data.header || ''),
+              url: String(data.url || ''),
+            });
+          } else {
+            resolve({
+              ok: false,
+              count: 0,
+              json: '',
+              header: '',
+              url: '',
+              error: data?.error || 'no_cookies',
+            });
+          }
+        }
+      );
+    } catch {
+      resolve({ok: false, count: 0, json: '', header: '', url: '', error: 'send_failed'});
+    }
+  });
+}
+
+export async function openExtUrlNewTab(targetUrl: string): Promise<{
+  ok: boolean;
+  tabId?: number;
+  url?: string;
+  error?: string;
+}> {
+  if (!isChromeExtension() || !isExtContextValid()) {
+    return {ok: false, error: 'not_extension'};
+  }
+  const ch = getChrome();
+  if (!ch?.runtime?.sendMessage) {
+    return {ok: false, error: 'no_runtime'};
+  }
+  return new Promise((resolve) => {
+    try {
+      ch.runtime?.sendMessage?.(
+        {type: 'OPEN_URL_NEW_TAB', url: String(targetUrl || '').trim()},
+        (resp?: unknown) => {
+          try {
+            void ch.runtime?.lastError;
+          } catch {
+            // Ignore
+          }
+          const data = resp as
+            | {ok?: boolean; tabId?: number; url?: string; error?: string}
+            | undefined;
+          if (data?.ok) {
+            resolve({ok: true, tabId: data.tabId, url: data.url});
+          } else {
+            resolve({ok: false, error: data?.error || 'open_failed'});
+          }
+        }
+      );
+    } catch {
+      resolve({ok: false, error: 'send_failed'});
+    }
+  });
+}
+
 export function clearExtCaptchaAlert(): void {
   if (!isChromeExtension() || !isExtContextValid()) return;
   const ch = getChrome();
@@ -1109,6 +1279,26 @@ export async function readExtLivePaymentLinkAlert(): Promise<LivePaymentLinkAler
 export function clearExtPaymentLinkAlert(): void {
   if (!isChromeExtension() || !isExtContextValid()) return;
   sendExtMessage({type: 'CLEAR_PAYMENT_LINK_ALERT'});
+}
+
+export interface LivePaymentFailAlert {
+  id: string;
+  active: boolean;
+  tabId: number;
+  profileId: string;
+  profileLabel: string;
+  provider: string;
+  reason: string;
+  message: string;
+  url: string;
+  autoRetrying?: boolean;
+  retryAttempt?: number;
+  maxRetries?: number;
+  ts: number;
+}
+
+export function clearExtPaymentFailAlert(): void {
+  sendExtMessage({type: 'CLEAR_PAYMENT_FAIL_ALERT'});
 }
 
 export async function readExtLivePaymentSlipEvent(): Promise<LivePaymentSlipCapturedEvent | null> {
@@ -1315,10 +1505,12 @@ export function subscribeExtStorageEvents(handlers: {
   onLiveCaptchaAlert?: (alert: ExtLiveCaptchaAlert) => void;
   onLiveSessionLogoutAlert?: (alert: LiveSessionLogoutAlert) => void;
   onLivePaymentLinkAlert?: (alert: LivePaymentLinkAlert) => void;
+  onLivePaymentFailAlert?: (alert: LivePaymentFailAlert) => void;
   onLivePaymentSlipCaptured?: (slip: LivePaymentSlipCapturedEvent) => void;
   onTabWatchdogState?: (state: TabWatchdogState) => void;
   onTabWatchdogEvents?: (events: TabWatchdogEvent[]) => void;
   onLiveSlotLockHold?: (hold: SlotLockClaim | null) => void;
+  onSlotLockClaims?: (claims: Record<string, SlotLockClaim>) => void;
   onLivePaymentRecoverySnapshot?: (snap: PaymentSessionRecoverySnapshot | null) => void;
 }): () => void {
   if (!isChromeExtension() || !isExtContextValid()) return () => {};
@@ -1365,6 +1557,10 @@ export function subscribeExtStorageEvents(handlers: {
     if (payLinkVal && typeof payLinkVal === 'object' && handlers.onLivePaymentLinkAlert) {
       handlers.onLivePaymentLinkAlert(payLinkVal);
     }
+    const payFailVal = changes.livePaymentFailAlert?.newValue as LivePaymentFailAlert | undefined;
+    if (payFailVal && typeof payFailVal === 'object' && handlers.onLivePaymentFailAlert) {
+      handlers.onLivePaymentFailAlert(payFailVal);
+    }
     const paySlipVal = changes.livePaymentSlipEvent?.newValue as LivePaymentSlipCapturedEvent | undefined;
     if (paySlipVal && typeof paySlipVal === 'object' && paySlipVal.id && handlers.onLivePaymentSlipCaptured) {
       handlers.onLivePaymentSlipCaptured(paySlipVal);
@@ -1381,6 +1577,14 @@ export function subscribeExtStorageEvents(handlers: {
       const holdVal = changes.liveSlotLockHold?.newValue;
       handlers.onLiveSlotLockHold(
         holdVal && typeof holdVal === 'object' ? (holdVal as SlotLockClaim) : null
+      );
+    }
+    if ('slotLockClaims' in changes && handlers.onSlotLockClaims) {
+      const claimsVal = changes.slotLockClaims?.newValue;
+      handlers.onSlotLockClaims(
+        claimsVal && typeof claimsVal === 'object'
+          ? (claimsVal as Record<string, SlotLockClaim>)
+          : {}
       );
     }
     if ('livePaymentRecoverySnapshot' in changes && handlers.onLivePaymentRecoverySnapshot) {

@@ -34,13 +34,19 @@ function getProfilePrimarySimDigits(p?: ProfileSettings | null): string {
   return extractLast10Digits(p.simPhone || p.phone || p.extractedApplicant?.mobileNo || '');
 }
 
+function getProfileWalletDigits(p?: ProfileSettings | null): string {
+  if (!p) return '';
+  const withWallet = p as ProfileSettings & {paymentWalletNumber?: string};
+  return extractLast10Digits(withWallet.paymentWalletNumber || p.simPhone || '');
+}
+
 /**
  * Routes an incoming Android SMS OTP to the matching profile while enforcing:
  * 1) Optional console SIM-number allowlist filter (`simFilter`, e.g., "01712345678")
  * 2) Strict primary-SIM matching (blocks mismatched SIMs targeting a different profile)
  */
 export function evaluateSimOtpRouting(
-  evt: Pick<AndroidOtpEvent, 'otpCode' | 'simPhone'>,
+  evt: Pick<AndroidOtpEvent, 'otpCode' | 'simPhone'> & {kind?: string},
   profiles: ProfileSettings[],
   opts: {
     signInProfileId?: string | null;
@@ -49,19 +55,30 @@ export function evaluateSimOtpRouting(
     simFilter?: string | null;
     strictSimOnly?: boolean;
     liveOtpProfileIds?: string[];
+    livePaymentProfileIds?: string[];
     otpRequestedAtByProfile?: Record<string, number>;
   } = {}
 ): OtpRoutingDecision {
   const simDigits = extractLast10Digits(evt.simPhone);
   const hasSimDigits = simDigits.length >= 10;
+  const isPaymentOtp = evt.kind === 'payment';
   const liveOtpSet = new Set((opts.liveOtpProfileIds || []).filter(Boolean));
+  const livePaySet = new Set((opts.livePaymentProfileIds || []).filter(Boolean));
   const requestedMap = opts.otpRequestedAtByProfile || {};
   const normalizedCode = (opts.pairingCode || '').trim().toUpperCase();
 
-  const pickBestProfile = (candidates: ProfileSettings[]): ProfileSettings | undefined => {
+  const pickBestProfile = (
+    candidates: ProfileSettings[],
+    preferPayment = false
+  ): ProfileSettings | undefined => {
     if (candidates.length === 0) return undefined;
     if (candidates.length === 1) return candidates[0];
     return [...candidates].sort((a, b) => {
+      if (preferPayment) {
+        const aPay = livePaySet.has(a.id) ? 1 : 0;
+        const bPay = livePaySet.has(b.id) ? 1 : 0;
+        if (aPay !== bPay) return bPay - aPay;
+      }
       const aLive = liveOtpSet.has(a.id) ? 1 : 0;
       const bLive = liveOtpSet.has(b.id) ? 1 : 0;
       if (aLive !== bLive) return bLive - aLive;
@@ -115,16 +132,38 @@ export function evaluateSimOtpRouting(
     }
   }
 
-  // 2) Exact SIM match across profiles (checks both simPhone and primary phone).
-  // When multiple profiles share a SIM, prefer the one currently waiting on a live OTP tab.
+  // 2a) Payment OTP: match wallet / dedicated SIM FIRST so bKash/Nagad OTP hits the exact payment tab
+  if (isPaymentOtp && hasSimDigits) {
+    const walletMatches = profiles.filter((p) => {
+      const pWallet = getProfileWalletDigits(p);
+      return pWallet.length >= 10 && pWallet === simDigits;
+    });
+    const walletTarget = pickBestProfile(walletMatches, true);
+    if (walletTarget) {
+      return {
+        status: 'matched',
+        targetProfile: walletTarget,
+        reasonEn: `Matched Payment OTP ${evt.otpCode} by wallet SIM (${evt.simPhone}) to ${walletTarget.label}.`,
+        reasonBn: `ওয়ালেট SIM (${evt.simPhone}) মিলিয়ে পেমেন্ট OTP ${evt.otpCode} → ${walletTarget.label}-এ পাঠানো হয়েছে।`,
+      };
+    }
+  }
+
+  // 2b) Exact SIM match across profiles (checks simPhone, primary phone, and wallet number fallback).
+  // When multiple profiles share a SIM, prefer the one currently waiting on a live OTP / payment tab.
   const simMatches = hasSimDigits
     ? profiles.filter((p) => {
         const pSim = extractLast10Digits(p.simPhone || '');
         const pPhone = extractLast10Digits(p.phone || p.extractedApplicant?.mobileNo || '');
-        return (pSim.length >= 10 && pSim === simDigits) || (pPhone.length >= 10 && pPhone === simDigits);
+        const pWallet = getProfileWalletDigits(p);
+        return (
+          (pSim.length >= 10 && pSim === simDigits) ||
+          (pPhone.length >= 10 && pPhone === simDigits) ||
+          (pWallet.length >= 10 && pWallet === simDigits)
+        );
       })
     : [];
-  const simTarget = pickBestProfile(simMatches);
+  const simTarget = pickBestProfile(simMatches, isPaymentOtp);
 
   if (simTarget) {
     const disambiguated = simMatches.length > 1;
@@ -135,25 +174,37 @@ export function evaluateSimOtpRouting(
         ? `Matched OTP ${evt.otpCode} by SIM (${evt.simPhone}) to live waiting tab ${simTarget.label}.`
         : `Matched OTP ${evt.otpCode} by SIM (${evt.simPhone}) to ${simTarget.label}.`,
       reasonBn: disambiguated
-        ? `একই SIM (${evt.simPhone}) থাকায় OTP স্ক্রিনে অপেক্ষমাণ ${simTarget.label}-এ OTP ${evt.otpCode} পাঠানো হয়েছে।`
+        ? `একই SIM (${evt.simPhone}) থাকায় অপেক্ষমাণ ${simTarget.label}-এ OTP ${evt.otpCode} পাঠানো হয়েছে।`
         : `SIM নম্বর (${evt.simPhone}) মিলিয়ে OTP ${evt.otpCode} → ${simTarget.label}-এ পাঠানো হয়েছে।`,
     };
   }
 
-  // 3) Fallback order: live OTP tab currently waiting -> recent sign-in profile -> pairing code -> active profile
+  // 3) Fallback order: live payment tab (for payment OTP) -> live OTP tab -> recent sign-in profile -> pairing code -> active profile
+  const livePayCandidates = isPaymentOtp ? profiles.filter((p) => livePaySet.has(p.id)) : [];
+  const livePayTarget = pickBestProfile(livePayCandidates, true);
   const liveOtpCandidates = profiles.filter((p) => liveOtpSet.has(p.id));
-  const liveOtpTarget = pickBestProfile(liveOtpCandidates);
+  const liveOtpTarget = pickBestProfile(liveOtpCandidates, isPaymentOtp);
   const signInTarget = opts.signInProfileId
     ? profiles.find((p) => p.id === opts.signInProfileId)
     : undefined;
   const pairingTarget = normalizedCode
     ? profiles.find((p) => (p.androidPairingCode || '').trim().toUpperCase() === normalizedCode)
     : undefined;
-  const candidateProfile = liveOtpTarget || signInTarget || pairingTarget || opts.activeProfile || null;
+  const candidateProfile =
+    livePayTarget || liveOtpTarget || signInTarget || pairingTarget || opts.activeProfile || null;
 
   // Strict primary-SIM guard: block when incoming SMS reports a known different SIM
+  // (also allow candidate's paymentWalletNumber when incoming SMS is a payment OTP)
   const expectedDigits = getProfilePrimarySimDigits(candidateProfile);
-  if (hasSimDigits && expectedDigits.length >= 10 && simDigits !== expectedDigits) {
+  const expectedWalletDigits = getProfileWalletDigits(candidateProfile);
+  const matchesExpectedWallet =
+    isPaymentOtp && expectedWalletDigits.length >= 10 && simDigits === expectedWalletDigits;
+  if (
+    hasSimDigits &&
+    !matchesExpectedWallet &&
+    expectedDigits.length >= 10 &&
+    simDigits !== expectedDigits
+  ) {
     return {
       status: 'blocked_mismatch',
       targetProfile: candidateProfile,

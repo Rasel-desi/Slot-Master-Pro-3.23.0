@@ -405,6 +405,7 @@ export interface DateServerSnapshot {
   serverOpen?: boolean;
   availableDates: string[];
   availableSlots?: string[];
+  dateSlotCounts?: Record<string, number>;
   openSlotCount?: number;
   missionLabel?: string;
   recommendedRetrySec: number;
@@ -424,6 +425,7 @@ export interface DateServerSyncStatus {
   serverOpen: boolean;
   availableDates: string[];
   availableSlots?: string[];
+  dateSlotCounts?: Record<string, number>;
   openSlotCount?: number;
   missionLabel?: string;
   serverOpenedAt: string | null;

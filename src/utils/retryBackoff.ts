@@ -81,3 +81,51 @@ export function computeCooldownJitterSec({
 
   return Math.max(safeBase, Math.min(maxCapSec, total));
 }
+
+export interface AdaptivePollDelayInput {
+  runningCount: number;
+  isHidden: boolean;
+  hasActiveDatePageTab: boolean;
+  preset: RetryPresetId;
+  consecutiveBlocks?: number;
+  rng?: () => number;
+}
+
+/**
+ * Computes the coordinator loop's next timeout delay with adaptive backoff jitter.
+ * Preserves instant burst cadence whenever a live IVAC tab is on an appointment date page,
+ * while softening peak-hour CPU load when polling multiple profiles or facing blocks.
+ */
+export function computeAdaptivePollDelayMs({
+  runningCount,
+  isHidden,
+  hasActiveDatePageTab,
+  preset,
+  consecutiveBlocks = 0,
+  rng = Math.random,
+}: AdaptivePollDelayInput): number {
+  if (hasActiveDatePageTab) {
+    return isHidden ? 900 : 350;
+  }
+
+  let baseMs: number;
+  if (isHidden) {
+    baseMs = runningCount >= 6 ? 3800 : 3000;
+  } else if (runningCount >= 10) {
+    baseMs = 1850;
+  } else if (runningCount >= 6) {
+    baseMs = 1500;
+  } else if (runningCount >= 4) {
+    baseMs = 1250;
+  } else {
+    baseMs = 1000;
+  }
+
+  const blocks = Math.max(0, Math.floor(consecutiveBlocks));
+  const blockFactor = blocks > 0 ? Math.min(2.2, 1 + blocks * 0.25) : 1;
+  const jitterRatio = Math.min(0.22, (PRESET_JITTER_RATIO[preset] ?? 0.25) * 0.65);
+  const jitterOffset = (rng() * 1.4 - 0.3) * jitterRatio; // gently positive-weighted jitter
+
+  const rawDelay = Math.round(baseMs * blockFactor * (1 + jitterOffset));
+  return Math.max(isHidden ? 2400 : 850, Math.min(8000, rawDelay));
+}

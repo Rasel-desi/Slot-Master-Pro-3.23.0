@@ -471,6 +471,38 @@ export function playOtpSlowWarningSound(config: AudioConfig) {
   }
 }
 
+/** Distinct sharp high-low alert triad for CAPTCHA / Turnstile pauses */
+export function playCaptchaAlertSound(config: AudioConfig) {
+  if (!config.enabled || config.volume <= 0) return;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  try {
+    const vol = Math.max(0.08, Math.min(0.5, config.volume * 0.42));
+    // Distinct C6 -> G5 -> C6 attention motif (never confused with slot siren or OTP chime)
+    playTone(1046.5, 130, vol, 0, 'triangle', 0.2);
+    playTone(783.99, 130, vol, 145, 'square', 0.1);
+    playTone(1046.5, 220, vol, 290, 'triangle', 0.22);
+  } catch {
+    // Ignore audio context restriction errors
+  }
+}
+
+/** Distinct descending warning tone for payment fail, timeout, or forced logout */
+export function playPaymentFailSound(config: AudioConfig) {
+  if (!config.enabled || config.volume <= 0) return;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  try {
+    const vol = Math.max(0.1, Math.min(0.52, config.volume * 0.45));
+    // Descending F4 -> D4 -> B3 urgent warning (clearly indicates failure / timeout)
+    playTone(349.23, 180, vol, 0, 'sawtooth', 0);
+    playTone(293.66, 180, vol, 195, 'sawtooth', 0);
+    playTone(246.94, 340, vol, 390, 'sawtooth', 0);
+  } catch {
+    // Ignore audio context restriction errors
+  }
+}
+
 export async function requestNotificationPermission(): Promise<
   NotificationPermission | 'unsupported'
 > {

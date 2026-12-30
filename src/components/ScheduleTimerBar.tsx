@@ -10,7 +10,7 @@ import {
 import {useEffect, useMemo, useState} from 'react';
 import type {Language, ScheduleConfig} from '../types';
 import {parseCronExpression} from '../utils/cronScheduler';
-import {evaluatePreDropWindow} from '../utils/preDropWarmup';
+import {evaluateBstDropWindow, evaluatePreDropWindow} from '../utils/preDropWarmup';
 
 interface ScheduleTimerBarProps {
   lang: Language;
@@ -49,7 +49,6 @@ export function ScheduleTimerBar({
   const [nowTick, setNowTick] = useState(() => new Date());
 
   useEffect(() => {
-    if (!schedule.enabled && !expanded) return;
     setNowTick(new Date());
     const id = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
@@ -69,7 +68,7 @@ export function ScheduleTimerBar({
         document.removeEventListener('visibilitychange', onVis);
       }
     };
-  }, [schedule.enabled, expanded]);
+  }, []);
 
   const cronValid =
     schedule.mode === 'daily' || parseCronExpression(schedule.cronExpression) !== null;
@@ -77,6 +76,11 @@ export function ScheduleTimerBar({
   const preDrop = useMemo(
     () => evaluatePreDropWindow(schedule, nowTick),
     [schedule, nowTick]
+  );
+
+  const bstWindow = useMemo(
+    () => evaluateBstDropWindow(nowTick),
+    [nowTick]
   );
 
   const nextRunDate = preDrop.nextRunDate;
@@ -235,6 +239,72 @@ export function ScheduleTimerBar({
             />
           </button>
         </div>
+      </div>
+
+      {/* Live 12:00–14:30 BST (15-Day Window) & First 20m Golden Rush Strip */}
+      <div
+        className={`flex flex-wrap items-center justify-between gap-2 border-t px-3 py-1.5 text-[11px] ${
+          bstWindow.phase === 'golden_rush'
+            ? 'border-rose-500/35 bg-rose-500/[0.08] text-rose-800 dark:text-rose-200'
+            : bstWindow.phase === 'pre_drop_warmup'
+            ? 'border-amber-500/35 bg-amber-500/[0.08] text-amber-800 dark:text-amber-200'
+            : bstWindow.phase === 'open_window'
+            ? 'border-emerald-500/30 bg-emerald-500/[0.07] text-emerald-800 dark:text-emerald-200'
+            : 'border-slate-200/70 dark:border-slate-800/80 bg-white/40 dark:bg-[#0B1421]/60 text-slate-600 dark:text-slate-300'
+        }`}
+      >
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
+          <span className="font-mono font-bold tabular-nums">
+            {lang === 'en' ? 'BST' : 'বাংলাদেশ সময়'} {bstWindow.bstClockLabel}
+          </span>
+          <span className="font-semibold">
+            {bstWindow.phase === 'golden_rush'
+              ? lang === 'en'
+                ? '12:00–12:20 Golden Rush (15d Window)'
+                : '১২:০০–১২:২০ গোল্ডেন রাশ (১৫ দিনের স্লট)'
+              : bstWindow.phase === 'pre_drop_warmup'
+              ? lang === 'en'
+                ? 'Pre-Drop Warm-Up (Keep Login Active)'
+                : 'ওপেন হওয়ার প্রস্তুতি (লগইন সচল রাখুন)'
+              : bstWindow.phase === 'open_window'
+              ? lang === 'en'
+                ? '12:00–14:30 Window Open (Cancel Watch)'
+                : '১২:০০–১৪:৩০ উইন্ডো চালু (বাতিল স্লট চেক)'
+              : lang === 'en'
+              ? 'Next 12:00–14:30 BST Drop (15d Window)'
+              : 'পরবর্তী ১২:০০–১৪:৩০ স্লট উইন্ডো (১৫ দিন)'}
+          </span>
+          <span className="font-mono font-bold tabular-nums">
+            {bstWindow.phase === 'golden_rush'
+              ? lang === 'en'
+                ? `Rush left ${bstWindow.targetCountdownLabel}`
+                : `রাশ বাকি ${bstWindow.targetCountdownLabel}`
+              : bstWindow.phase === 'open_window'
+              ? lang === 'en'
+                ? `Closes in ${bstWindow.targetCountdownLabel}`
+                : `বন্ধ হবে ${bstWindow.targetCountdownLabel}`
+              : lang === 'en'
+              ? `Opens in ${bstWindow.targetCountdownLabel}`
+              : `ওপেন বাকি ${bstWindow.targetCountdownLabel}`}
+          </span>
+        </div>
+
+        {(schedule.mode !== 'daily' || schedule.timeOfDay !== '12:00:00' || !schedule.enabled) && (
+          <button
+            type="button"
+            onClick={() =>
+              onScheduleChange({
+                ...schedule,
+                enabled: true,
+                mode: 'daily',
+                timeOfDay: '12:00:00',
+              })
+            }
+            className="rounded border border-cyan-500/50 bg-cyan-500/12 hover:bg-cyan-500/20 px-2 py-0.5 text-[10px] font-bold text-cyan-800 dark:text-cyan-300 cursor-pointer whitespace-nowrap"
+          >
+            {lang === 'en' ? 'Set 12:00 PM' : '১২:০০ সেট'}
+          </button>
+        )}
       </div>
 
       {/* Expandable Schedule Controls */}

@@ -7,6 +7,8 @@ export interface SlotLockConfig {
   autoFocusPaymentTab: boolean;
   preserveSessionCookieOnLock: boolean;
   autoRetryPaymentLoad: boolean;
+  paymentAutoRetryMax?: number;
+  paymentAutoRetryDelaySec?: number;
   holdDurationSec: number;
 }
 
@@ -61,6 +63,8 @@ export const DEFAULT_SLOT_LOCK_CONFIG: SlotLockConfig = {
   autoFocusPaymentTab: true,
   preserveSessionCookieOnLock: true,
   autoRetryPaymentLoad: true,
+  paymentAutoRetryMax: 3,
+  paymentAutoRetryDelaySec: 3,
   holdDurationSec: 300,
 };
 
@@ -74,6 +78,14 @@ export function sanitizeSlotLockConfig(raw?: Partial<SlotLockConfig> | null): Sl
   const holdDurationSec = Number.isFinite(holdRaw)
     ? Math.max(60, Math.min(900, Math.round(holdRaw)))
     : DEFAULT_SLOT_LOCK_CONFIG.holdDurationSec;
+  const retryMaxRaw = Number(raw?.paymentAutoRetryMax);
+  const paymentAutoRetryMax = Number.isFinite(retryMaxRaw)
+    ? Math.max(1, Math.min(10, Math.round(retryMaxRaw)))
+    : 3;
+  const retryDelayRaw = Number(raw?.paymentAutoRetryDelaySec);
+  const paymentAutoRetryDelaySec = Number.isFinite(retryDelayRaw)
+    ? Math.max(1, Math.min(15, Math.round(retryDelayRaw)))
+    : 3;
   return {
     enabled: raw?.enabled !== false,
     preferredTimeWindow: validWin,
@@ -81,6 +93,8 @@ export function sanitizeSlotLockConfig(raw?: Partial<SlotLockConfig> | null): Sl
     autoFocusPaymentTab: raw?.autoFocusPaymentTab !== false,
     preserveSessionCookieOnLock: raw?.preserveSessionCookieOnLock !== false,
     autoRetryPaymentLoad: raw?.autoRetryPaymentLoad !== false,
+    paymentAutoRetryMax,
+    paymentAutoRetryDelaySec,
     holdDurationSec,
   };
 }
@@ -215,6 +229,71 @@ export function claimSlotLock(
     conflictOwner: null,
     claims: {...pruned, [slotKey]: claim},
   };
+}
+
+function normalizeClaimDateKey(date: string): string {
+  return String(date || '')
+    .split('(')[0]
+    .trim()
+    .toUpperCase()
+    .replace(/[^0-9A-Z\-]/g, '');
+}
+
+/**
+ * Checks whether any active claim across the user's own profiles/tabs already locks
+ * the same date+time slot (or holds a wildcard ANY / payment_locked hold on that date).
+ */
+export function findConflictingSlotClaim(
+  claims: Record<string, SlotLockClaim> | null | undefined,
+  params: {
+    profileId: string;
+    date: string;
+    timeSlot?: string;
+    nowMs?: number;
+  }
+): SlotLockClaim | null {
+  if (!claims || typeof claims !== 'object') return null;
+  const nowMs = params.nowMs ?? Date.now();
+  const targetProfileId = String(params.profileId || '');
+  const targetDate = normalizeClaimDateKey(params.date);
+  if (!targetDate) return null;
+  const targetKey = buildSlotLockKey(targetDate, params.timeSlot);
+  const targetIsWildcard = targetKey.endsWith('|ANY') || targetKey.endsWith('|PAY');
+
+  for (const [k, c] of Object.entries(claims)) {
+    if (!c || Number(c.expiresAt) <= nowMs) continue;
+    if (!c.profileId || c.profileId === targetProfileId) continue;
+
+    const claimKey = String(c.slotKey || k || '').toUpperCase();
+    const claimDate = normalizeClaimDateKey(c.date || claimKey.split('|')[0] || '');
+    if (claimKey === targetKey) return c;
+    if (claimDate && claimDate === targetDate) {
+      if (
+        c.status === 'payment_locked' ||
+        targetIsWildcard ||
+        claimKey.endsWith('|ANY') ||
+        claimKey.endsWith('|PAY')
+      ) {
+        return c;
+      }
+    }
+  }
+  return null;
+}
+
+export function releaseProfileSlotClaims(
+  claims: Record<string, SlotLockClaim> | null | undefined,
+  profileId: string,
+  nowMs: number = Date.now()
+): Record<string, SlotLockClaim> {
+  const next: Record<string, SlotLockClaim> = {};
+  const pid = String(profileId || '');
+  for (const [k, v] of Object.entries(claims || {})) {
+    if (!v || Number(v.expiresAt) <= nowMs) continue;
+    if (pid && v.profileId === pid) continue;
+    next[k] = v;
+  }
+  return next;
 }
 
 export function getSlotLockHoldRemainingSec(
