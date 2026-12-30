@@ -1,5 +1,6 @@
 import {useMemo, useState} from 'react';
 import {
+  BellRing,
   CalendarCheck2,
   Check,
   ChevronDown,
@@ -12,6 +13,7 @@ import {
   Pencil,
   Printer,
   ReceiptText,
+  RotateCcw,
   Search,
   Trash2,
 } from 'lucide-react';
@@ -28,6 +30,7 @@ export interface BookingHistoryCardProps {
   onDeleteRecord: (refId: string) => void;
   onUpdateRecord?: (refId: string, patch: Partial<PaymentSlipRecord>) => void;
   onClearAll: () => void;
+  onRetrySlipBackup?: (record: PaymentSlipRecord) => void | Promise<void>;
   onLog?: (level: 'info' | 'success' | 'warn' | 'error', en: string, bn: string) => void;
 }
 
@@ -48,12 +51,43 @@ function escapeCsvCell(raw: string | undefined | null): string {
   return s;
 }
 
+export interface AgencyBranding {
+  name: string;
+  phone: string;
+  address: string;
+}
+
+const AGENCY_BRANDING_STORAGE_KEY = 'smp_agency_branding_v1';
+
+export function loadAgencyBranding(): AgencyBranding {
+  if (typeof window === 'undefined') return {name: '', phone: '', address: ''};
+  try {
+    const raw = window.localStorage.getItem(AGENCY_BRANDING_STORAGE_KEY);
+    if (!raw) return {name: '', phone: '', address: ''};
+    const parsed = JSON.parse(raw) as Partial<AgencyBranding>;
+    return {
+      name: String(parsed.name || '').trim(),
+      phone: String(parsed.phone || '').trim(),
+      address: String(parsed.address || '').trim(),
+    };
+  } catch {
+    return {name: '', phone: '', address: ''};
+  }
+}
+
 /**
  * Prints a clean A4/thermal-ready client booking receipt using a hidden sandbox-safe iframe
  * (never uses window.open or window.alert so it works reliably inside iframes & extensions).
  */
-export function printBookingReceiptIframe(record: PaymentSlipRecord, lang: Language): boolean {
+export function printBookingReceiptIframe(
+  record: PaymentSlipRecord,
+  lang: Language,
+  branding?: AgencyBranding
+): boolean {
   if (typeof document === 'undefined') return false;
+  const effectiveBrand = branding || loadAgencyBranding();
+  const brandTitle = effectiveBrand.name || 'Slot Master Pro';
+  const brandMeta = [effectiveBrand.phone, effectiveBrand.address].filter(Boolean).join(' · ');
   const confirmedDisplay = new Date(record.confirmedAt).toLocaleString(
     lang === 'bn' ? 'bn-BD' : 'en-GB'
   );
@@ -184,8 +218,19 @@ export function printBookingReceiptIframe(record: PaymentSlipRecord, lang: Langu
   <div class="receipt">
     <div class="header">
       <div>
-        <h1>IVAC Appointment Payment Receipt</h1>
-        <p>${lang === 'bn' ? 'স্লট ও পেমেন্ট কনফার্মেশন রিসিট · Slot Master Pro' : 'Confirmed Appointment Slip · Slot Master Pro'}</p>
+        <h1>${escapeHtml(effectiveBrand.name || 'IVAC Appointment Payment Receipt')}</h1>
+        <p>${escapeHtml(
+          effectiveBrand.name
+            ? [
+                lang === 'bn' ? 'IVAC পেমেন্ট রিসিট' : 'IVAC Appointment Receipt',
+                brandMeta,
+              ]
+                .filter(Boolean)
+                .join(' · ')
+            : lang === 'bn'
+            ? 'স্লট ও পেমেন্ট কনফার্মেশন রিসিট · Slot Master Pro'
+            : 'Confirmed Appointment Slip · Slot Master Pro'
+        )}</p>
       </div>
       <div class="badge">${lang === 'bn' ? 'PAID · কনফার্ম' : 'PAID CONFIRMED'}</div>
     </div>
@@ -216,7 +261,7 @@ export function printBookingReceiptIframe(record: PaymentSlipRecord, lang: Langu
       </table>
     </div>
     <div class="footer">
-      <span>${lang === 'bn' ? 'লোকাল রেকর্ড থেকে প্রিন্টকৃত' : 'Printed from Local Booking Ledger'}</span>
+      <span>${escapeHtml(brandTitle)}${brandMeta ? ` · ${escapeHtml(brandMeta)}` : lang === 'bn' ? ' · লোকাল রেকর্ড থেকে প্রিন্টকৃত' : ' · Local Booking Ledger'}</span>
       <span>Ref: ${escapeHtml(record.refId)}</span>
     </div>
   </div>
@@ -277,9 +322,14 @@ export function printBookingReceiptIframe(record: PaymentSlipRecord, lang: Langu
 export function printDailyManifestIframe(
   list: PaymentSlipRecord[],
   lang: Language,
-  scopeLabel: string
+  scopeLabel: string,
+  branding?: AgencyBranding
 ): boolean {
   if (typeof document === 'undefined' || list.length === 0) return false;
+  const effectiveBrand = branding || loadAgencyBranding();
+  const brandLine = [effectiveBrand.name || 'Slot Master Pro', effectiveBrand.phone, effectiveBrand.address]
+    .filter(Boolean)
+    .join(' · ');
   const generatedAt = new Date().toLocaleString(lang === 'bn' ? 'bn-BD' : 'en-GB');
   let sumFee = 0;
   let sumPaid = 0;
@@ -377,7 +427,7 @@ export function printDailyManifestIframe(
   <div class="header">
     <div>
       <h1>${lang === 'bn' ? 'দৈনিক কনফার্মড বুকিং ম্যানিফেস্ট' : 'Daily Confirmed Booking Manifest'}</h1>
-      <p>Slot Master Pro · ${escapeHtml(scopeLabel)}</p>
+      <p>${escapeHtml(brandLine)} · ${escapeHtml(scopeLabel)}</p>
     </div>
     <div class="meta">
       <div><strong>${lang === 'bn' ? 'মোট স্লট:' : 'Total Slots:'}</strong> ${list.length}</div>
@@ -473,14 +523,21 @@ export function BookingHistoryCard({
   onDeleteRecord,
   onUpdateRecord,
   onClearAll,
+  onRetrySlipBackup,
   onLog,
 }: BookingHistoryCardProps) {
   const [expanded, setExpanded] = useState(records.length > 0);
   const [query, setQuery] = useState('');
   const [dateRange, setDateRange] = useState<'all' | 'today' | '7d' | 'month'>('all');
+  const [onlyDue, setOnlyDue] = useState(false);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [branding, setBranding] = useState<AgencyBranding>(() => loadAgencyBranding());
+  const [brandingOpen, setBrandingOpen] = useState(false);
   const [copiedWaRef, setCopiedWaRef] = useState<string | null>(null);
   const [copiedSmsRef, setCopiedSmsRef] = useState<string | null>(null);
+  const [copiedReminderRef, setCopiedReminderRef] = useState<string | null>(null);
+  const [copiedDailySummary, setCopiedDailySummary] = useState(false);
+  const [retryingRef, setRetryingRef] = useState<string | null>(null);
   const [editingBillingRef, setEditingBillingRef] = useState<string | null>(null);
   const [draftFee, setDraftFee] = useState<string>('');
   const [draftPaid, setDraftPaid] = useState<string>('');
@@ -498,6 +555,38 @@ export function BookingHistoryCard({
     }).length;
   }, [records]);
 
+  const dueRecordCount = useMemo(
+    () =>
+      records.filter((r) => {
+        const fee = Math.max(0, Number(r.serviceFeeBdt) || 0);
+        const paid = Math.max(0, Number(r.paidAmountBdt) || 0);
+        return fee - paid > 0;
+      }).length,
+    [records]
+  );
+
+  const operatorMonthlySummary = useMemo(() => {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = now.getMonth();
+    const map = new Map<string, {operator: string; count: number; fee: number; paid: number; due: number}>();
+    for (const r of records) {
+      const dt = new Date(r.confirmedAt);
+      if (dt.getFullYear() !== y || dt.getMonth() !== m) continue;
+      const op = (r.operatorName || '').trim() || (lang === 'en' ? 'Unassigned' : 'অনির্ধারিত');
+      const fee = Math.max(0, Number(r.serviceFeeBdt) || 0);
+      const paid = Math.max(0, Number(r.paidAmountBdt) || 0);
+      const due = Math.max(0, fee - paid);
+      const existing = map.get(op) || {operator: op, count: 0, fee: 0, paid: 0, due: 0};
+      existing.count += 1;
+      existing.fee += fee;
+      existing.paid += paid;
+      existing.due += due;
+      map.set(op, existing);
+    }
+    return Array.from(map.values()).sort((a, b) => b.count - a.count || b.due - a.due);
+  }, [records, lang]);
+
   const filtered = useMemo(() => {
     const now = new Date();
     const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
@@ -506,6 +595,11 @@ export function BookingHistoryCard({
 
     const q = query.trim().toLowerCase();
     return records.filter((r) => {
+      if (onlyDue) {
+        const fee = Math.max(0, Number(r.serviceFeeBdt) || 0);
+        const paid = Math.max(0, Number(r.paidAmountBdt) || 0);
+        if (fee - paid <= 0) return false;
+      }
       const ts = Date.parse(r.confirmedAt);
       if (!Number.isNaN(ts)) {
         if (dateRange === 'today' && ts < startOfToday) return false;
@@ -525,7 +619,7 @@ export function BookingHistoryCard({
         r.date.toLowerCase().includes(q)
       );
     });
-  }, [query, records, dateRange]);
+  }, [query, records, dateRange, onlyDue]);
 
   const billingTotals = useMemo(() => {
     const list = filtered.length > 0 || query.trim() || dateRange !== 'all' ? filtered : records;
@@ -543,6 +637,57 @@ export function BookingHistoryCard({
       totalDue: Math.max(0, totalFee - totalPaid),
     };
   }, [filtered, records, query, dateRange]);
+
+  const handleCopyDailySummary = async () => {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = now.getMonth();
+    const d = now.getDate();
+    const todays = records.filter((r) => {
+      const dt = new Date(r.confirmedAt);
+      return dt.getFullYear() === y && dt.getMonth() === m && dt.getDate() === d;
+    });
+    const source = todays.length > 0 ? todays : filtered;
+    let totalFee = 0;
+    let totalPaid = 0;
+    for (const r of source) {
+      totalFee += Math.max(0, Number(r.serviceFeeBdt) || 0);
+      totalPaid += Math.max(0, Number(r.paidAmountBdt) || 0);
+    }
+    const totalDue = Math.max(0, totalFee - totalPaid);
+    const label = branding.name.trim() || 'Slot Master Pro';
+    const dateStr = now.toLocaleDateString(lang === 'bn' ? 'bn-BD' : 'en-GB');
+    const summaryText =
+      lang === 'en'
+        ? [
+            `${label} — ${todays.length > 0 ? 'Daily' : 'Filtered'} Booking Summary (${dateStr})`,
+            `Confirmed: ${source.length}`,
+            `Total Fee: ৳${totalFee} | Paid: ৳${totalPaid} | Due: ৳${totalDue}`,
+            branding.phone.trim() ? `Contact: ${branding.phone.trim()}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : [
+            `${label} — ${todays.length > 0 ? 'দৈনিক' : 'ফিল্টার্ড'} বুকিং সারাংশ (${dateStr})`,
+            `মোট কনফার্মড: ${source.length}টি`,
+            `মোট ফি: ৳${totalFee} | পরিশোধিত: ৳${totalPaid} | বাকি: ৳${totalDue}`,
+            branding.phone.trim() ? `যোগাযোগ: ${branding.phone.trim()}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+    try {
+      await navigator.clipboard.writeText(summaryText);
+      setCopiedDailySummary(true);
+      window.setTimeout(() => setCopiedDailySummary(false), 1800);
+      onLog?.(
+        'success',
+        `Copied booking summary (${source.length} record(s)).`,
+        `বুকিং সারাংশ কপি হয়েছে (${source.length}টি রেকর্ড)।`
+      );
+    } catch {
+      // Ignore clipboard denial
+    }
+  };
 
   const handleCopyWhatsAppReceipt = async (rec: PaymentSlipRecord) => {
     try {
@@ -580,8 +725,82 @@ export function BookingHistoryCard({
     }
   };
 
+  const handleCopyDueReminder = async (rec: PaymentSlipRecord) => {
+    const fee = Math.max(0, Number(rec.serviceFeeBdt) || 0);
+    const paid = Math.max(0, Number(rec.paidAmountBdt) || 0);
+    const due = Math.max(0, fee - paid);
+    const agencyLabel = branding.name.trim();
+    const agencyPhone = branding.phone.trim();
+    const msg =
+      lang === 'en'
+        ? [
+            agencyLabel ? `${agencyLabel} — Payment Reminder` : 'Payment Reminder',
+            `Dear ${rec.applicantName},`,
+            `Your IVAC appointment booking (${rec.refId}) for ${rec.date} (${rec.timeSlot}) is confirmed.`,
+            `Total Fee: ৳${fee} | Paid: ৳${paid} | Due: ৳${due}`,
+            `Please clear the pending balance of ৳${due} at your convenience.${agencyPhone ? ` Contact: ${agencyPhone}` : ''}`,
+          ].join('\n')
+        : [
+            agencyLabel ? `${agencyLabel} — পেমেন্ট রিমাইন্ডার` : 'পেমেন্ট রিমাইন্ডার',
+            `প্রিয় ${rec.applicantName},`,
+            `আপনার IVAC অ্যাপয়েন্টমেন্ট বুকিং (${rec.refId}) — তারিখ: ${rec.date} (${rec.timeSlot}) নিশ্চিত হয়েছে।`,
+            `মোট ফি: ৳${fee} | পরিশোধিত: ৳${paid} | বাকি: ৳${due}`,
+            `অনুগ্রহ করে বাকি ৳${due} পরিশোধ করে দিন।${agencyPhone ? ` যোগাযোগ: ${agencyPhone}` : ''}`,
+          ].join('\n');
+    try {
+      await navigator.clipboard.writeText(msg);
+      setCopiedReminderRef(rec.refId);
+      window.setTimeout(
+        () => setCopiedReminderRef((prev) => (prev === rec.refId ? null : prev)),
+        1800
+      );
+      onLog?.(
+        'success',
+        `Copied payment due reminder (৳${due}) for ${rec.applicantName}.`,
+        `${rec.applicantName}-এর বাকি ৳${due} পেমেন্ট রিমাইন্ডার কপি হয়েছে।`
+      );
+    } catch {
+      // Ignore clipboard denial
+    }
+  };
+
+  const handleRetrySlip = async (rec: PaymentSlipRecord) => {
+    setRetryingRef(rec.refId);
+    try {
+      if (onRetrySlipBackup) {
+        await onRetrySlipBackup(rec);
+        return;
+      }
+      const safeRef = (rec.bgdrNo || rec.refId || 'booking').replace(/[^A-Za-z0-9_-]/g, '');
+      const blob = new Blob(
+        [JSON.stringify({exportedAt: new Date().toISOString(), receipt: rec}, null, 2)],
+        {type: 'application/json;charset=utf-8;'}
+      );
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `IVAC-Slip-Backup-${safeRef}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1200);
+      onUpdateRecord?.(rec.refId, {
+        autoDownloadedAt: new Date().toISOString(),
+        slipDownloadStatus: 'downloaded',
+        slipDownloadAttempts: (rec.slipDownloadAttempts || 0) + 1,
+      });
+      onLog?.(
+        'success',
+        `Saved local backup for slip ${rec.refId}.`,
+        `স্লিপ ${rec.refId}-এর লোকাল ব্যাকআপ সেভ হয়েছে।`
+      );
+    } finally {
+      setRetryingRef((prev) => (prev === rec.refId ? null : prev));
+    }
+  };
+
   const handlePrint = (rec: PaymentSlipRecord) => {
-    const ok = printBookingReceiptIframe(rec, lang);
+    const ok = printBookingReceiptIframe(rec, lang, branding);
     if (ok) {
       onLog?.(
         'success',
@@ -616,7 +835,7 @@ export function BookingHistoryCard({
         : lang === 'en'
         ? 'All Records'
         : 'সব রেকর্ড';
-    const ok = printDailyManifestIframe(exportList, lang, scopeLabel);
+    const ok = printDailyManifestIframe(exportList, lang, scopeLabel, branding);
     if (ok) {
       onLog?.(
         'success',
@@ -839,6 +1058,31 @@ tr:nth-child(even) td { background: #f8fafc; }
               </button>
               <button
                 type="button"
+                onClick={() => void handleCopyDailySummary()}
+                title={
+                  lang === 'en'
+                    ? 'Copy daily booking summary for WhatsApp/Telegram'
+                    : 'হোয়াটসঅ্যাপ/টেলিগ্রামের জন্য দৈনিক সারাংশ কপি করুন'
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-2.5 py-1.5 text-[11px] font-semibold text-sky-700 dark:text-sky-300 cursor-pointer whitespace-nowrap"
+              >
+                {copiedDailySummary ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-500" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {copiedDailySummary
+                    ? lang === 'en'
+                      ? 'Copied'
+                      : 'কপি হয়েছে'
+                    : lang === 'en'
+                    ? 'Copy Summary'
+                    : 'সারাংশ কপি'}
+                </span>
+              </button>
+              <button
+                type="button"
                 onClick={handleExportExcel}
                 className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/45 bg-emerald-500/12 hover:bg-emerald-500/20 px-2.5 py-1.5 text-[11px] font-bold text-emerald-800 dark:text-emerald-300 cursor-pointer whitespace-nowrap"
               >
@@ -929,6 +1173,94 @@ tr:nth-child(even) td { background: #f8fafc; }
                   </button>
                 ))}
               </div>
+              <button
+                type="button"
+                onClick={() => setOnlyDue((prev) => !prev)}
+                className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                  onlyDue
+                    ? 'border-amber-500 bg-amber-500/20 text-amber-900 dark:text-amber-200'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] text-slate-600 dark:text-slate-300 hover:border-amber-500/50'
+                }`}
+              >
+                {lang === 'en'
+                  ? `Only Due (${dueRecordCount})`
+                  : `শুধু বাকি (${dueRecordCount})`}
+              </button>
+              <button
+                type="button"
+                onClick={() => setBrandingOpen((prev) => !prev)}
+                className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  brandingOpen || branding.name
+                    ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] text-slate-600 dark:text-slate-300 hover:border-emerald-500/40'
+                }`}
+              >
+                {lang === 'en' ? 'Agency Info' : 'এজেন্সি তথ্য'}
+              </button>
+            </div>
+          )}
+
+          {brandingOpen && (
+            <div className="rounded-lg border border-emerald-500/30 bg-emerald-50/40 dark:bg-emerald-950/15 p-3 grid grid-cols-1 sm:grid-cols-4 gap-2 items-center">
+              <input
+                type="text"
+                value={branding.name}
+                onChange={(e) => {
+                  const next = {...branding, name: e.target.value};
+                  setBranding(next);
+                  try {
+                    window.localStorage.setItem(AGENCY_BRANDING_STORAGE_KEY, JSON.stringify(next));
+                  } catch {
+                    // ignore storage errors
+                  }
+                }}
+                placeholder={lang === 'en' ? 'Agency Name (for receipts)' : 'এজেন্সির নাম (রিসিটের জন্য)'}
+                className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
+              />
+              <input
+                type="text"
+                value={branding.phone}
+                onChange={(e) => {
+                  const next = {...branding, phone: e.target.value};
+                  setBranding(next);
+                  try {
+                    window.localStorage.setItem(AGENCY_BRANDING_STORAGE_KEY, JSON.stringify(next));
+                  } catch {
+                    // ignore storage errors
+                  }
+                }}
+                placeholder={lang === 'en' ? 'Phone / WhatsApp' : 'ফোন / হোয়াটসঅ্যাপ'}
+                className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
+              />
+              <input
+                type="text"
+                value={branding.address}
+                onChange={(e) => {
+                  const next = {...branding, address: e.target.value};
+                  setBranding(next);
+                  try {
+                    window.localStorage.setItem(AGENCY_BRANDING_STORAGE_KEY, JSON.stringify(next));
+                  } catch {
+                    // ignore storage errors
+                  }
+                }}
+                placeholder={lang === 'en' ? 'Office Address' : 'অফিসের ঠিকানা'}
+                className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setBrandingOpen(false);
+                  onLog?.(
+                    'success',
+                    'Saved agency branding for printed receipts and manifests.',
+                    'প্রিন্ট রিসিট ও ম্যানিফেস্টের জন্য এজেন্সির তথ্য সংরক্ষিত হয়েছে।'
+                  );
+                }}
+                className="rounded-md bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-bold text-white cursor-pointer whitespace-nowrap"
+              >
+                {lang === 'en' ? 'Done' : 'সংরক্ষণ'}
+              </button>
             </div>
           )}
 
@@ -956,6 +1288,56 @@ tr:nth-child(even) td { background: #f8fafc; }
                   {lang === 'en' ? 'Due:' : 'বাকি:'}{' '}
                   <strong>৳{billingTotals.totalDue.toLocaleString()}</strong>
                 </span>
+              </div>
+            </div>
+          )}
+
+          {operatorMonthlySummary.length > 0 && (
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#08101C] overflow-hidden">
+              <div className="px-3 py-1.5 border-b border-slate-200/80 dark:border-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                {lang === 'en'
+                  ? 'Monthly Operator Summary'
+                  : 'অপারেটরভিত্তিক মাসিক সামারি'}
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-[11px]">
+                  <thead className="text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-slate-800/70">
+                    <tr>
+                      <th className="py-1.5 px-3 font-semibold">{lang === 'en' ? 'Operator' : 'অপারেটর'}</th>
+                      <th className="py-1.5 px-2 font-semibold text-right">{lang === 'en' ? 'Slots' : 'স্লট'}</th>
+                      <th className="py-1.5 px-2 font-semibold text-right">{lang === 'en' ? 'Fee' : 'ফি'}</th>
+                      <th className="py-1.5 px-2 font-semibold text-right">{lang === 'en' ? 'Paid' : 'জমা'}</th>
+                      <th className="py-1.5 px-3 font-semibold text-right">{lang === 'en' ? 'Due' : 'বাকি'}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60 font-mono tabular-nums">
+                    {operatorMonthlySummary.map((row) => (
+                      <tr key={row.operator}>
+                        <td className="py-1.5 px-3 font-sans font-semibold text-slate-800 dark:text-slate-100">
+                          {row.operator}
+                        </td>
+                        <td className="py-1.5 px-2 text-right text-slate-600 dark:text-slate-300">
+                          {row.count}
+                        </td>
+                        <td className="py-1.5 px-2 text-right text-slate-700 dark:text-slate-200">
+                          ৳{row.fee.toLocaleString()}
+                        </td>
+                        <td className="py-1.5 px-2 text-right text-emerald-700 dark:text-emerald-400">
+                          ৳{row.paid.toLocaleString()}
+                        </td>
+                        <td
+                          className={`py-1.5 px-3 text-right font-bold ${
+                            row.due > 0
+                              ? 'text-amber-700 dark:text-amber-300'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          ৳{row.due.toLocaleString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}
@@ -1111,13 +1493,95 @@ tr:nth-child(even) td { background: #f8fafc; }
                       )}
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/80 dark:border-slate-800/80">
-                      <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
-                        {new Date(rec.confirmedAt).toLocaleString(
-                          lang === 'bn' ? 'bn-BD' : 'en-GB'
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80 dark:border-slate-800/80">
+                      <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-500 dark:text-slate-400 min-w-0 truncate">
+                        <span className="truncate">
+                          {new Date(rec.confirmedAt).toLocaleString(
+                            lang === 'bn' ? 'bn-BD' : 'en-GB'
+                          )}
+                        </span>
+                        <span>·</span>
+                        <span
+                          className={`font-sans font-semibold whitespace-nowrap ${
+                            rec.slipDownloadStatus === 'failed'
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : rec.slipDownloadStatus === 'pending_retry'
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : rec.autoDownloadedAt
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
+                          {rec.slipDownloadStatus === 'failed'
+                            ? lang === 'en'
+                              ? 'Backup Missing'
+                              : 'ব্যাকআপ বাকি'
+                            : rec.slipDownloadStatus === 'pending_retry'
+                            ? lang === 'en'
+                              ? 'Retry Pending'
+                              : 'রিট্রাই চলছে'
+                            : rec.autoDownloadedAt
+                            ? lang === 'en'
+                              ? 'Slip Saved'
+                              : 'স্লিপ সেভড'
+                            : lang === 'en'
+                            ? 'Backup Missing'
+                            : 'ব্যাকআপ বাকি'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
+                        {(!rec.autoDownloadedAt ||
+                          rec.slipDownloadStatus === 'pending_retry' ||
+                          rec.slipDownloadStatus === 'failed' ||
+                          !rec.downloadedSlipDataUrl) && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRetrySlip(rec)}
+                            disabled={retryingRef === rec.refId}
+                            title={
+                              lang === 'en'
+                                ? 'Retry slip download or save local backup'
+                                : 'স্লিপ পুনরায় ডাউনলোড বা লোকাল ব্যাকআপ সেভ করুন'
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/12 hover:bg-amber-500/20 disabled:opacity-60 px-2 py-1 text-[10px] font-bold text-amber-800 dark:text-amber-300 cursor-pointer whitespace-nowrap"
+                          >
+                            <RotateCcw
+                              className={`h-3 w-3 shrink-0 ${
+                                retryingRef === rec.refId ? 'animate-spin' : ''
+                              }`}
+                            />
+                            <span>
+                              {lang === 'en' ? 'Retry Slip' : 'স্লিপ রিট্রাই'}
+                            </span>
+                          </button>
                         )}
-                      </span>
-                      <div className="flex items-center gap-1.5 shrink-0">
+                        {due > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyDueReminder(rec)}
+                            title={
+                              lang === 'en'
+                                ? `Copy WhatsApp payment reminder for ৳${due} due`
+                                : `বাকি ৳${due} পেমেন্ট রিমাইন্ডার কপি করুন`
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 px-2 py-1 text-[10px] font-bold text-rose-700 dark:text-rose-300 cursor-pointer whitespace-nowrap"
+                          >
+                            {copiedReminderRef === rec.refId ? (
+                              <Check className="h-3 w-3 text-emerald-500 shrink-0" />
+                            ) : (
+                              <BellRing className="h-3 w-3 shrink-0" />
+                            )}
+                            <span>
+                              {copiedReminderRef === rec.refId
+                                ? lang === 'en'
+                                  ? 'Copied'
+                                  : 'কপি'
+                                : lang === 'en'
+                                ? `Remind ৳${due}`
+                                : `তাগাদা ৳${due}`}
+                            </span>
+                          </button>
+                        )}
                         <a
                           href={buildClientWhatsAppUrl(rec, lang)}
                           target="_blank"

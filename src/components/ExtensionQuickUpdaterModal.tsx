@@ -486,6 +486,25 @@ export function ExtensionQuickUpdaterModal({
                   </span>
                 )}
               </div>
+              {updateInfo?.smokeCheck && (
+                <div
+                  className={`text-[10px] font-semibold flex items-center gap-1 ${
+                    updateInfo.smokeCheck.ok
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  <span>
+                    {updateInfo.smokeCheck.ok
+                      ? lang === 'en'
+                        ? '✓ Smoke Check Passed'
+                        : '✓ স্মোক চেক পাস (নিরাপদ আপডেট)'
+                      : lang === 'en'
+                      ? '⚠ Smoke Check Warning'
+                      : '⚠ স্মোক চেক সতর্কতা'}
+                  </span>
+                </div>
+              )}
             </div>
             <button
               type="button"

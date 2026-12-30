@@ -9,13 +9,13 @@ export const INITIAL_APP_VERSION = '3.26.0';
  * Current compiled build version. Each code release increments the patch digit:
  * 3.26.0 -> 3.26.1 -> 3.26.2 -> 3.26.3 ...
  */
-export const BUILD_APP_VERSION = '3.26.11';
+export const BUILD_APP_VERSION = '3.26.12';
 
 export const DEFAULT_RELEASE_NOTE_EN =
-  'Version 3.26.11 update: Eliminated Chrome Extension startup CORS errors caused by proxy auth redirects (redirect: manual across background.js, updater, and runtime API calls).';
+  'Version 3.26.12 update: Unified single version source across Web & Extension, pre-update smoke checks, live 5-step IVAC debugger with 1-click retry & visual button mapper, faster Android OTP polling, and compact Side Panel Mini-HUD mode.';
 
 export const DEFAULT_RELEASE_NOTE_BN =
-  'ভার্সন 3.26.11 আপডেট: এক্সটেনশন লোড দেওয়ার সময় aistudio.google.com/applet-auth-bridge রিডাইরেক্ট থেকে হওয়া CORS এরর সম্পূর্ণ বন্ধ করা হয়েছে।';
+  'ভার্সন 3.26.12 আপডেট: ওয়েব ও এক্সটেনশনে একক ভার্সন সোর্স, আপডেটের আগে স্বয়ংক্রিয় স্মোক চেক, ৫-ধাপের লাইভ IVAC ডিবাগার ও ১-ক্লিক রিট্রাই, বাটন ম্যাপার পিকার, দ্রুত Android OTP সিঙ্ক এবং সাইড প্যানেলের জন্য কমপ্যাক্ট Mini-HUD মোড যুক্ত করা হয়েছে।';
 
 export interface VersionChangelogEntry {
   version: string;
@@ -26,6 +26,25 @@ export interface VersionChangelogEntry {
 }
 
 export const VERSION_CHANGELOGS: VersionChangelogEntry[] = [
+  {
+    version: '3.26.12',
+    titleEn: 'Live Step Debugger, Visual Button Mapper, Mini-HUD & Unified Versioning',
+    titleBn: 'লাইভ স্টেপ ডিবাগার, বাটন ম্যাপার, Mini-HUD ও একক ভার্সন সোর্স',
+    itemsEn: [
+      'Unified version source across extension manifest, popup, options, background, content script, PWA manifest & Android project',
+      'Added server-side pre-update smoke checks verifying manifest, boot origin & JS syntax before every extension update',
+      'Added 5-step live IVAC debugger with stuck-step sound alert, 1-click Retry Step & visual click-to-map button picker',
+      'Hardened Confirm modal, Save & Continue, Date/Slot continue, and sped up Android OTP polling (1100ms / 650ms turbo)',
+      'Added 1-click Mini-HUD compact cockpit mode inside Run Console for side-by-side Chrome Side Panel usage',
+    ],
+    itemsBn: [
+      'ম্যানিফেস্ট, পপআপ, ব্যাকগ্রাউন্ড, কনটেন্ট স্ক্রিপ্ট, PWA ও Android প্রজেক্টে একক ভার্সন সোর্স চালু',
+      'প্রতিটি আপডেটের আগে স্বয়ংক্রিয় স্মোক চেক (manifest, boot origin ও JS সিনট্যাক্স যাচাই)',
+      '৫-ধাপের লাইভ IVAC ডিবাগার, আটকে গেলে সাউন্ড অ্যালার্ট, ১-ক্লিক রিট্রাই ও ভিজ্যুয়াল বাটন ম্যাপার পিকার',
+      'Confirm পপআপ, Save & Continue, Date/Slot ক্লিক ও দ্রুত Android OTP পোলিং (1100ms / 650ms টার্বো)',
+      'Chrome Side Panel-এর জন্য Run Console-এ ১-ক্লিক কমপ্যাক্ট Mini-HUD মোড',
+    ],
+  },
   {
     version: '3.26.11',
     titleEn: 'Zero-Error Chrome Extension Load (CORS Redirect Fix)',

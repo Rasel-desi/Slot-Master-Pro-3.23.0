@@ -4,6 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import {fileURLToPath} from 'url';
 import crypto from 'crypto';
+import vm from 'vm';
 import JSZip from 'jszip';
 import nodemailer from 'nodemailer';
 import {GoogleGenAI, ThinkingLevel, Type} from '@google/genai';
@@ -1690,6 +1691,28 @@ async function startServer() {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
       res.setHeader('Pragma', 'no-cache');
       res.setHeader('Expires', '0');
+      const smokeChecks: Array<{name: string; ok: boolean; detail?: string}> = [];
+      const checkScriptSyntax = (name: string, src: string) => {
+        try {
+          new vm.Script(src, {filename: name});
+          smokeChecks.push({name, ok: true});
+        } catch (synErr) {
+          smokeChecks.push({
+            name,
+            ok: false,
+            detail: synErr instanceof Error ? synErr.message.slice(0, 120) : 'Syntax error',
+          });
+        }
+      };
+      const entryPath = path.join(distExtDir, meta.entryScript);
+      smokeChecks.push({
+        name: 'entryScript',
+        ok: Boolean(meta.entryScript) && fs.existsSync(entryPath),
+        detail: meta.entryScript || 'missing',
+      });
+      checkScriptSyntax('background.js', getExtensionBackgroundJs('https://example.invalid'));
+      checkScriptSyntax('content.js', getExtensionContentJs());
+      const smokeOk = smokeChecks.every((c) => c.ok);
       res.json({
         ok: true,
         appName: SERVER_APP_BRAND,
@@ -1700,6 +1723,10 @@ async function startServer() {
         fileCount: meta.fileCount,
         entryScript: meta.entryScript,
         liveRulesVersion: `rules-${SERVER_APP_VERSION}-r1`,
+        smokeCheck: {
+          ok: smokeOk,
+          checks: smokeChecks,
+        },
         dateServer: {
           schemaVersion: dateServerState.schemaVersion,
           endpointRevision: dateServerState.endpointRevision,
@@ -2067,9 +2094,14 @@ async function startServer() {
 
     // Seed user's exact profiles, prefs, bridge, and IVAC catalog
     zip.file('presets/profiles.json', JSON.stringify(enrichedProfiles, null, 2));
-    if (opts.prefsInput && typeof opts.prefsInput === 'object') {
-      zip.file('presets/prefs.json', JSON.stringify(opts.prefsInput, null, 2));
-    }
+    zip.file(
+      'presets/prefs.json',
+      JSON.stringify(
+        opts.prefsInput && typeof opts.prefsInput === 'object' ? opts.prefsInput : {},
+        null,
+        2
+      )
+    );
     zip.file(
       'presets/catalog.json',
       JSON.stringify(

@@ -1,4 +1,9 @@
-import {AlertTriangle, Cloud, CloudOff, CloudUpload, Copy, Crop, Download, Eye, EyeOff, FileText, FileUp, FolderUp, Loader2, LogIn, Pencil, Plus, Printer, RefreshCw, Search, Send, Share2, ShieldCheck, Smartphone, Tag, Trash2, CheckCircle2, AlertCircle, CalendarDays, Upload, User, Wallet, X, Zap} from 'lucide-react';
+import {AlertTriangle, Cloud, CloudOff, CloudUpload, Copy, Crop, Download, Eye, EyeOff, FileText, FileUp, FolderUp, Loader2, LogIn, Pencil, Pin, Plus, Printer, RefreshCw, Search, Send, Share2, ShieldCheck, Smartphone, Tag, Trash2, CheckCircle2, AlertCircle, CalendarDays, Upload, User, Wallet, X, Zap} from 'lucide-react';
+import {
+  loadPinnedProfileIds,
+  subscribePinnedProfiles,
+  togglePinnedProfileId,
+} from '../utils/pinnedProfiles';
 import {COPY} from '../data/i18n';
 import {createDefaultProfile, DEFAULT_AVAILABLE_DATES, DEMO_PROFILE_ID, IVAC_MISSIONS, PAYMENT_PROVIDERS, VISA_CATEGORIES} from '../data/ivacCatalog';
 import type {Language, LiveOtpTimerState, PaymentProvider, ProfilePriorityTag, ProfileSettings, RoundRobinState, VaultCredential, WebfileSlot} from '../types';
@@ -144,6 +149,9 @@ export function ProfilesManager({
   const [tagFilter, setTagFilter] = useState<'all' | ProfilePriorityTag>('all');
   const [healthFilter, setHealthFilter] = useState<ProfileHealthFilterId>('all');
   const [sortUrgentFirst, setSortUrgentFirst] = useState(true);
+  const [pinnedIds, setPinnedIds] = useState<string[]>(() => loadPinnedProfileIds());
+  useEffect(() => subscribePinnedProfiles(setPinnedIds), []);
+  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [jsonFeedback, setJsonFeedback] = useState<{ok: boolean; text: string} | null>(null);
   const [pendingImportPreview, setPendingImportPreview] = useState<{
@@ -274,13 +282,16 @@ export function ProfilesManager({
       return haystack.includes(q);
     });
 
-    if (!sortUrgentFirst) return list;
     return [...list].sort((a, b) => {
+      const aPin = pinnedSet.has(a.id) ? 0 : 1;
+      const bPin = pinnedSet.has(b.id) ? 0 : 1;
+      if (aPin !== bPin) return aPin - bPin;
+      if (!sortUrgentFirst) return 0;
       const aOrd = PRIORITY_TAG_META[resolveProfilePriorityTag(a)].order;
       const bOrd = PRIORITY_TAG_META[resolveProfilePriorityTag(b)].order;
       return aOrd - bOrd;
     });
-  }, [realProfiles, searchQuery, tagFilter, healthFilter, healthByProfileId, sortUrgentFirst]);
+  }, [realProfiles, searchQuery, tagFilter, healthFilter, healthByProfileId, sortUrgentFirst, pinnedSet]);
 
   const selectedMission =
     IVAC_MISSIONS.find((m) => m.id === activeProfile.missionId) || IVAC_MISSIONS[0];
@@ -1437,6 +1448,12 @@ export function ProfilesManager({
                               </span>
                             );
                           })()}
+                          {!isDemoRow && pinnedSet.has(p.id) && (
+                            <Pin
+                              className="h-3 w-3 text-amber-500 fill-amber-500/80 shrink-0"
+                              aria-label={lang === 'en' ? 'Pinned profile' : 'পিন করা প্রোফাইল'}
+                            />
+                          )}
                           <span className={`font-semibold text-sm truncate ${active ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-900 dark:text-slate-100'}`}>
                             {p.label}
                           </span>
@@ -1579,6 +1596,29 @@ export function ProfilesManager({
                               <CloudUpload className="h-3.5 w-3.5" />
                             </button>
                           )
+                        )}
+                        {!(p.isDemo || p.id === DEMO_PROFILE_ID) && (
+                          <button
+                            type="button"
+                            onClick={() => setPinnedIds(togglePinnedProfileId(p.id))}
+                            className={`p-1.5 rounded-md cursor-pointer ${
+                              pinnedSet.has(p.id)
+                                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300 hover:bg-amber-500/25'
+                                : 'text-slate-400 hover:text-amber-600 dark:hover:text-amber-300 hover:bg-amber-500/10'
+                            }`}
+                            title={
+                              pinnedSet.has(p.id)
+                                ? lang === 'en'
+                                  ? 'Unpin from top'
+                                  : 'টপ থেকে আনপিন করুন'
+                                : lang === 'en'
+                                ? 'Pin to top'
+                                : 'টপে পিন করুন'
+                            }
+                            aria-label={pinnedSet.has(p.id) ? `Unpin ${p.label}` : `Pin ${p.label}`}
+                          >
+                            <Pin className={`h-3.5 w-3.5 ${pinnedSet.has(p.id) ? 'fill-current' : ''}`} />
+                          </button>
                         )}
                         <button
                           type="button"
@@ -2559,12 +2599,24 @@ export function ProfilesManager({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={isDemoActive || activeIdentityMismatches.length > 0}
+                  disabled={
+                    isDemoActive ||
+                    activeIdentityMismatches.length > 0 ||
+                    totalSelectedPdfs === 0
+                  }
                   title={
                     activeIdentityMismatches.length > 0
                       ? lang === 'en'
                         ? 'Fix Passport / DOB mismatch above before uploading PDFs'
                         : 'PDF আপলোডের আগে উপরের পাসপোর্ট বা জন্মতারিখ গরমিল ঠিক করুন'
+                      : totalSelectedPdfs === 0
+                      ? lang === 'en'
+                        ? 'Attach at least one webfile PDF before starting upload'
+                        : 'আপলোড শুরু করার আগে কমপক্ষে একটি Webfile PDF যুক্ত করুন'
+                      : totalSelectedPdfs > 1
+                      ? lang === 'en'
+                        ? `Upload ${totalSelectedPdfs} webfiles sequentially with auto Confirm to Continue`
+                        : `${totalSelectedPdfs}টি ওয়েবফাইল Confirm to Continue সহ সিরিয়ালি আপলোড হবে`
                       : undefined
                   }
                   onClick={() => onRunPdfUploadQueue(activeProfile.id, false)}
@@ -2584,8 +2636,9 @@ export function ProfilesManager({
                 {hasFailedPdfs && (
                   <button
                     type="button"
+                    disabled={isDemoActive || activeIdentityMismatches.length > 0}
                     onClick={() => onRunPdfUploadQueue(activeProfile.id, true)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-700 dark:text-amber-300 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-700 dark:text-amber-300 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
                     <span>{t.retryUpload}</span>
@@ -3058,9 +3111,40 @@ export function ProfilesManager({
                   {lang === 'en' ? 'Preferred Round-Robin Dates' : 'পছন্দের রাউন্ড-রবিন তারিখসমূহ'}
                 </h3>
               </div>
-              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                {activeProfile.preferredDates.length} {lang === 'en' ? 'selected' : 'নির্বাচিত'}
-              </span>
+              <div className="flex items-center gap-2 flex-wrap">
+                {!(activeProfile.isDemo || activeProfile.id === DEMO_PROFILE_ID) &&
+                  realProfiles.length > 1 &&
+                  activeProfile.preferredDates.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const datesToCopy = [...activeProfile.preferredDates].sort();
+                        let updatedCount = 0;
+                        for (const target of realProfiles) {
+                          if (target.id === activeProfile.id) continue;
+                          onUpdateProfile({...target, preferredDates: datesToCopy});
+                          updatedCount += 1;
+                        }
+                        if (updatedCount > 0) {
+                          onLog(
+                            'success',
+                            `Copied ${datesToCopy.length} preferred date(s) from ${activeProfile.label} to ${updatedCount} other profile(s).`,
+                            `${activeProfile.label}-এর ${datesToCopy.length}টি পছন্দের তারিখ অন্য ${updatedCount}টি প্রোফাইলে কপি হয়েছে।`
+                          );
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer whitespace-nowrap"
+                    >
+                      <Copy className="h-3 w-3 shrink-0" />
+                      <span>
+                        {lang === 'en' ? 'Apply to All Profiles' : 'সব প্রোফাইলে কপি করুন'}
+                      </span>
+                    </button>
+                  )}
+                <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  {activeProfile.preferredDates.length} {lang === 'en' ? 'selected' : 'নির্বাচিত'}
+                </span>
+              </div>
             </div>
 
             <div className="flex flex-wrap gap-2">

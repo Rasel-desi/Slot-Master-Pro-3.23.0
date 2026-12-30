@@ -187,6 +187,9 @@ export function SubscriptionAdminPanel({
   const [auditFilterAction, setAuditFilterAction] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [versionFilter, setVersionFilter] = useState<'all' | 'outdated' | 'latest' | 'unknown'>('all');
+  const [expiryFilter, setExpiryFilter] = useState<'all' | 'expiring_7d' | 'expired'>('all');
+  const [selectedSubUids, setSelectedSubUids] = useState<string[]>([]);
+  const [bulkExtending, setBulkExtending] = useState(false);
   const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
 
   // Per-subscriber permission editor & custom duration extension drafts
@@ -820,6 +823,39 @@ export function SubscriptionAdminPanel({
       );
     } catch (err) {
       setFeedback({type: 'err', text: err instanceof Error ? err.message : 'Extend failed.'});
+    }
+  };
+
+  const handleBulkExtendSubscribers = async (days: number) => {
+    if (!user || selectedSubUids.length === 0 || bulkExtending) return;
+    const targets = subscribers.filter((s) => selectedSubUids.includes(s.uid));
+    if (targets.length === 0) return;
+    setBulkExtending(true);
+    let okCount = 0;
+    try {
+      for (const sub of targets) {
+        try {
+          await adminExtendSubscription(sub, days, user.uid);
+          okCount += 1;
+        } catch {
+          // continue remaining selected subscribers
+        }
+      }
+      setSelectedSubUids([]);
+      onLog(
+        okCount > 0 ? 'success' : 'error',
+        `Bulk extended ${okCount}/${targets.length} subscriber(s) by +${days} days.`,
+        `${okCount}/${targets.length} জন সাবস্ক্রাইবারের মেয়াদ +${days} দিন বাড়ানো হয়েছে।`
+      );
+      setFeedback({
+        type: okCount > 0 ? 'ok' : 'err',
+        text:
+          lang === 'en'
+            ? `Bulk renewed ${okCount}/${targets.length} user(s) by +${days} days.`
+            : `${okCount}/${targets.length} জন ইউজারের মেয়াদ +${days} দিন বাড়ানো হয়েছে।`,
+      });
+    } finally {
+      setBulkExtending(false);
     }
   };
 
@@ -1563,7 +1599,20 @@ export function SubscriptionAdminPanel({
     }
   };
 
+  const expiredSubsCount = subscribers.filter(
+    (s) => s.expiresAtMs > 0 && s.expiresAtMs <= nowMs
+  ).length;
+
   const filteredSubs = subscribers.filter((s) => {
+    if (expiryFilter === 'expiring_7d') {
+      const isExpiring =
+        s.status === 'active' &&
+        s.expiresAtMs > nowMs &&
+        s.expiresAtMs - nowMs <= 7 * 24 * 60 * 60 * 1000;
+      if (!isExpiring) return false;
+    } else if (expiryFilter === 'expired') {
+      if (!(s.expiresAtMs > 0 && s.expiresAtMs <= nowMs)) return false;
+    }
     if (versionFilter !== 'all' && getSubscriberVersionStatus(s) !== versionFilter) {
       return false;
     }
@@ -2613,7 +2662,10 @@ export function SubscriptionAdminPanel({
                     </h4>
                     <button
                       type="button"
-                      onClick={() => setAdminTab('subscribers')}
+                      onClick={() => {
+                        setExpiryFilter(expiringSoonSubs.length > 0 ? 'expiring_7d' : 'all');
+                        setAdminTab('subscribers');
+                      }}
                       className="text-xs font-semibold text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
                     >
                       {lang === 'en' ? 'Manage Users' : 'সব ইউজার'}
@@ -2666,6 +2718,13 @@ export function SubscriptionAdminPanel({
                             >
                               <Mail className="h-3.5 w-3.5" />
                             </a>
+                            <button
+                              type="button"
+                              onClick={() => void handleExtendSubscriber(sub, 7)}
+                              className="rounded-lg border border-emerald-500/45 bg-emerald-500/12 hover:bg-emerald-500/20 px-2 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 shrink-0 cursor-pointer"
+                            >
+                              +7d
+                            </button>
                             <button
                               type="button"
                               onClick={() => void handleExtendSubscriber(sub, 30)}
@@ -3184,6 +3243,116 @@ export function SubscriptionAdminPanel({
                 )}
               </div>
 
+              {/* Expiry Status Quick Filter Chips */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mr-1">
+                  {lang === 'en' ? 'Renewal:' : 'মেয়াদ:'}
+                </span>
+                {(
+                  [
+                    {
+                      id: 'all' as const,
+                      label:
+                        lang === 'en'
+                          ? `All (${subscribers.length})`
+                          : `সব (${subscribers.length})`,
+                      activeCls: 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-200',
+                    },
+                    {
+                      id: 'expiring_7d' as const,
+                      label:
+                        lang === 'en'
+                          ? `Expiring 7d (${expiringSoonSubs.length})`
+                          : `৭ দিনে শেষ (${expiringSoonSubs.length})`,
+                      activeCls: 'border-amber-500 bg-amber-500/20 text-amber-800 dark:text-amber-200',
+                    },
+                    {
+                      id: 'expired' as const,
+                      label:
+                        lang === 'en'
+                          ? `Expired (${expiredSubsCount})`
+                          : `মেয়াদোত্তীর্ণ (${expiredSubsCount})`,
+                      activeCls: 'border-rose-500 bg-rose-500/20 text-rose-700 dark:text-rose-200',
+                    },
+                  ] as const
+                ).map((chip) => {
+                  const active = expiryFilter === chip.id;
+                  return (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      onClick={() => setExpiryFilter(chip.id)}
+                      className={`rounded-md border px-2.5 py-1 text-[11px] font-bold transition-colors cursor-pointer ${
+                        active
+                          ? chip.activeCls
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1624] text-slate-600 dark:text-slate-300 hover:border-slate-400'
+                      }`}
+                    >
+                      {chip.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {filteredSubs.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#08101C] px-3 py-2 text-xs">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const filteredIds = filteredSubs.map((s) => s.uid);
+                        const allSelected =
+                          filteredIds.length > 0 &&
+                          filteredIds.every((id) => selectedSubUids.includes(id));
+                        setSelectedSubUids(allSelected ? [] : filteredIds);
+                      }}
+                      className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-sky-500/50 cursor-pointer"
+                    >
+                      {filteredSubs.every((s) => selectedSubUids.includes(s.uid))
+                        ? lang === 'en'
+                          ? 'Clear Selection'
+                          : 'সিলেকশন মুছুন'
+                        : lang === 'en'
+                        ? `Select Filtered (${filteredSubs.length})`
+                        : `সব নির্বাচন (${filteredSubs.length})`}
+                    </button>
+                    {selectedSubUids.length > 0 && (
+                      <span className="font-mono tabular-nums text-[11px] font-bold text-sky-700 dark:text-sky-300">
+                        {lang === 'en'
+                          ? `${selectedSubUids.length} selected`
+                          : `${selectedSubUids.length} জন নির্বাচিত`}
+                      </span>
+                    )}
+                  </div>
+                  {selectedSubUids.length > 0 && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={bulkExtending}
+                        onClick={() => void handleBulkExtendSubscribers(7)}
+                        className="rounded-md border border-emerald-500/50 bg-emerald-500/12 hover:bg-emerald-500/20 disabled:opacity-60 px-2.5 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer whitespace-nowrap"
+                      >
+                        {bulkExtending
+                          ? lang === 'en'
+                            ? 'Extending...'
+                            : 'আপডেট হচ্ছে...'
+                          : lang === 'en'
+                          ? 'Bulk +7d'
+                          : 'বাল্ক +৭ দিন'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={bulkExtending}
+                        onClick={() => void handleBulkExtendSubscribers(30)}
+                        className="rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer whitespace-nowrap"
+                      >
+                        {lang === 'en' ? 'Bulk +30d' : 'বাল্ক +৩০ দিন'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {filteredSubs.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center text-xs text-slate-500">
                   {lang === 'en' ? 'No subscribers found.' : 'কোনো সাবস্ক্রাইবার পাওয়া যায়নি।'}
@@ -3200,15 +3369,33 @@ export function SubscriptionAdminPanel({
                     };
                     const durDraft = getSubDurationDraft(sub.uid);
                     const isSaving = savingPermUid === sub.uid;
+                    const isSelected = selectedSubUids.includes(sub.uid);
 
                     return (
                       <div
                         key={sub.uid}
-                        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#08101C] p-4 space-y-3"
+                        className={`rounded-xl border bg-slate-50/70 dark:bg-[#08101C] p-4 space-y-3 ${
+                          isSelected
+                            ? 'border-sky-500/70'
+                            : 'border-slate-200 dark:border-slate-800'
+                        }`}
                       >
                         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                           <div className="space-y-1 min-w-0">
                             <div className="flex flex-wrap items-center gap-2">
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                aria-label={`Select ${sub.email}`}
+                                onChange={() =>
+                                  setSelectedSubUids((prev) =>
+                                    prev.includes(sub.uid)
+                                      ? prev.filter((id) => id !== sub.uid)
+                                      : [...prev, sub.uid]
+                                  )
+                                }
+                                className="h-3.5 w-3.5 accent-sky-600 rounded cursor-pointer"
+                              />
                               <span className="font-bold text-sm">
                                 {sub.displayName || sub.email}
                               </span>

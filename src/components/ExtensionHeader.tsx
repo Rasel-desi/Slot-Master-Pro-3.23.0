@@ -1,5 +1,6 @@
 import {
   ArrowUpCircle,
+  BarChart3,
   Crown,
   FlaskConical,
   LogOut,
@@ -230,6 +231,16 @@ export function ExtensionHeader({
       activeBg:
         'bg-gradient-to-r from-indigo-600 via-blue-600 to-sky-500 dark:from-indigo-400 dark:via-sky-400 dark:to-cyan-400',
       activeGlow: 'shadow-md shadow-indigo-600/25 dark:shadow-indigo-500/20',
+    },
+    {
+      id: 'analytics',
+      label: t.navCharts,
+      compactLabel: t.navCharts,
+      icon: BarChart3,
+      idleIconColor: 'text-sky-600 dark:text-sky-400',
+      activeBg:
+        'bg-gradient-to-r from-sky-600 via-cyan-600 to-emerald-500 dark:from-sky-400 dark:via-cyan-400 dark:to-emerald-400',
+      activeGlow: 'shadow-md shadow-sky-600/25 dark:shadow-sky-500/20',
     },
     {
       id: 'settings',
@@ -728,12 +739,12 @@ export function ExtensionHeader({
           </div>
         </div>
 
-        {/* Mobile, Tablet & Extension Popup 6-Column Responsive Navigation Dock */}
+        {/* Mobile, Tablet & Extension Popup 7-Column Responsive Navigation Dock */}
         <div className="lg:hidden border-t border-slate-100/90 dark:border-slate-800/70">
           <div className="mx-auto max-w-7xl px-2 sm:px-4 md:px-6 py-2">
             <nav
               aria-label={lang === 'en' ? 'Navigation menu' : 'নেভিগেশন মেনু'}
-              className="grid grid-cols-6 gap-1 sm:gap-1.5 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-slate-100/90 dark:bg-[#0B1524] p-1 sm:p-1.5 shadow-inner shadow-slate-900/[0.03] dark:shadow-black/30"
+              className="grid grid-cols-7 gap-0.5 sm:gap-1.5 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-slate-100/90 dark:bg-[#0B1524] p-1 sm:p-1.5 shadow-inner shadow-slate-900/[0.03] dark:shadow-black/30"
             >
               {navItems.map((item) => {
                 const active = isNavItemActive(item.id);

@@ -1,6 +1,10 @@
 import JSZip from 'jszip';
+import {BUILD_APP_VERSION, formatBrandTitle} from './appVersion.ts';
 import {IVAC_MISSIONS, PAYMENT_PROVIDERS, VISA_CATEGORIES} from '../data/ivacCatalog.ts';
 import type {ProfileSettings} from '../types.ts';
+
+const EXT_VERSION = BUILD_APP_VERSION;
+const EXT_BRAND = formatBrandTitle(EXT_VERSION);
 
 function triggerDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -173,8 +177,8 @@ export async function exportChromeExtensionZip(
 
   const manifest = {
     manifest_version: 3,
-    name: 'Slot Master Pro 3.26.8',
-    version: '3.26.8',
+    name: EXT_BRAND,
+    version: EXT_VERSION,
     author: 'মোঃ মনিরুজ্জামান রাসেল (017rasel@gmail.com | WhatsApp: 01740610375)',
     description:
       'Complete multi-profile Indian Visa appointment assistant with 5-tab menu (Run, Profiles, Vault & Cookies, Android OTP, Settings), auto-fill, floating IVAC HUD, and EN/BN dark-light UI.',
@@ -197,7 +201,7 @@ export async function exportChromeExtensionZip(
       '128': 'icons/icon-128.png',
     },
     action: {
-      default_title: 'Slot Master Pro 3.26.8',
+      default_title: EXT_BRAND,
       default_icon: {
         '16': 'icons/icon-16.png',
         '48': 'icons/icon-48.png',
@@ -330,7 +334,7 @@ export async function exportChromeExtensionZip(
   // Pure-JS offline PDF text extractor & Indian Visa field parser (100% MV3 CSP compliant)
   zip.file(
     'pdfParser.js',
-    `// Slot Master Pro 3.26.8 — Offline PDF Text & Indian Visa Field Parser
+    `// ${EXT_BRAND} — Offline PDF Text & Indian Visa Field Parser
 (function (global) {
   const MONTH_MAP = {
     jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
@@ -788,7 +792,7 @@ export async function exportChromeExtensionZip(
 <html lang="en" class="dark">
 <head>
   <meta charset="UTF-8" />
-  <title>Slot Master Pro 3.26.8</title>
+  <title>${EXT_BRAND}</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
@@ -798,7 +802,7 @@ export async function exportChromeExtensionZip(
         <img src="icons/icon-48.png" alt="Logo" class="logo" />
         <div class="brand-text">
           <h1>Slot Master Pro</h1>
-          <span class="ver">v3.26.8</span>
+          <span class="ver">v${EXT_VERSION}</span>
         </div>
       </div>
       <div class="top-actions">
@@ -1400,7 +1404,7 @@ html.light .dev-name { color: #059669; }
 
   zip.file(
     'popup.js',
-    `// Slot Master Pro 3.26.8 — Complete 5-Tab Extension Popup Controller
+    `// ${EXT_BRAND} — Complete 5-Tab Extension Popup Controller
 const urlParams = new URLSearchParams(window.location.search);
 const isStandaloneWindow = urlParams.get('mode') === 'window' || urlParams.get('mode') === 'tab';
 if (isStandaloneWindow) {
@@ -3344,7 +3348,7 @@ $('testTgBtn').addEventListener('click', async () => {
 $('exportJsonBtn').addEventListener('click', async () => {
   const telegramConfig = await saveTelegramSettings();
   const payload = {
-    app: 'Slot Master Pro 3.26.8',
+    app: '${EXT_BRAND}',
     exportedAt: new Date().toISOString(),
     profiles,
     relayBaseUrl: $('relayUrlInput').value.trim(),
@@ -3459,7 +3463,7 @@ window.addEventListener('pagehide', () => {
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Slot Master Pro 3.26.8 — Settings</title>
+  <title>${EXT_BRAND} — Settings</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #070e17; color: #f1f5f9; padding: 28px; max-width: 640px; margin: 0 auto; }
     .card { background: #0d1624; border: 1px solid #1e293b; border-radius: 12px; padding: 18px; margin-top: 16px; }
@@ -3471,7 +3475,7 @@ window.addEventListener('pagehide', () => {
   </style>
 </head>
 <body>
-  <h2>Slot Master Pro 3.26.8 — Extension Options</h2>
+  <h2>${EXT_BRAND} — Extension Options</h2>
   <div class="card">
     <label for="relayUrl">Android OTP Relay Base URL (Use Public ais-pre URL)</label>
     <input id="relayUrl" type="url" />
@@ -3545,13 +3549,13 @@ loadOptions();
   zip.file('README.md', getExtensionReadmeMd());
 
   const blob = await zip.generateAsync({type: 'blob'});
-  triggerDownload(blob, 'Slot-Master-Pro-3.26.8-Chrome-Extension.zip');
+  triggerDownload(blob, `Slot-Master-Pro-${EXT_VERSION}-Chrome-Extension.zip`);
 }
 
 export function getExtensionBackgroundJs(relayOrigin: string): string {
   return `const DEFAULT_RELAY_BASE_URL = '${relayOrigin}';
-const FAST_POLL_MS = 1500;
-const TURBO_POLL_MS = 900;
+const FAST_POLL_MS = 1100;
+const TURBO_POLL_MS = 650;
 let currentPollMs = FAST_POLL_MS;
 let fastPollTimer = null;
 let isPollingNow = false;
@@ -3582,7 +3586,7 @@ async function safeNotify(title, message, priority, notifId, autoClearMs) {
   try {
     const s = await chrome.storage.local.get(['notifEnabled']);
     if (s.notifEnabled === false) return;
-    const cleanTitle = String(title || 'Slot Master Pro 3.26.8');
+    const cleanTitle = String(title || '${EXT_BRAND}');
     const cleanMsg = String(message || '');
     const sig = \`\${cleanTitle}|\${cleanMsg}\`;
     const now = Date.now();
@@ -3927,15 +3931,32 @@ async function getRelayConfig() {
   };
 }
 
+let fastPollActive = false;
+
+function scheduleNextFastPoll() {
+  if (!fastPollActive) return;
+  if (fastPollTimer) clearTimeout(fastPollTimer);
+  fastPollTimer = setTimeout(() => {
+    if (!fastPollActive) return;
+    pollAndroidOtp()
+      .catch(() => {})
+      .finally(() => {
+        if (fastPollActive) scheduleNextFastPoll();
+      });
+  }, currentPollMs);
+}
+
 function startFastPoll(intervalOverride) {
-  if (typeof intervalOverride === 'number' && intervalOverride >= 700) {
+  if (typeof intervalOverride === 'number' && intervalOverride >= 500) {
     currentPollMs = intervalOverride;
   }
-  if (fastPollTimer) clearInterval(fastPollTimer);
-  pollAndroidOtp().catch(() => {});
-  fastPollTimer = setInterval(() => {
-    pollAndroidOtp().catch(() => {});
-  }, currentPollMs);
+  fastPollActive = true;
+  if (fastPollTimer) clearTimeout(fastPollTimer);
+  pollAndroidOtp()
+    .catch(() => {})
+    .finally(() => {
+      if (fastPollActive) scheduleNextFastPoll();
+    });
 }
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
@@ -3944,7 +3965,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     const nextMs = changes.turboMode.newValue ? TURBO_POLL_MS : FAST_POLL_MS;
     if (nextMs !== currentPollMs) {
       currentPollMs = nextMs;
-      if (fastPollTimer) startFastPoll(nextMs);
+      if (fastPollActive) startFastPoll(nextMs);
     }
   }
   if (changes.pairingCode || changes.allPairingCodes || changes.relayBaseUrl) {
@@ -3953,8 +3974,9 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 });
 
 function stopFastPoll() {
+  fastPollActive = false;
   if (fastPollTimer) {
-    clearInterval(fastPollTimer);
+    clearTimeout(fastPollTimer);
     fastPollTimer = null;
   }
 }
@@ -4025,7 +4047,7 @@ chrome.runtime.onInstalled.addListener((details) => {
       await injectIntoExistingPortalTabs();
       setTimeout(() => { injectIntoExistingPortalTabs().catch(() => {}); }, 350);
       if (details && details.reason === 'update') {
-        const ver = chrome.runtime.getManifest?.()?.version || '3.26.8';
+        const ver = chrome.runtime.getManifest?.()?.version || '${EXT_VERSION}';
         const vName = chrome.runtime.getManifest?.()?.version_name || ver;
         await chrome.storage.local.remove(['liveAutomationRules', 'liveRulesVersion']).catch(() => {});
         await syncLiveAutomationRules();
@@ -4347,7 +4369,11 @@ async function pollAndroidOtp() {
     if (prevMeta.lastOtpId) seenBgOtpIds.add(prevMeta.lastOtpId);
 
     const normalizedCodes = Array.from(
-      new Set(cfg.allPairingCodes.map((c) => normalizeBgPairingCode(c)).filter(Boolean))
+      new Set(
+        cfg.allPairingCodes
+          .map((c) => normalizeBgPairingCode(c))
+          .filter((c) => Boolean(c) && c !== 'DEM-000')
+      )
     );
     if (normalizedCodes.length === 0) return { ok: true };
 
@@ -5328,6 +5354,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       await broadcastToPortalTabs({
         type: 'EXT_PDFS_UPDATED',
         activeProfilePdfs: msg.activeProfilePdfs || null,
+        forceConfirmContinue: Boolean(msg.forceConfirmContinue),
+        autoUploadQueue: Boolean(msg.autoUploadQueue),
       });
       return { ok: true };
     }, sendResponse);
@@ -5384,6 +5412,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         updatedAt: Date.now(),
       });
       persistLiveTabStages();
+      const normalizedStage = String(msg.stage || '').toLowerCase();
+      if (normalizedStage === 'signin' || normalizedStage === 'otp') {
+        pollAndroidOtp().catch(() => {});
+      }
       return { ok: true };
     }, sendResponse);
   }
@@ -5538,7 +5570,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       () =>
         sendTelegramAlert(
           msg.telegramConfig,
-          'Slot Master Pro 3.26.8 — Test notification from Chrome Extension!'
+          '${EXT_BRAND} — Test notification from Chrome Extension!'
         ),
       sendResponse
     );
@@ -5872,7 +5904,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (s.telegramConfig?.enabled) {
         await sendTelegramAlert(
           s.telegramConfig,
-          \`[SLOT LOCKING] Slot Master Pro 3.26.8\\nProfile: \${s.activeProfile?.label || 'Active'}\${missionLabel ? '\\nCenter: ' + missionLabel : ''}\\nDate: \${msg.date || 'Available'}\${openSlots.length > 0 ? '\\nOpen Slots (' + openSlots.length + '): ' + openSlots.join(', ') : ''}\${openDates.length > 0 ? '\\nAvailable Dates: ' + openDates.join(', ') : ''}\`
+          \`[SLOT LOCKING] ${EXT_BRAND}\\nProfile: \${s.activeProfile?.label || 'Active'}\${missionLabel ? '\\nCenter: ' + missionLabel : ''}\\nDate: \${msg.date || 'Available'}\${openSlots.length > 0 ? '\\nOpen Slots (' + openSlots.length + '): ' + openSlots.join(', ') : ''}\${openDates.length > 0 ? '\\nAvailable Dates: ' + openDates.join(', ') : ''}\`
         );
       }
       return { ok: true };
@@ -5922,7 +5954,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (prevStore.telegramConfig?.enabled) {
           await sendTelegramAlert(
             prevStore.telegramConfig,
-            \`[DATE OPEN] Slot Master Pro 3.26.8\${nextStatus.missionLabel ? '\\nCenter: ' + nextStatus.missionLabel : ''}\\nOpen Dates (\${nextStatus.availableDates.length}): \${nextStatus.availableDates.join(', ')}\${nextStatus.availableSlots.length > 0 ? '\\nOpen Slots (' + nextStatus.availableSlots.length + '): ' + nextStatus.availableSlots.join(', ') : ''}\`
+            \`[DATE OPEN] ${EXT_BRAND}\${nextStatus.missionLabel ? '\\nCenter: ' + nextStatus.missionLabel : ''}\\nOpen Dates (\${nextStatus.availableDates.length}): \${nextStatus.availableDates.join(', ')}\${nextStatus.availableSlots.length > 0 ? '\\nOpen Slots (' + nextStatus.availableSlots.length + '): ' + nextStatus.availableSlots.join(', ') : ''}\`
           );
         }
       } else if (!nextStatus.serverOpen && prevOpen) {
@@ -5982,7 +6014,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
               if (prevStore.telegramConfig?.enabled) {
                 await sendTelegramAlert(
                   prevStore.telegramConfig,
-                  \`[DATE OPEN] Slot Master Pro 3.26.8\${nextStatus.missionLabel ? '\\nCenter: ' + nextStatus.missionLabel : ''}\\nOpen Dates (\${nextStatus.availableDates.length}): \${nextStatus.availableDates.join(', ')}\${nextStatus.availableSlots.length > 0 ? '\\nOpen Slots (' + nextStatus.availableSlots.length + '): ' + nextStatus.availableSlots.join(', ') : ''}\`
+                  \`[DATE OPEN] ${EXT_BRAND}\${nextStatus.missionLabel ? '\\nCenter: ' + nextStatus.missionLabel : ''}\\nOpen Dates (\${nextStatus.availableDates.length}): \${nextStatus.availableDates.join(', ')}\${nextStatus.availableSlots.length > 0 ? '\\nOpen Slots (' + nextStatus.availableSlots.length + '): ' + nextStatus.availableSlots.join(', ') : ''}\`
                 );
               }
             }
@@ -6847,6 +6879,93 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }, sendResponse);
   }
 
+  if (msg.type === 'REPORT_STEP_DEBUG') {
+    return runMessageAsync(async () => {
+      const state = msg.state && typeof msg.state === 'object' ? { ...msg.state, updatedAt: Date.now() } : null;
+      if (state) {
+        await chrome.storage.local.set({ liveStepDebug: state }).catch(() => {});
+      }
+      return { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'RETRY_CURRENT_STEP') {
+    return runMessageAsync(async () => {
+      const tabs = await chrome.tabs.query({});
+      const portalTabs = tabs.filter((t) => t.id && isPortalUrl(t.url));
+      const targetTab = portalTabs.find((t) => t.active) || portalTabs[0];
+      if (!targetTab?.id) return { ok: false, error: 'No open IVAC tab found' };
+      const res = await sendToTabWithAutoInject(targetTab.id, {
+        type: 'EXT_RETRY_CURRENT_STEP',
+        stepKey: msg.stepKey || '',
+      });
+      return res && typeof res === 'object' ? res : { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'START_SELECTOR_PICKER') {
+    return runMessageAsync(async () => {
+      const stepKey = String(msg.stepKey || '').trim();
+      if (!stepKey) return { ok: false, error: 'Missing stepKey' };
+      const tabs = await chrome.tabs.query({});
+      const portalTabs = tabs.filter((t) => t.id && isPortalUrl(t.url));
+      const targetTab = portalTabs.find((t) => t.active) || portalTabs[0];
+      if (!targetTab?.id) return { ok: false, error: 'No open IVAC tab found' };
+      try {
+        await chrome.tabs.update(targetTab.id, { active: true });
+        if (typeof targetTab.windowId === 'number') {
+          await chrome.windows.update(targetTab.windowId, { focused: true }).catch(() => {});
+        }
+      } catch (_e) {}
+      const res = await sendToTabWithAutoInject(targetTab.id, {
+        type: 'EXT_START_SELECTOR_PICKER',
+        stepKey,
+      });
+      return res && typeof res === 'object' ? res : { ok: true };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'SAVE_CUSTOM_SELECTOR') {
+    return runMessageAsync(async () => {
+      const stepKey = String(msg.stepKey || '').trim();
+      const selector = String(msg.selector || '').trim();
+      if (!stepKey || !selector) return { ok: false, error: 'Invalid selector' };
+      const st = await chrome.storage.local.get(['customSelectorMap']);
+      const map = st.customSelectorMap && typeof st.customSelectorMap === 'object' ? { ...st.customSelectorMap } : {};
+      map[stepKey] = selector;
+      await chrome.storage.local.set({ customSelectorMap: map }).catch(() => {});
+      const tabs = await chrome.tabs.query({});
+      await Promise.all(
+        tabs
+          .filter((t) => t.id && isPortalUrl(t.url))
+          .map((t) => sendToTabWithAutoInject(t.id, { type: 'EXT_CUSTOM_SELECTORS_UPDATED', selectors: map }).catch(() => {}))
+      );
+      await appendBgLog(\`Mapped custom button selector for step "\${stepKey}": \${selector}\`);
+      return { ok: true, selectors: map };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'RESET_CUSTOM_SELECTOR') {
+    return runMessageAsync(async () => {
+      const stepKey = String(msg.stepKey || '').trim();
+      const st = await chrome.storage.local.get(['customSelectorMap']);
+      const map = st.customSelectorMap && typeof st.customSelectorMap === 'object' ? { ...st.customSelectorMap } : {};
+      if (stepKey) {
+        delete map[stepKey];
+      } else {
+        Object.keys(map).forEach((k) => delete map[k]);
+      }
+      await chrome.storage.local.set({ customSelectorMap: map }).catch(() => {});
+      const tabs = await chrome.tabs.query({});
+      await Promise.all(
+        tabs
+          .filter((t) => t.id && isPortalUrl(t.url))
+          .map((t) => sendToTabWithAutoInject(t.id, { type: 'EXT_CUSTOM_SELECTORS_UPDATED', selectors: map }).catch(() => {}))
+      );
+      return { ok: true, selectors: map };
+    }, sendResponse);
+  }
+
   safeReply(sendResponse, { ok: false, error: 'Unknown action' });
   return false;
 });
@@ -6870,7 +6989,7 @@ syncLiveAutomationRules().catch(() => {});
 }
 
 export function getExtensionContentJs(): string {
-  return `// Slot Master Pro 3.26.8 Live Auto-Fill, Auto-Login, Auto-OTP & Multi-Step Content Script
+  return `// ${EXT_BRAND} Live Auto-Fill, Auto-Login, Auto-OTP & Multi-Step Content Script
 // Works on appointment.ivacbd.com/signin, payment.ivacbd.com, indianvisa-bangladesh.nic.in & BD Payment Gateways
 (function () {
   if (window.__SLOT_MASTER_PRO_LOADED__) {
@@ -6972,7 +7091,12 @@ export function getExtensionContentJs(): string {
   let lastCaptchaNoticeAt = 0;
   let lastHudHint = 'Initializing...';
   let checkTimer = null;
+  let checkLoopActive = false;
+  let checkCycleInFlight = false;
+  let visibilityLoopBound = false;
   let autoFlowTimer = null;
+  let autoFlowActive = false;
+  let autoFlowInFlight = false;
   let otpTimerWatcher = null;
   let mutationDebounceTimer = null;
   let lastOtpTimerSig = '';
@@ -7011,6 +7135,191 @@ export function getExtensionContentJs(): string {
   let notifiedPayLinks = new Set();
   let capturedPaymentSlipKeys = new Set();
   let slipButtonClickedAt = 0;
+  let customSelectorMap = {};
+  let pickerCleanup = null;
+  let lastStepDebugSig = '';
+  let lastStepDebugAt = 0;
+  let stepRetryCounts = {};
+  let stepStuckNotified = {};
+
+  function reportStepDebug(stepKey, status, hintEn, hintBn, retryCount) {
+    try {
+      const count = typeof retryCount === 'number' ? retryCount : Number(stepRetryCounts[stepKey] || 0);
+      const sig = \`\${stepKey}|\${status}|\${count}|\${hintEn || ''}\`;
+      const now = Date.now();
+      if (sig === lastStepDebugSig && now - lastStepDebugAt < 1800) return;
+      lastStepDebugSig = sig;
+      lastStepDebugAt = now;
+      if (status === 'stuck' && !stepStuckNotified[stepKey]) {
+        stepStuckNotified[stepKey] = true;
+        try {
+          if (typeof playUrgentCaptchaBeep === 'function') playUrgentCaptchaBeep();
+        } catch (_b) {}
+      } else if (status === 'ok' || status === 'idle') {
+        delete stepStuckNotified[stepKey];
+      }
+      safeSendMessage({
+        type: 'REPORT_STEP_DEBUG',
+        state: {
+          stepKey,
+          status,
+          hintEn: String(hintEn || ''),
+          hintBn: String(hintBn || hintEn || ''),
+          retryCount: count,
+          url: location.href,
+          updatedAt: now,
+        },
+      });
+    } catch (_e) {}
+  }
+
+  function tryClickCustomMappedSelector(stepKey, labelHint) {
+    try {
+      const sel = customSelectorMap && customSelectorMap[stepKey];
+      if (!sel || typeof sel !== 'string') return false;
+      const el = document.querySelector(sel);
+      if (!el || !isVisible(el) || el.disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
+      if (el.closest?.('#slot-master-pro-hud') || el.closest?.('#slot-master-pro-login-bar') || el.closest?.('#smp-selector-picker-banner')) return false;
+      triggerMainWorldClick(el, { forceReact: true });
+      stepRetryCounts[stepKey] = 0;
+      delete stepStuckNotified[stepKey];
+      flashHud('MAPPED CLICK');
+      setHudHint(\`Clicked mapped "\${labelHint || stepKey}" button\`);
+      reportStepDebug(stepKey, 'ok', \`Clicked mapped \${labelHint || stepKey} button.\`, \`ম্যাপ করা \${labelHint || stepKey} বাটনে ক্লিক করা হয়েছে।\`, 0);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function buildResilientSelector(el) {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id && /^[A-Za-z][A-Za-z0-9_-]*$/.test(el.id)) {
+      return '#' + el.id;
+    }
+    const testId = el.getAttribute?.('data-testid') || el.getAttribute?.('data-test');
+    if (testId) return \`[data-testid="\${testId.replace(/"/g, '\\\\"')}"]\`;
+    const nameAttr = el.getAttribute?.('name');
+    const tag = String(el.tagName || 'div').toLowerCase();
+    if (nameAttr && /^[A-Za-z0-9_.:-]+$/.test(nameAttr)) {
+      return \`\${tag}[name="\${nameAttr}"]\`;
+    }
+    const aria = el.getAttribute?.('aria-label');
+    if (aria && aria.length <= 48) {
+      const cand = \`\${tag}[aria-label="\${aria.replace(/"/g, '\\\\"')}"]\`;
+      try {
+        if (document.querySelectorAll(cand).length === 1) return cand;
+      } catch (_e) {}
+    }
+    const parts = [];
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 5 && cur !== document.body && cur !== document.documentElement) {
+      const cTag = String(cur.tagName || 'div').toLowerCase();
+      if (cur.id && /^[A-Za-z][A-Za-z0-9_-]*$/.test(cur.id)) {
+        parts.unshift('#' + cur.id);
+        break;
+      }
+      let seg = cTag;
+      const parent = cur.parentElement;
+      if (parent) {
+        const sameTag = Array.from(parent.children).filter((ch) => ch.tagName === cur.tagName);
+        if (sameTag.length > 1) {
+          seg += \`:nth-of-type(\${sameTag.indexOf(cur) + 1})\`;
+        }
+      }
+      parts.unshift(seg);
+      cur = parent;
+      depth += 1;
+    }
+    return parts.join(' > ');
+  }
+
+  function startSelectorPicker(stepKey) {
+    try {
+      if (typeof pickerCleanup === 'function') {
+        pickerCleanup();
+        pickerCleanup = null;
+      }
+      let hoveredEl = null;
+      let prevOutline = '';
+
+      const banner = document.createElement('div');
+      banner.id = 'smp-selector-picker-banner';
+      banner.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#0f172a;color:#ecfdf5;border:2px solid #10b981;border-radius:12px;padding:10px 16px;font:600 13px/1.3 system-ui,-apple-system,sans-serif;box-shadow:0 12px 32px rgba(0,0,0,0.45);display:flex;align-items:center;gap:12px;';
+      const textSpan = document.createElement('span');
+      textSpan.textContent = uiLang === 'en'
+        ? \`Click the target button for "\${stepKey}" (Esc to cancel)\`
+        : \`"\${stepKey}" ধাপের বাটনটিতে ক্লিক করুন (বাতিল করতে Esc)\`;
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.textContent = uiLang === 'en' ? 'Cancel' : 'বাতিল';
+      cancelBtn.style.cssText = 'background:#334155;color:#fff;border:0;border-radius:8px;padding:4px 10px;font-size:12px;font-weight:700;cursor:pointer;';
+      banner.appendChild(textSpan);
+      banner.appendChild(cancelBtn);
+      document.documentElement.appendChild(banner);
+
+      const clearHover = () => {
+        if (hoveredEl && hoveredEl.style) {
+          hoveredEl.style.outline = prevOutline;
+        }
+        hoveredEl = null;
+      };
+
+      const onMove = (ev) => {
+        const target = ev.target;
+        if (!target || target.closest?.('#smp-selector-picker-banner') || target.closest?.('#slot-master-pro-hud')) return;
+        if (target !== hoveredEl) {
+          clearHover();
+          hoveredEl = target;
+          prevOutline = target.style?.outline || '';
+          if (target.style) target.style.outline = '3px solid #10b981';
+        }
+      };
+
+      const onKey = (ev) => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          cleanup();
+        }
+      };
+
+      const onClick = (ev) => {
+        const target = ev.target;
+        if (!target) return;
+        if (target.closest?.('#smp-selector-picker-banner')) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
+        const clickable = target.closest?.('button, a, input, [role="button"], [role="tab"]') || target;
+        const selector = buildResilientSelector(clickable);
+        cleanup();
+        if (selector) {
+          customSelectorMap = { ...(customSelectorMap || {}), [stepKey]: selector };
+          safeSendMessage({ type: 'SAVE_CUSTOM_SELECTOR', stepKey, selector });
+          flashHud('MAPPED!');
+          setHudHint(\`Mapped "\${stepKey}" button!\`);
+          reportStepDebug(stepKey, 'ok', 'Custom button mapped — retrying step.', 'কাস্টম বাটন ম্যাপ হয়েছে — আবার চেষ্টা হচ্ছে।', 0);
+          setTimeout(() => runAutoAssistPass(true).catch(() => {}), 220);
+        }
+      };
+
+      const cleanup = () => {
+        clearHover();
+        document.removeEventListener('mousemove', onMove, true);
+        document.removeEventListener('click', onClick, true);
+        document.removeEventListener('keydown', onKey, true);
+        banner.remove();
+        pickerCleanup = null;
+      };
+
+      cancelBtn.addEventListener('click', cleanup);
+      document.addEventListener('mousemove', onMove, true);
+      document.addEventListener('click', onClick, true);
+      document.addEventListener('keydown', onKey, true);
+      pickerCleanup = cleanup;
+    } catch (_e) {}
+  }
 
   function isContextValid() {
     if (!contextAlive) return false;
@@ -7031,8 +7340,9 @@ export function getExtensionContentJs(): string {
   function teardownDeadContext() {
     contextAlive = false;
     stopLoop();
+    autoFlowActive = false;
     if (autoFlowTimer) {
-      clearInterval(autoFlowTimer);
+      clearTimeout(autoFlowTimer);
       autoFlowTimer = null;
     }
     if (otpTimerWatcher) {
@@ -9206,15 +9516,50 @@ export function getExtensionContentJs(): string {
     );
   }
 
-  function isPdfItemConfirmedOnPage(pdfItem, pageTextLower) {
+  function normalizeUploadMatchToken(s) {
+    return String(s || '')
+      .toLowerCase()
+      .replace(/\\.pdf$/i, '')
+      .replace(/[\\s_\\-.]+/g, '')
+      .trim();
+  }
+
+  function isPdfItemConfirmedOnPage(pdfItem, pageTextLower, allPdfItems) {
     if (!pdfItem) return false;
     const bgdr = String(pdfItem.bgdrNo || '').trim().toLowerCase();
-    if (bgdr && bgdr.length >= 6 && pageTextLower.includes(bgdr)) return true;
+    // Guard against legacy synced bundles where secondary slots inherited slot 0's BGDR:
+    // only trust a BGDR match if that BGDR is unique among the profile's PDF items.
+    const isUniqueBgdr = (() => {
+      if (!bgdr || bgdr.length < 6) return false;
+      if (!Array.isArray(allPdfItems) || allPdfItems.length <= 1) return true;
+      let count = 0;
+      for (const other of allPdfItems) {
+        if (String(other?.bgdrNo || '').trim().toLowerCase() === bgdr) count += 1;
+      }
+      return count === 1;
+    })();
+    if (isUniqueBgdr && pageTextLower.includes(bgdr)) return true;
+
     const fn = String(pdfItem.fileName || '').trim().toLowerCase();
-    if (fn && fn.length > 5) {
-      if (pageTextLower.includes(fn)) return true;
+    if (fn) {
+      if (fn.length >= 8 && pageTextLower.includes(fn)) return true;
       const base = fn.replace(/\\.pdf$/i, '');
       if (base.length >= 8 && pageTextLower.includes(base)) return true;
+      // Handle normalized spacing/dash/underscore differences on live IVAC cards
+      const normBase = normalizeUploadMatchToken(fn);
+      if (normBase.length >= 8) {
+        const normPage = pageTextLower.replace(/[\\s_\\-.]+/g, '');
+        if (normPage.includes(normBase)) return true;
+      }
+      // Handle short filenames (e.g. "p1.pdf", "doc.pdf") via word-boundary exact filename match
+      if (fn.length >= 4 && fn.length < 8) {
+        const escaped = fn.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
+        try {
+          if (new RegExp(\`(?:^|[\\\\s/\\\\\\\\:,(\\\\[])\` + escaped + \`(?=$|[\\\\s,.)\\\\]])\`, 'i').test(pageTextLower)) {
+            return true;
+          }
+        } catch (_e) {}
+      }
     }
     return false;
   }
@@ -9258,21 +9603,36 @@ export function getExtensionContentJs(): string {
     let checked = 0;
     const nativeBoxes = Array.from(scope.querySelectorAll('input[type="checkbox"]'));
     for (const cb of nativeBoxes) {
-      if (cb.checked || cb.disabled || cb.closest?.('#slot-master-pro-hud')) continue;
-      if (!isVisible(cb)) continue;
+      if (cb.checked || cb.disabled || cb.closest?.('#slot-master-pro-hud') || cb.closest?.('#slot-master-pro-login-bar')) continue;
+      // Support Shadcn/Radix/Tailwind sr-only or opacity-0 checkboxes wrapped inside a visible <label>
+      const enclosingLabel = cb.id
+        ? scope.querySelector(\`label[for="\${CSS.escape ? CSS.escape(cb.id) : cb.id}"]\`) || cb.closest?.('label')
+        : cb.closest?.('label');
+      const cbVisible = isVisible(cb);
+      const labelVisible = Boolean(enclosingLabel && isVisible(enclosingLabel));
+      if (!cbVisible && !labelVisible) continue;
       try {
-        smartClickElement(cb);
-        if (!cb.checked) cb.click();
-        cb.dispatchEvent(new Event('change', { bubbles: true }));
+        const clickTarget = cbVisible ? cb : enclosingLabel;
+        smartClickElement(clickTarget);
+        if (!cb.checked) {
+          cb.click();
+        }
+        if (!cb.checked) {
+          cb.checked = true;
+          cb.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          cb.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+        } else {
+          cb.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+        }
         checked += 1;
       } catch (_e) {}
     }
     const ariaBoxes = Array.from(scope.querySelectorAll('[role="checkbox"][aria-checked="false"]'));
     for (const cb of ariaBoxes) {
-      if (cb.getAttribute('aria-disabled') === 'true' || cb.closest?.('#slot-master-pro-hud')) continue;
+      if (cb.getAttribute('aria-disabled') === 'true' || cb.closest?.('#slot-master-pro-hud') || cb.closest?.('#slot-master-pro-login-bar')) continue;
       if (!isVisible(cb)) continue;
       try {
-        smartClickElement(cb);
+        triggerMainWorldClick(cb, { forceReact: true });
         checked += 1;
       } catch (_e) {}
     }
@@ -9290,7 +9650,7 @@ export function getExtensionContentJs(): string {
       return false;
     }
     const t = normalizeModalBtnText(el);
-    if (!t || t.length > 52) return false;
+    if (!t || t.length > 64) return false;
     // Never click cancel/close/back/download/delete/remove or raw file picker buttons
     if (
       t.includes('cancel') ||
@@ -9317,14 +9677,17 @@ export function getExtensionContentJs(): string {
       t === 'confirm' ||
       t === 'confirm now' ||
       t === 'confirm to continue' ||
+      t === 'i confirm to continue' ||
       t === 'confirm & continue' ||
       t === 'confirm and continue' ||
       t === 'confirm & proceed' ||
       t === 'confirm and proceed' ||
       t === 'confirm & upload' ||
       t === 'confirm and upload' ||
+      t === 'confirm to upload' ||
       t === 'proceed to upload' ||
       t === 'continue to upload' ||
+      t === 'continue to webfile' ||
       t === 'save and continue' ||
       t === 'save & continue' ||
       t === 'save and next' ||
@@ -9334,24 +9697,38 @@ export function getExtensionContentJs(): string {
       t === 'i confirm' ||
       t === 'i agree' ||
       t === 'agree & continue' ||
+      t === 'agree and continue' ||
       t === 'accept & continue' ||
+      t === 'accept and continue' ||
       t === 'continue' ||
       t === 'proceed' ||
       t === 'next' ||
       t === 'ok' ||
       t === 'okay' ||
       t === 'কনফার্ম' ||
-      t === 'নিশ্চিত করুন'
+      t === 'নিশ্চিত করুন' ||
+      t.includes('confirm to continue') ||
+      t.includes('confirm & continue') ||
+      t.includes('confirm and continue') ||
+      t.includes('confirm to upload') ||
+      t.includes('proceed to upload')
     ) {
       return true;
     }
-    return /^(?:confirm|proceed|continue|save\\s+(?:and|&)\\s+continue|কনফার্ম|নিশ্চিত)\\b/.test(t) && t.length <= 36;
+    return /^(?:confirm|i\\s+confirm|proceed|continue|save\\s+(?:and|&)\\s+continue|কনফার্ম|নিশ্চিত)\\b/.test(t) && t.length <= 44;
   }
 
-  function handleIvacConfirmContinueModal() {
-    if (!isIvacSite || !isTopFrame || !appEnabled) return false;
-    if (!(autoAdvanceSteps || autoFillOnLoad || currentState === 'running')) return false;
-    if (Date.now() - lastConfirmModalAt < 350) return false;
+  function handleIvacConfirmContinueModal(forceManualConfirm) {
+    if (!isIvacSite || !isTopFrame) return false;
+    if (!forceManualConfirm && !appEnabled) return false;
+    if (!forceManualConfirm && !(autoAdvanceSteps || autoFillOnLoad || currentState === 'running')) return false;
+    if (!forceManualConfirm && Date.now() - lastConfirmModalAt < 350) return false;
+    if (tryClickCustomMappedSelector('confirm_modal', 'Confirm')) {
+      lastConfirmModalAt = Date.now();
+      lastAdvanceAt = Date.now();
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 350);
+      return true;
+    }
 
     const matchModalText = (txt) =>
       txt.includes('confirm to continue') ||
@@ -9384,18 +9761,52 @@ export function getExtensionContentJs(): string {
       return tt.includes('confirm to continue') || tt.includes('confirm & continue') || tt.includes('confirm and continue');
     });
     const hasDirectConfirmContinueBtn = queryAllDeep(
-      'button, [role="button"], input[type="submit"], input[type="button"], a'
+      'button, [role="button"], [role="tab"], input[type="submit"], input[type="button"], a'
     ).some((b) => {
       if (!isConfirmModalActionButton(b)) return false;
       const tt = normalizeModalBtnText(b);
       return (
-        tt === 'confirm to continue' ||
-        tt === 'confirm & continue' ||
-        tt === 'confirm and continue' ||
-        tt === 'proceed to upload' ||
-        tt === 'continue to upload'
+        tt.includes('confirm to continue') ||
+        tt.includes('confirm & continue') ||
+        tt.includes('confirm and continue') ||
+        tt.includes('i confirm to continue') ||
+        tt.includes('confirm & proceed') ||
+        tt.includes('confirm and proceed') ||
+        tt.includes('proceed to upload') ||
+        tt.includes('continue to upload') ||
+        tt.includes('confirm to upload')
       );
     });
+    // If a "Confirm to continue" button is present on screen but currently DISABLED,
+    // auto-check any unchecked consent checkbox inside its enclosing card/form/modal first!
+    const disabledConfirmContinueBtn = queryAllDeep(
+      'button[disabled], button[aria-disabled="true"], [role="button"][aria-disabled="true"], input[type="submit"][disabled]'
+    ).find((b) => {
+      if (b.closest?.('#slot-master-pro-hud') || b.closest?.('#slot-master-pro-login-bar')) return false;
+      const tt = normalizeModalBtnText(b);
+      return (
+        tt.includes('confirm to continue') ||
+        tt.includes('confirm & continue') ||
+        tt.includes('confirm and continue') ||
+        tt.includes('proceed to upload') ||
+        tt.includes('continue to upload') ||
+        tt.includes('confirm to upload')
+      );
+    });
+    if (disabledConfirmContinueBtn) {
+      const scope =
+        disabledConfirmContinueBtn.closest?.('[role="dialog"], [aria-modal="true"], [role="tabpanel"], form, section, main') ||
+        document;
+      const checkedCount =
+        checkUncheckedConsentBoxesInside(scope) ||
+        (scope !== document ? checkUncheckedConsentBoxesInside(document) : 0);
+      if (checkedCount > 0) {
+        lastConfirmModalAt = Date.now();
+        setHudHint('Checked confirmation box — clicking Confirm to continue...');
+        setTimeout(() => runAutoAssistPass(true).catch(() => {}), 180);
+        return true;
+      }
+    }
     if (!matchModalText(bodyTextLower) && !hasConfirmTab && !hasDirectConfirmContinueBtn) return false;
 
     const clickableSelector =
@@ -9407,14 +9818,14 @@ export function getExtensionContentJs(): string {
       const bg = String(st.backgroundColor || '');
       const hasVividBg = bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'rgb(255, 255, 255)';
       return (
-        (t === 'confirm to continue' || t === 'confirm & continue' || t === 'confirm and continue'
+        (t === 'confirm to continue' || t === 'confirm & continue' || t === 'confirm and continue' || t.includes('confirm to continue')
           ? 30
           : t === 'confirm'
           ? 24
-          : t === 'proceed to upload' || t === 'continue to upload'
+          : t.includes('proceed to upload') || t.includes('continue to upload') || t.includes('confirm to upload')
           ? 26
-          : t.startsWith('confirm')
-          ? 16
+          : t.startsWith('confirm') || t.includes('confirm & proceed') || t.includes('confirm and proceed')
+          ? 18
           : 6) +
         (btn.tagName === 'BUTTON' ? 10 : btn.getAttribute?.('role') === 'tab' ? 8 : 0) +
         (hasVividBg ? 6 : 0)
@@ -9460,7 +9871,7 @@ export function getExtensionContentJs(): string {
     for (const el of containers) {
       if (!isVisible(el) || el.closest?.('#slot-master-pro-hud') || el.closest?.('#slot-master-pro-login-bar')) continue;
       const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-      if (!txt || txt.length > 1800 || !matchModalText(txt)) continue;
+      if (!txt || txt.length > 5000 || !matchModalText(txt)) continue;
       // Check any unchecked checkbox inside this modal FIRST (often enables the Confirm button!)
       if (checkUncheckedConsentBoxesInside(el) > 0) {
         lastConfirmModalAt = Date.now();
@@ -9524,11 +9935,12 @@ export function getExtensionContentJs(): string {
     const chosenLabel = normalizeModalBtnText(targetBtn);
     const isExplicitPreUploadConfirm =
       targetInsideModal ||
-      chosenLabel === 'confirm to continue' ||
-      chosenLabel === 'confirm & continue' ||
-      chosenLabel === 'confirm and continue' ||
-      chosenLabel === 'proceed to upload' ||
-      chosenLabel === 'continue to upload' ||
+      chosenLabel.includes('confirm to continue') ||
+      chosenLabel.includes('confirm & continue') ||
+      chosenLabel.includes('confirm and continue') ||
+      chosenLabel.includes('proceed to upload') ||
+      chosenLabel.includes('continue to upload') ||
+      chosenLabel.includes('confirm to upload') ||
       bodyTextLower.includes('proceed to uploading your web') ||
       bodyTextLower.includes('proceed to upload');
 
@@ -9584,6 +9996,12 @@ export function getExtensionContentJs(): string {
     if (isSignInScreen() || hasEmptyOtpField() || hasUnsolvedCaptcha()) return false;
     if (Date.now() - lastConfirmDetailsClickAt < 1100) return false;
     if (!isConfirmDetailsScreenPresent()) return false;
+    if (tryClickCustomMappedSelector('confirm_details_save', 'Save & Continue')) {
+      lastConfirmDetailsClickAt = Date.now();
+      lastAdvanceAt = Date.now();
+      setTimeout(() => runAutoAssistPass(true).catch(() => {}), 350);
+      return true;
+    }
 
     // 1. Auto-check any unchecked confirmation checkboxes on the "Please confirm your details" tab first
     const activePanel =
@@ -9802,9 +10220,9 @@ export function getExtensionContentJs(): string {
       if (!isVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
       if (el.closest?.('#slot-master-pro-hud') || el.closest?.('#slot-master-pro-login-bar')) return false;
       const t = normalizeModalBtnText(el);
-      if (!t || t.length > 48) return false;
+      if (!t || t.length > 52) return false;
       if (/cancel|remove|delete|close|back|download|print/.test(t)) return false;
-      return /(?:add\\s+(?:another|more|member|family|applicant|web\\s*file|pdf)|upload\\s+(?:another|more|additional)|\\+\\s*add)/.test(t);
+      return /(?:add\\s+(?:another|more|new|member|family|co-?applicant|applicant|file|document|web\\s*file|pdf)|upload\\s+(?:another|more|additional|next)|next\\s+applicant|\\+\\s*(?:add|member|applicant|web\\s*file|file))/.test(t);
     });
     return btns[0] || null;
   }
@@ -9878,7 +10296,7 @@ export function getExtensionContentJs(): string {
 
     const pid = String(profile.id || 'default');
     const pathKey = String(location.pathname || '/');
-    const confirmedItems = pdfItems.filter((item) => isPdfItemConfirmedOnPage(item, pageTextLower));
+    const confirmedItems = pdfItems.filter((item) => isPdfItemConfirmedOnPage(item, pageTextLower, pdfItems));
     const confirmedCount = Math.max(
       confirmedItems.length,
       applicantCount !== null ? applicantCount : 0
@@ -9894,7 +10312,7 @@ export function getExtensionContentJs(): string {
     }
 
     // Build exact list of missing PDFs still NOT confirmed uploaded on the page
-    let missingItems = pdfItems.filter((item) => !isPdfItemConfirmedOnPage(item, pageTextLower));
+    let missingItems = pdfItems.filter((item) => !isPdfItemConfirmedOnPage(item, pageTextLower, pdfItems));
     if (missingItems.length === 0 && applicantCount !== null && applicantCount < pdfItems.length) {
       // Fallback if page hides filenames/BGDRs: slice starting after applicantCount
       missingItems = pdfItems.slice(Math.max(0, applicantCount));
@@ -9909,14 +10327,15 @@ export function getExtensionContentJs(): string {
       missingItems = [...pdfItems];
     }
 
-    // If fewer file inputs exist than remaining missing PDFs, try clicking "+ Add Applicant / Family Member" button first
+    // If fewer dedicated file inputs exist than total PDFs, click "+ Add Applicant / Family Member"
+    // so the live portal opens the next upload slot for PDF #2, #3, #4.
     if (
       missingItems.length > 0 &&
       pool.length > 0 &&
       !pool[0].multiple &&
       confirmedCount > 0 &&
-      pool.length <= 1 &&
-      Date.now() - lastAddMemberClickAt > 2200
+      pool.length < pdfItems.length &&
+      Date.now() - lastAddMemberClickAt > 2000
     ) {
       const addBtn = findAddApplicantSlotButton();
       if (addBtn) {
@@ -9986,30 +10405,57 @@ export function getExtensionContentJs(): string {
     };
 
     if (pool.length === 1 && pool[0].multiple && missingItems.length > 0) {
-      // Multi-file input: upload ALL missing PDFs in one batch (or retry batch if still short)
+      // Multi-file input: try sending all missing PDFs once; if a subsequent retry is needed because
+      // the live server only processed e.target.files[0], switch cleanly to one-by-one sequential upload!
       const batchKey = \`\${pathKey}|\${pid}|multi|\${missingItems.map((p) => p.fileId || p.fileName).join(',')}\`;
-      const prevSt = pdfUploadItemStates.get(batchKey) || { attempts: 0, lastAt: 0 };
-      if (forceManual || prevSt.attempts === 0 || (now - prevSt.lastAt >= retryWaitMs && prevSt.attempts < 15)) {
+      const prevBatchSt = pdfUploadItemStates.get(batchKey) || { attempts: 0, lastAt: 0 };
+      let latestMultiAt = prevBatchSt.lastAt || 0;
+      let multiTriedBefore = prevBatchSt.attempts > 0;
+      for (const [k, st] of pdfUploadItemStates.entries()) {
+        if (k.startsWith(\`\${pathKey}|\${pid}|multi|\`)) {
+          multiTriedBefore = true;
+          if (st && st.lastAt > latestMultiAt) latestMultiAt = st.lastAt;
+        }
+      }
+      if (multiTriedBefore && !forceManual) {
+        if (now - latestMultiAt >= retryWaitMs) {
+          const nextItem = missingItems[0];
+          if (await uploadOneItem(nextItem, 0)) attached += 1;
+        }
+      } else if (forceManual || prevBatchSt.attempts === 0) {
         try {
           const specs = missingItems.map((item) => ({ fileName: item.fileName, base64: item.base64 }));
-          const mainRes = await attachFilesViaMainWorld(pool[0], specs, false, prevSt.attempts >= 1);
+          const mainRes = await attachFilesViaMainWorld(pool[0], specs, false, prevBatchSt.attempts >= 1);
           if (!mainRes || !mainRes.ok) {
             const files = missingItems.map((item) => base64ToPdfFile(item.fileName, item.base64));
             assignFilesToInput(pool[0], files);
           }
-          pdfUploadItemStates.set(batchKey, { attempts: prevSt.attempts + 1, lastAt: Date.now() });
+          pdfUploadItemStates.set(batchKey, { attempts: prevBatchSt.attempts + 1, lastAt: Date.now() });
           attached = specs.length;
-          if (prevSt.attempts > 0) {
-            retriedAny = true;
-            webfileRetryCount += 1;
-          }
         } catch (_e) {}
       }
     } else if (pool.length >= pdfItems.length && missingItems.length > 0) {
-      // Dedicated input slot per PDF: upload EVERY missing PDF into its own slot!
-      for (const item of missingItems) {
-        const idx = Math.max(0, pdfItems.indexOf(item));
-        if (await uploadOneItem(item, idx)) attached += 1;
+      // Dedicated input slot per PDF: upload ONE missing PDF per pass sequentially so React/Next.js
+      // upload handlers never race, abort, or overwrite PDF #2/#3/#4 during simultaneous onChange calls!
+      const nextItem = missingItems[0];
+      const idx = Math.max(0, pdfItems.indexOf(nextItem));
+      if (await uploadOneItem(nextItem, idx)) {
+        attached += 1;
+      } else {
+        // Only skip ahead if the first missing item has exhausted max retries — never jump over
+        // an item that is still processing inside its active cooldown window.
+        const firstKey = \`\${pathKey}|\${pid}|\${nextItem.fileId || nextItem.slotIndex || 0}|\${nextItem.fileName || 'pdf'}\`;
+        const firstSt = pdfUploadItemStates.get(firstKey) || { attempts: 0, lastAt: 0 };
+        if (firstSt.attempts >= 15) {
+          for (let m = 1; m < missingItems.length; m += 1) {
+            const altItem = missingItems[m];
+            const altIdx = Math.max(0, pdfItems.indexOf(altItem));
+            if (await uploadOneItem(altItem, altIdx)) {
+              attached += 1;
+              break;
+            }
+          }
+        }
       }
     } else if (missingItems.length > 0) {
       // Single non-multiple input or fewer inputs than PDFs: strictly upload the NEXT missing PDF one-by-one until ALL are confirmed!
@@ -11837,8 +12283,28 @@ export function getExtensionContentJs(): string {
     if (hasUnsolvedCaptcha()) return false;
     // Always handle any open Date Confirmation modal first
     if (handleDatePageConfirmModal(profile)) return true;
+    if (tryClickCustomMappedSelector('date_booking', 'Continue Booking')) {
+      lastAdvanceAt = Date.now();
+      activeDateContinueClickedAt = Date.now();
+      activeDateContinueClickCount += 1;
+      return true;
+    }
     const bookingBtn = findBookingActionButton();
-    if (!bookingBtn) return false;
+    if (!bookingBtn) {
+      stepRetryCounts.date_booking = Number(stepRetryCounts.date_booking || 0) + 1;
+      if (stepRetryCounts.date_booking >= 5) {
+        reportStepDebug(
+          'date_booking',
+          'stuck',
+          'Date/Booking button not found — click Map Button or Retry.',
+          'তারিখ/বুকিং বাটন পাওয়া যায়নি — বাটন ম্যাপ বা রিট্রাই করুন।',
+          stepRetryCounts.date_booking
+        );
+      }
+      return false;
+    }
+    stepRetryCounts.date_booking = 0;
+    reportStepDebug('date_booking', 'running', \`Clicking "\${bookingBtn.label}"...\`, \`"\${bookingBtn.label}" ক্লিক হচ্ছে...\`, 0);
     if ((bookingBtn.label.includes('pay') || bookingBtn.label.includes('payment')) && profile && profile.autoJumpToPayment === false) {
       return false;
     }
@@ -14041,13 +14507,27 @@ export function getExtensionContentJs(): string {
       // 2.5 Auto-upload ALL stored Webfile PDF(s) for this account & strictly gate advancing until ALL are confirmed!
       const pdfRes = await autoAttachProfilePdfs(prof, false);
       if (pdfRes.attached > 0) {
+        stepRetryCounts.pdf_upload = 0;
         reportLiveTabStage('pdf_upload');
+        reportStepDebug('pdf_upload', 'ok', \`Attached \${pdfRes.attached} PDF file(s).\`, \`\${pdfRes.attached}টি PDF আপলোড হচ্ছে।\`, 0);
         setTimeout(() => {
           runAutoAssistPass(true).catch(() => {});
         }, 900);
         return;
       }
       if (pdfRes.incomplete) {
+        stepRetryCounts.pdf_upload = Number(stepRetryCounts.pdf_upload || 0) + 1;
+        reportStepDebug(
+          'pdf_upload',
+          stepRetryCounts.pdf_upload >= 5 ? 'stuck' : 'running',
+          stepRetryCounts.pdf_upload >= 5
+            ? 'PDF upload waiting too long — check files or Retry.'
+            : 'Uploading PDF files...',
+          stepRetryCounts.pdf_upload >= 5
+            ? 'PDF আপলোড আটকে আছে — ফাইল চেক বা রিট্রাই করুন।'
+            : 'PDF ফাইল আপলোড হচ্ছে...',
+          stepRetryCounts.pdf_upload
+        );
         setTimeout(() => {
           runAutoAssistPass(true).catch(() => {});
         }, 1100);
@@ -14357,23 +14837,76 @@ export function getExtensionContentJs(): string {
     safeSendMessage({ type: 'REPORT_LIVE_DATE_SERVER_STATUS', status: snap });
   }
 
+  function computeSlotCheckIntervalMs() {
+    const onDatePage = isAppointmentDatePage();
+    const rawMs = (Number(activeProfile?.retryIntervalSec) || (turboMode ? 0.35 : 0.7)) * 1000;
+    const minMs = onDatePage ? (turboMode ? 180 : 280) : (turboMode ? 450 : 750);
+    const maxMs = onDatePage ? 450 : 60000;
+    const visibleMs = Math.max(minMs, Math.min(maxMs, turboMode ? Math.min(rawMs, onDatePage ? 220 : 550) : rawMs));
+    if (document.hidden) {
+      return Math.max(Math.round(visibleMs * 2.5), onDatePage ? 1200 : 2500);
+    }
+    return visibleMs;
+  }
+
+  function scheduleNextCheckCycle() {
+    if (!checkLoopActive || !appEnabled || !isTopFrame || !isIvacSite || !isContextValid()) {
+      stopLoop();
+      return;
+    }
+    if (checkTimer) clearTimeout(checkTimer);
+    const delayMs = computeSlotCheckIntervalMs();
+    checkTimer = setTimeout(() => {
+      if (!checkLoopActive) return;
+      if (checkCycleInFlight) {
+        scheduleNextCheckCycle();
+        return;
+      }
+      checkCycleInFlight = true;
+      runCheckCycle()
+        .catch(() => {})
+        .finally(() => {
+          checkCycleInFlight = false;
+          if (checkLoopActive) scheduleNextCheckCycle();
+        });
+    }, delayMs);
+  }
+
   function startLoop() {
     if (!appEnabled || !isTopFrame || !isIvacSite || !isContextValid()) return;
     stopLoop();
-    const onDatePage = isAppointmentDatePage();
-    const rawMs = (Number(activeProfile?.retryIntervalSec) || (turboMode ? 0.3 : 0.7)) * 1000;
-    const minMs = onDatePage ? (turboMode ? 85 : 135) : (turboMode ? 350 : 650);
-    const maxMs = onDatePage ? 220 : 60000;
-    const intervalMs = Math.max(minMs, Math.min(maxMs, turboMode ? Math.min(rawMs, onDatePage ? 100 : 500) : rawMs));
-    runCheckCycle().catch(() => {});
-    checkTimer = setInterval(() => {
-      runCheckCycle().catch(() => {});
-    }, intervalMs);
+    checkLoopActive = true;
+    if (!visibilityLoopBound) {
+      visibilityLoopBound = true;
+      document.addEventListener('visibilitychange', () => {
+        if (!checkLoopActive || document.hidden || checkCycleInFlight) return;
+        if (checkTimer) clearTimeout(checkTimer);
+        checkCycleInFlight = true;
+        runCheckCycle()
+          .catch(() => {})
+          .finally(() => {
+            checkCycleInFlight = false;
+            if (checkLoopActive) scheduleNextCheckCycle();
+          });
+      });
+    }
+    if (!checkCycleInFlight) {
+      checkCycleInFlight = true;
+      runCheckCycle()
+        .catch(() => {})
+        .finally(() => {
+          checkCycleInFlight = false;
+          if (checkLoopActive) scheduleNextCheckCycle();
+        });
+    } else {
+      scheduleNextCheckCycle();
+    }
   }
 
   function stopLoop() {
+    checkLoopActive = false;
     if (checkTimer) {
-      clearInterval(checkTimer);
+      clearTimeout(checkTimer);
       checkTimer = null;
     }
   }
@@ -14690,6 +15223,12 @@ export function getExtensionContentJs(): string {
       const prof = await ensureActiveProfileLoaded();
       if (!prof) {
         flashHud('NO PROFILE');
+        return;
+      }
+      if (handleIvacConfirmContinueModal(true)) {
+        flashHud('CONFIRMED');
+        setHudHint('Confirmed to continue — uploading PDFs sequentially...');
+        setTimeout(() => runAutoAssistPass(true).catch(() => {}), 380);
         return;
       }
       const res = await autoAttachProfilePdfs(prof, true);
@@ -15168,7 +15707,12 @@ export function getExtensionContentJs(): string {
             cachedProfilePdfsMap[msg.activeProfilePdfs.profileId] = msg.activeProfilePdfs;
           }
           attachedPdfKeys.clear();
+          pdfUploadItemStates.clear();
           webfileRetryCount = 0;
+          if (msg.forceConfirmContinue || msg.autoUploadQueue) {
+            lastConfirmModalAt = 0;
+            handleIvacConfirmContinueModal(true);
+          }
           runAutoAssistPass(true).catch(() => {});
           reply({ ok: true });
           return false;
@@ -15186,6 +15730,41 @@ export function getExtensionContentJs(): string {
         if (msg.type === 'EXT_LIVE_RULES_UPDATED' && msg.rules) {
           liveAutomationRules = msg.rules;
           scheduleAutoPass();
+          reply({ ok: true });
+          return false;
+        }
+
+        if (msg.type === 'EXT_CUSTOM_SELECTORS_UPDATED') {
+          customSelectorMap = msg.selectors && typeof msg.selectors === 'object' ? msg.selectors : {};
+          scheduleAutoPass();
+          reply({ ok: true });
+          return false;
+        }
+
+        if (msg.type === 'EXT_START_SELECTOR_PICKER' && msg.stepKey) {
+          startSelectorPicker(String(msg.stepKey));
+          reply({ ok: true });
+          return false;
+        }
+
+        if (msg.type === 'EXT_RETRY_CURRENT_STEP') {
+          const sk = String(msg.stepKey || '');
+          if (sk) {
+            stepRetryCounts[sk] = 0;
+            delete stepStuckNotified[sk];
+          } else {
+            stepRetryCounts = {};
+            stepStuckNotified = {};
+          }
+          lastConfirmModalAt = 0;
+          lastConfirmDetailsClickAt = 0;
+          lastAdvanceAt = 0;
+          lastAdvanceSig = '';
+          lastAdaptiveFallbackAt = 0;
+          lastUnknownModalHealAt = 0;
+          autoSignInAttemptedAt = 0;
+          reportStepDebug(sk || 'confirm_modal', 'running', 'Retrying step now...', 'ধাপটি আবার চেষ্টা করা হচ্ছে...', 0);
+          runAutoAssistPass(true).catch(() => {});
           reply({ ok: true });
           return false;
         }
@@ -15271,10 +15850,14 @@ export function getExtensionContentJs(): string {
       'slotLockClaims',
       'lastReceivedOtp',
       'liveAutomationRules',
+      'customSelectorMap',
       'soundEnabled',
       'soundVolume',
     ]);
     if (!store) return;
+    if (store.customSelectorMap && typeof store.customSelectorMap === 'object') {
+      customSelectorMap = store.customSelectorMap;
+    }
     if (store.uiLang === 'en' || store.uiLang === 'bn') uiLang = store.uiLang;
     appEnabled = store.appEnabled !== false;
     currentState = store.ivacState || 'idle';
@@ -15343,12 +15926,27 @@ export function getExtensionContentJs(): string {
 
     if (appEnabled) {
       setTimeout(() => runAutoAssistPass(true).catch(() => {}), 250);
-      autoFlowTimer = setInterval(() => {
-        if (!contextAlive || !appEnabled || document.hidden) return;
-        if (currentState !== 'running') {
-          runAutoAssistPass(false).catch(() => {});
-        }
-      }, 900);
+      autoFlowActive = true;
+      const scheduleAutoFlow = () => {
+        if (!autoFlowActive || !contextAlive || !appEnabled) return;
+        const delayMs = document.hidden ? 3500 : currentState === 'running' ? 3000 : 1500;
+        if (autoFlowTimer) clearTimeout(autoFlowTimer);
+        autoFlowTimer = setTimeout(() => {
+          if (!autoFlowActive || !contextAlive || !appEnabled) return;
+          if (document.hidden || currentState === 'running' || autoFlowInFlight) {
+            scheduleAutoFlow();
+            return;
+          }
+          autoFlowInFlight = true;
+          runAutoAssistPass(false)
+            .catch(() => {})
+            .finally(() => {
+              autoFlowInFlight = false;
+              scheduleAutoFlow();
+            });
+        }, delayMs);
+      };
+      scheduleAutoFlow();
     }
 
     if (appEnabled && currentState === 'running') {
@@ -15360,14 +15958,14 @@ export function getExtensionContentJs(): string {
 }
 
 export function getExtensionReadmeMd(): string {
-  return `# Slot Master Pro 3.26.8 (Chrome Extension — Manifest V3)
+  return `# ${EXT_BRAND} (Chrome Extension — Manifest V3)
 
 ## Browser Installation
 1. Unzip this archive to a permanent folder on your computer.
 2. Open \`chrome://extensions\` (or \`edge://extensions\`, \`brave://extensions\`).
 3. Turn ON **Developer mode**.
 4. Click **Load unpacked** and select the extracted folder (containing \`manifest.json\`).
-5. Pin **Slot Master Pro 3.26.8** to your toolbar and reload \`payment.ivacbd.com\`.
+5. Pin **${EXT_BRAND}** to your toolbar and reload \`payment.ivacbd.com\`.
 6. Tip: You can open the extension from the toolbar icon, Chrome Side Panel, or Extension Options (full tab).
 
 ## Developer Details
@@ -15398,7 +15996,7 @@ export async function exportAndroidKotlinZip(
     'README.md',
     `# Slot Master OTP Bridge — Android App (Kotlin / Gradle)
 
-Complete Android Studio project built to forward **IVAC** and **Mobile Banking (bKash / Nagad / Rocket / Upay)** OTP codes directly from your Android phone to **Slot Master Pro 3.26.8** (both the Web App and Chrome Extension).
+Complete Android Studio project built to forward **IVAC** and **Mobile Banking (bKash / Nagad / Rocket / Upay)** OTP codes directly from your Android phone to **${EXT_BRAND}** (both the Web App and Chrome Extension).
 
 ## Pre-Configured Settings
 - **Pairing Code:** \`${pairingCode}\`
@@ -15482,7 +16080,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = 1
-        versionName = "3.26.8"
+        versionName = "${EXT_VERSION}"
     }
 
     buildTypes {
@@ -16020,7 +16618,7 @@ class MainActivity : AppCompatActivity() {
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="v3.26.8 · Auto SMS &amp; Payment OTP Forwarder"
+            android:text="v${EXT_VERSION} · Auto SMS &amp; Payment OTP Forwarder"
             android:textColor="@color/emerald"
             android:textSize="12sp" />
 

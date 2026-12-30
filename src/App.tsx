@@ -104,6 +104,17 @@ const SettingsPanel = lazy(() =>
 const DemoServicesPanel = lazy(() =>
   import('./components/DemoServicesPanel').then((m) => ({default: m.DemoServicesPanel}))
 );
+const OtpAnalyticsTab = lazy(() =>
+  import('./components/OtpAnalyticsTab').then((m) => ({default: m.OtpAnalyticsTab}))
+);
+import {
+  appendOtpDeliveryMetric,
+  clearOtpDeliveryMetrics,
+  detectMobileOperator,
+  loadOtpDeliveryMetrics,
+  type MobileOperator,
+  type OtpDeliveryMetric,
+} from './utils/otpAnalytics';
 import {SubscriptionAdminPanel} from './components/SubscriptionAdminPanel';
 import {SubscriptionGate} from './components/SubscriptionGate';
 import {ExtensionQuickUpdaterModal} from './components/ExtensionQuickUpdaterModal';
@@ -152,6 +163,8 @@ import {RETRY_PRESETS} from './components/SmartRetryBar';
 import {
   DEFAULT_AUDIO_CONFIG,
   mergeAudioConfig,
+  playBackgroundProfileOtpSound,
+  playOtpSlowWarningSound,
   playOtpSound,
   playPaymentConfirmedSound,
   playSlotFoundSound,
@@ -732,6 +745,13 @@ export default function App() {
   const [otpRequestedAtByProfile, setOtpRequestedAtByProfile] = useState<Record<string, number>>(
     {}
   );
+  const otpRequestedAtRef = useRef<Record<string, number>>({});
+  useEffect(() => {
+    otpRequestedAtRef.current = otpRequestedAtByProfile;
+  }, [otpRequestedAtByProfile]);
+  const [otpMetrics, setOtpMetrics] = useState<OtpDeliveryMetric[]>(() =>
+    loadOtpDeliveryMetrics()
+  );
   const [simFilter, setSimFilter] = useState<string>(() => {
     try {
       return window.localStorage.getItem('smp_otp_sim_filter') || '';
@@ -781,6 +801,16 @@ export default function App() {
     return [];
   });
   const lastCaptchaAlertIdRef = useRef<string>('');
+  const captchaAutoPausedProfileIdRef = useRef<string | null>(null);
+  const slipRetryTimersRef = useRef<Record<string, number>>({});
+  const otpSlowAlertLastAtRef = useRef<number>(0);
+  const [backgroundOtpBanner, setBackgroundOtpBanner] = useState<{
+    profileId: string;
+    profileLabel: string;
+    otpCode: string;
+    kind: 'login' | 'payment';
+    ts: number;
+  } | null>(null);
   const lastLogoutAlertIdRef = useRef<string>('');
   const lastPayLinkAlertIdRef = useRef<string>('');
   const lastCapturedSlipIdRef = useRef<string>('');
@@ -885,6 +915,8 @@ export default function App() {
   const healTimersRef = useRef<number[]>([]);
   const batchStartTimersRef = useRef<number[]>([]);
   const pdfTimersRef = useRef<Record<string, number[]>>({});
+  const pdfQueueRunTokenRef = useRef<Record<string, number>>({});
+  const batchPdfQueueTokenRef = useRef<number>(0);
 
   useEffect(() => {
     profilesRef.current = profiles;
@@ -1095,12 +1127,17 @@ export default function App() {
     if (profileId) {
       (pdfTimersRef.current[profileId] || []).forEach((id) => window.clearTimeout(id));
       delete pdfTimersRef.current[profileId];
+      pdfQueueRunTokenRef.current[profileId] = (pdfQueueRunTokenRef.current[profileId] || 0) + 1;
       return;
     }
     for (const ids of Object.values(pdfTimersRef.current)) {
       ids.forEach((id) => window.clearTimeout(id));
     }
     pdfTimersRef.current = {};
+    batchPdfQueueTokenRef.current += 1;
+    for (const pid of Object.keys(pdfQueueRunTokenRef.current)) {
+      pdfQueueRunTokenRef.current[pid] = (pdfQueueRunTokenRef.current[pid] || 0) + 1;
+    }
   }, []);
 
   // Clear timers on unmount
@@ -1894,48 +1931,162 @@ export default function App() {
     }
   };
 
-  // PDF Auto-Upload Queue with automatic retry on failure
+  // PDF Auto-Upload Queue — strictly sequential per slot with auto "Confirm to Continue" for multi-webfile profiles
   const runPdfUploadQueue = useCallback(
-    (profileId: string, onlyFailed = false) => {
+    (profileId: string, onlyFailed = false, onComplete?: () => void) => {
       const target = profilesRef.current.find((p) => p.id === profileId);
-      if (!target) return;
-
-      // Hard pre-upload safeguard: block upload when Passport or DOB fails strict verification
-      const idCheck = evaluateStrictPreUploadIdentity(target);
-      if (!idCheck.passed) {
-        const summaryEn = idCheck.blockers.map((m) => m.reasonEn).join(' | ');
-        const summaryBn = idCheck.blockers.map((m) => m.reasonBn).join(' | ');
-        addLog(
-          'error',
-          `Strict Identity Block — Upload halted for ${target.label}: ${summaryEn}`,
-          `কঠোর পরিচয় যাচাই ব্লক — ${target.label}-এর আপলোড বন্ধ রাখা হয়েছে: ${summaryBn}`,
-          target
-        );
+      if (!target) {
+        onComplete?.();
         return;
       }
 
-      const slotsToRun = target.webfiles.filter((slot) =>
-        onlyFailed ? slot.status === 'failed' : Boolean(slot.fileName) || slot.slotIndex < 4
-      );
+      const isDemoProfile = Boolean(target.isDemo || target.id === DEMO_PROFILE_ID);
 
-      if (slotsToRun.length === 0) return;
+      // Hard pre-upload safeguard: block upload when Passport or DOB fails strict verification
+      if (!isDemoProfile) {
+        const idCheck = evaluateStrictPreUploadIdentity(target);
+        if (!idCheck.passed) {
+          const summaryEn = idCheck.blockers.map((m) => m.reasonEn).join(' | ');
+          const summaryBn = idCheck.blockers.map((m) => m.reasonBn).join(' | ');
+          addLog(
+            'error',
+            `Strict Identity Block — Upload halted for ${target.label}: ${summaryEn}`,
+            `কঠোর পরিচয় যাচাই ব্লক — ${target.label}-এর আপলোড বন্ধ রাখা হয়েছে: ${summaryBn}`,
+            target
+          );
+          onComplete?.();
+          return;
+        }
+      }
+
+      const hasRealFile = (slot: ProfileSettings['webfiles'][number]) =>
+        Boolean(slot.fileName || slot.fileId);
+      const realSlots = target.webfiles
+        .filter((slot) =>
+          onlyFailed ? hasRealFile(slot) && slot.status === 'failed' : hasRealFile(slot)
+        )
+        .sort((a, b) => a.slotIndex - b.slotIndex);
+
+      // Only fabricate placeholder slots inside the isolated Demo Sandbox when no real files exist
+      const slotsToRun =
+        realSlots.length > 0
+          ? realSlots
+          : isDemoProfile && !onlyFailed
+          ? [...target.webfiles]
+              .filter((slot) => slot.slotIndex < 4)
+              .sort((a, b) => a.slotIndex - b.slotIndex)
+          : [];
+
+      if (slotsToRun.length === 0) {
+        if (!isDemoProfile) {
+          addLog(
+            'warn',
+            onlyFailed
+              ? `No failed PDFs to retry for ${target.label}.`
+              : `No webfile PDFs attached for ${target.label}. Add PDFs first.`,
+            onlyFailed
+              ? `${target.label}-এ রিট্রাই করার মতো কোনো ব্যর্থ PDF নেই।`
+              : `${target.label}-এ কোনো Webfile PDF যুক্ত নেই। আগে PDF যুক্ত করুন।`,
+            target
+          );
+        }
+        onComplete?.();
+        return;
+      }
+
+      clearPdfTimers(profileId);
+      const runToken = (pdfQueueRunTokenRef.current[profileId] || 0) + 1;
+      pdfQueueRunTokenRef.current[profileId] = runToken;
+      const timers: number[] = [];
+      pdfTimersRef.current[profileId] = timers;
+
+      const isActiveRun = () =>
+        pdfQueueRunTokenRef.current[profileId] === runToken &&
+        profilesRef.current.some((p) => p.id === profileId);
+
+      const scheduleStep = (fn: () => void, ms: number) => {
+        const tid = window.setTimeout(() => {
+          if (!isActiveRun()) return;
+          fn();
+        }, ms);
+        timers.push(tid);
+      };
+
+      const hasMultipleWebfiles = slotsToRun.length > 1;
+
+      // Sync real PDFs & force "Confirm to Continue" + clean retry state on live IVAC tabs
+      if (!isDemoProfile && isChromeExtension()) {
+        void syncExtProfilePdfs(target, profilesRef.current, true, {
+          forceConfirmContinue: true,
+          autoUploadQueue: true,
+        });
+      }
 
       addLog(
         'upload',
-        `Starting PDF upload queue (${slotsToRun.length} slot(s)) for ${target.label}...`,
-        `${target.label} এর জন্য PDF আপলোড কিউ শুরু হচ্ছে...`,
+        hasMultipleWebfiles
+          ? `Starting sequential PDF upload queue (${slotsToRun.length} webfiles) for ${target.label} — auto-triggering "Confirm to Continue"...`
+          : `Starting PDF upload queue (${slotsToRun.length} slot) for ${target.label}...`,
+        hasMultipleWebfiles
+          ? `${target.label}-এর জন্য সিরিয়াল PDF আপলোড কিউ শুরু হচ্ছে (${slotsToRun.length}টি ওয়েবফাইল) — "Confirm to Continue" স্বয়ংক্রিয়ভাবে ট্রিগার হচ্ছে...`
+          : `${target.label} এর জন্য PDF আপলোড কিউ শুরু হচ্ছে...`,
         target
       );
 
-      clearPdfTimers(profileId);
-      const timers: number[] = [];
+      const processSlotAt = (idx: number) => {
+        if (!isActiveRun()) return;
+        const latestProfile = profilesRef.current.find((p) => p.id === profileId);
+        if (!latestProfile) {
+          onComplete?.();
+          return;
+        }
 
-      slotsToRun.forEach((slot, idx) => {
-        const delayBase = idx * 650 + 250;
+        if (idx >= slotsToRun.length) {
+          if (hasMultipleWebfiles) {
+            addLog(
+              'success',
+              `All ${slotsToRun.length}/${slotsToRun.length} webfiles uploaded sequentially for ${latestProfile.label}. Confirmed to continue.`,
+              `${latestProfile.label}-এর সব ${slotsToRun.length}/${slotsToRun.length}টি ওয়েবফাইল সিরিয়ালি আপলোড সম্পন্ন হয়েছে। পরবর্তী ধাপে অগ্রসর হওয়ার জন্য নিশ্চিত করা হয়েছে।`,
+              latestProfile
+            );
+          }
+          delete pdfTimersRef.current[profileId];
+          onComplete?.();
+          return;
+        }
 
-        timers.push(
-          window.setTimeout(() => {
-            if (!profilesRef.current.some((p) => p.id === profileId)) return;
+        const slotDef = slotsToRun[idx];
+        const liveSlot =
+          latestProfile.webfiles.find((w) => w.slotIndex === slotDef.slotIndex) || slotDef;
+
+        // Mark current slot as uploading
+        setProfiles((prev) =>
+          prev.map((p) =>
+            p.id !== profileId
+              ? p
+              : {
+                  ...p,
+                  webfiles: p.webfiles.map((w) =>
+                    w.slotIndex === liveSlot.slotIndex
+                      ? {
+                          ...w,
+                          fileName:
+                            w.fileName ||
+                            (isDemoProfile ? `webfile_${liveSlot.slotIndex + 1}.pdf` : null),
+                          status: 'uploading',
+                          attempts: w.attempts + 1,
+                          lastError: null,
+                        }
+                      : w
+                  ),
+                }
+          )
+        );
+
+        const shouldFailOnce = !onlyFailed && liveSlot.simulateFailOnce && latestProfile.autoPdfRetry;
+
+        if (shouldFailOnce) {
+          scheduleStep(() => {
             setProfiles((prev) =>
               prev.map((p) =>
                 p.id !== profileId
@@ -1943,12 +2094,40 @@ export default function App() {
                   : {
                       ...p,
                       webfiles: p.webfiles.map((w) =>
-                        w.slotIndex === slot.slotIndex
+                        w.slotIndex === liveSlot.slotIndex
                           ? {
                               ...w,
-                              fileName: w.fileName || `webfile_${slot.slotIndex + 1}.pdf`,
-                              status: 'uploading',
-                              attempts: w.attempts + 1,
+                              status: 'retrying',
+                              lastError: 'Server timeout — retrying automatically',
+                              simulateFailOnce: false,
+                            }
+                          : w
+                      ),
+                    }
+              )
+            );
+            addLog(
+              'warn',
+              `PDF #${liveSlot.slotIndex + 1} (${idx + 1}/${slotsToRun.length}) upload failed (timeout). Auto-retrying (2/${latestProfile.maxPdfRetries})...`,
+              `PDF #${liveSlot.slotIndex + 1} (${idx + 1}/${slotsToRun.length}) আপলোড ফেইল হয়েছে। স্বয়ংক্রিয়ভাবে পুনরায় আপলোড হচ্ছে (২/${latestProfile.maxPdfRetries})...`,
+              latestProfile
+            );
+          }, 550);
+
+          scheduleStep(() => {
+            setProfiles((prev) =>
+              prev.map((p) =>
+                p.id !== profileId
+                  ? p
+                  : {
+                      ...p,
+                      webfiles: p.webfiles.map((w) =>
+                        w.slotIndex === liveSlot.slotIndex
+                          ? {
+                              ...w,
+                              status: 'uploaded',
+                              attempts: Math.max(2, w.attempts + 1),
+                              uploadedAt: new Date().toISOString(),
                               lastError: null,
                             }
                           : w
@@ -1956,114 +2135,68 @@ export default function App() {
                     }
               )
             );
-          }, delayBase)
-        );
-
-        const shouldFailOnce = !onlyFailed && slot.simulateFailOnce && target.autoPdfRetry;
-
-        if (shouldFailOnce) {
-          timers.push(
-            window.setTimeout(() => {
-              if (!profilesRef.current.some((p) => p.id === profileId)) return;
-              setProfiles((prev) =>
-                prev.map((p) =>
-                  p.id !== profileId
-                    ? p
-                    : {
-                        ...p,
-                        webfiles: p.webfiles.map((w) =>
-                          w.slotIndex === slot.slotIndex
-                            ? {
-                                ...w,
-                                status: 'retrying',
-                                lastError: 'Server timeout — retrying automatically',
-                                simulateFailOnce: false,
-                              }
-                            : w
-                        ),
-                      }
-                )
-              );
-              addLog(
-                'warn',
-                `PDF #${slot.slotIndex + 1} upload failed (timeout). Auto-retrying (2/${target.maxPdfRetries})...`,
-                `PDF #${slot.slotIndex + 1} আপলোড ফেইল হয়েছে। স্বয়ংক্রিয়ভাবে পুনরায় আপলোড হচ্ছে (২/${target.maxPdfRetries})...`,
-                target
-              );
-            }, delayBase + 550)
-          );
-
-          timers.push(
-            window.setTimeout(() => {
-              if (!profilesRef.current.some((p) => p.id === profileId)) return;
-              setProfiles((prev) =>
-                prev.map((p) =>
-                  p.id !== profileId
-                    ? p
-                    : {
-                        ...p,
-                        webfiles: p.webfiles.map((w) =>
-                          w.slotIndex === slot.slotIndex
-                            ? {
-                                ...w,
-                                status: 'uploaded',
-                                attempts: Math.max(2, w.attempts + 1),
-                                uploadedAt: new Date().toISOString(),
-                                lastError: null,
-                              }
-                            : w
-                        ),
-                      }
-                )
-              );
-              addLog(
-                'upload',
-                `PDF #${slot.slotIndex + 1} auto-retry succeeded!`,
-                `PDF #${slot.slotIndex + 1} পুনরায় আপলোড সম্পন্ন হয়েছে!`,
-                target
-              );
-            }, delayBase + 1350)
-          );
+            addLog(
+              'upload',
+              `PDF #${liveSlot.slotIndex + 1} (${idx + 1}/${slotsToRun.length}) auto-retry succeeded!${idx + 1 < slotsToRun.length ? ' Advancing to next webfile...' : ''}`,
+              `PDF #${liveSlot.slotIndex + 1} (${idx + 1}/${slotsToRun.length}) পুনরায় আপলোড সম্পন্ন হয়েছে!${idx + 1 < slotsToRun.length ? ' পরবর্তী ওয়েবফাইল শুরু হচ্ছে...' : ''}`,
+              latestProfile
+            );
+            // Only advance to the next webfile AFTER this slot's retry completes cleanly
+            scheduleStep(() => processSlotAt(idx + 1), 320);
+          }, 1350);
         } else {
-          timers.push(
-            window.setTimeout(() => {
-              if (!profilesRef.current.some((p) => p.id === profileId)) return;
-              setProfiles((prev) =>
-                prev.map((p) =>
-                  p.id !== profileId
-                    ? p
-                    : {
-                        ...p,
-                        webfiles: p.webfiles.map((w) =>
-                          w.slotIndex === slot.slotIndex
-                            ? {
-                                ...w,
-                                status: 'uploaded',
-                                uploadedAt: new Date().toISOString(),
-                                lastError: null,
-                              }
-                            : w
-                        ),
-                      }
-                )
-              );
-              addLog(
-                'upload',
-                `PDF #${slot.slotIndex + 1} uploaded cleanly.`,
-                `PDF #${slot.slotIndex + 1} সফলভাবে আপলোড হয়েছে।`,
-                target
-              );
-            }, delayBase + 500)
-          );
+          scheduleStep(() => {
+            setProfiles((prev) =>
+              prev.map((p) =>
+                p.id !== profileId
+                  ? p
+                  : {
+                      ...p,
+                      webfiles: p.webfiles.map((w) =>
+                        w.slotIndex === liveSlot.slotIndex
+                          ? {
+                              ...w,
+                              status: 'uploaded',
+                              uploadedAt: new Date().toISOString(),
+                              lastError: null,
+                            }
+                          : w
+                      ),
+                    }
+              )
+            );
+            addLog(
+              'upload',
+              `PDF #${liveSlot.slotIndex + 1} (${idx + 1}/${slotsToRun.length}) uploaded cleanly.${idx + 1 < slotsToRun.length ? ' Advancing to next webfile...' : ''}`,
+              `PDF #${liveSlot.slotIndex + 1} (${idx + 1}/${slotsToRun.length}) সফলভাবে আপলোড হয়েছে।${idx + 1 < slotsToRun.length ? ' পরবর্তী ওয়েবফাইল শুরু হচ্ছে...' : ''}`,
+              latestProfile
+            );
+            // Wait a short settle gap before starting the next webfile sequentially
+            scheduleStep(() => processSlotAt(idx + 1), 320);
+          }, 520);
         }
-      });
+      };
 
-      pdfTimersRef.current[profileId] = timers;
+      // Give multi-webfile profiles a brief pre-upload "Confirm to Continue" step before uploading #1
+      if (hasMultipleWebfiles) {
+        scheduleStep(() => {
+          const latestProfile = profilesRef.current.find((p) => p.id === profileId) || target;
+          addLog(
+            'success',
+            `Auto-triggered "Confirm to Continue" for ${latestProfile.label} (${slotsToRun.length} webfiles) — uploading sequentially.`,
+            `${latestProfile.label}-এর জন্য "Confirm to Continue" স্বয়ংক্রিয়ভাবে সম্পন্ন হয়েছে (${slotsToRun.length}টি ওয়েবফাইল) — একটির পর একটি আপলোড শুরু হচ্ছে।`,
+            latestProfile
+          );
+          processSlotAt(0);
+        }, 350);
+      } else {
+        scheduleStep(() => processSlotAt(0), 220);
+      }
     },
     [addLog, clearPdfTimers]
   );
 
-  // Staggered multi-profile PDF upload / retry sequence runner with strict Passport/DOB gate
+  // Strictly sequential multi-profile PDF upload / retry queue runner with Passport/DOB gate
   const runBatchPdfUploadQueue = useCallback(
     (profileIds: string[], onlyFailed = false) => {
       const uniqueIds = Array.from(new Set(profileIds.filter(Boolean)));
@@ -2074,6 +2207,11 @@ export default function App() {
       for (const pid of uniqueIds) {
         const prof = profilesRef.current.find((p) => p.id === pid);
         if (!prof) continue;
+        const hasEligible = prof.webfiles.some((s) => {
+          const hasFile = Boolean(s.fileName || s.fileId);
+          return onlyFailed ? hasFile && s.status === 'failed' : hasFile;
+        });
+        if (!hasEligible) continue;
         const idCheck = evaluateStrictPreUploadIdentity(prof);
         if (!idCheck.passed) {
           blockedLabels.push(prof.label);
@@ -2091,33 +2229,72 @@ export default function App() {
       if (allowedIds.length === 0) {
         addLog(
           'warn',
-          `Batch upload aborted — all ${blockedLabels.length} profile(s) failed Passport/DOB verification.`,
-          `ব্যাচ আপলোড স্থগিত — ${blockedLabels.length}টি প্রোফাইলের পাসপোর্ট/জন্মতারিখ যাচাই ব্যর্থ।`
+          blockedLabels.length > 0
+            ? `Batch upload aborted — all ${blockedLabels.length} profile(s) failed Passport/DOB verification.`
+            : onlyFailed
+            ? 'No failed PDFs found across selected profiles.'
+            : 'No ready webfile PDFs found across selected profiles.',
+          blockedLabels.length > 0
+            ? `ব্যাচ আপলোড স্থগিত — ${blockedLabels.length}টি প্রোফাইলের পাসপোর্ট/জন্মতারিখ যাচাই ব্যর্থ।`
+            : onlyFailed
+            ? 'নির্বাচিত প্রোফাইলগুলোতে রিট্রাই করার মতো কোনো ব্যর্থ PDF নেই।'
+            : 'নির্বাচিত প্রোফাইলগুলোতে আপলোড করার মতো কোনো Webfile PDF পাওয়া যায়নি।'
         );
         return;
       }
 
+      const batchToken = ++batchPdfQueueTokenRef.current;
       addLog(
         'upload',
-        `${onlyFailed ? 'Retrying failed PDFs' : 'Starting multi-profile PDF upload'} across ${allowedIds.length} verified profile(s)${blockedLabels.length > 0 ? ` (${blockedLabels.length} blocked for Passport/DOB)` : ''}...`,
-        `${allowedIds.length}টি ভেরিফায়েড প্রোফাইলে ${onlyFailed ? 'ব্যর্থ PDF রিট্রাই' : 'মাল্টি-প্রোফাইল PDF আপলোড'} শুরু হচ্ছে${blockedLabels.length > 0 ? ` (${blockedLabels.length}টি পাসপোর্ট/জন্মতারিখ ত্রুটিতে ব্লকড)` : ''}...`
+        `${onlyFailed ? 'Retrying failed PDFs sequentially' : 'Starting sequential multi-profile PDF upload'} across ${allowedIds.length} verified profile(s)${blockedLabels.length > 0 ? ` (${blockedLabels.length} blocked for Passport/DOB)` : ''}...`,
+        `${allowedIds.length}টি ভেরিফায়েড প্রোফাইলে ${onlyFailed ? 'ব্যর্থ PDF সিরিয়াল রিট্রাই' : 'সিরিয়াল মাল্টি-প্রোফাইল PDF আপলোড'} শুরু হচ্ছে${blockedLabels.length > 0 ? ` (${blockedLabels.length}টি পাসপোর্ট/জন্মতারিখ ত্রুটিতে ব্লকড)` : ''}...`
       );
-      allowedIds.forEach((pid, idx) => {
-        window.setTimeout(() => {
-          if (!profilesRef.current.some((p) => p.id === pid)) return;
-          runPdfUploadQueue(pid, onlyFailed);
-        }, idx * 450);
-      });
+
+      const runNextProfile = (idx: number) => {
+        if (batchPdfQueueTokenRef.current !== batchToken) return;
+        if (idx >= allowedIds.length) {
+          addLog(
+            'success',
+            `Sequential batch PDF queue finished for all ${allowedIds.length} verified profile(s).`,
+            `সব ${allowedIds.length}টি ভেরিফায়েড প্রোফাইলের সিরিয়াল PDF আপলোড কিউ সম্পন্ন হয়েছে।`
+          );
+          return;
+        }
+        const pid = allowedIds[idx];
+        if (!profilesRef.current.some((p) => p.id === pid)) {
+          runNextProfile(idx + 1);
+          return;
+        }
+        runPdfUploadQueue(pid, onlyFailed, () => {
+          window.setTimeout(() => runNextProfile(idx + 1), 250);
+        });
+      };
+
+      runNextProfile(0);
     },
     [addLog, runPdfUploadQueue]
   );
 
-  // Trigger OTP sent/received alert (for active profile)
+  // Trigger OTP sent/received alert (distinct chime + banner when OTP arrives for a background profile)
   const triggerOtpAlert = useCallback(
     (code?: string, kind: 'login' | 'payment' = 'login', targetProfile?: ProfileSettings) => {
       const target = targetProfile || activeProfileRef.current;
       const otp = code || String(Math.floor(100000 + Math.random() * 899999));
-      playOtpSound(audioRef.current);
+      const isBackgroundProfile = Boolean(
+        activeProfileRef.current?.id && target.id !== activeProfileRef.current.id
+      );
+      if (isBackgroundProfile) {
+        playBackgroundProfileOtpSound(audioRef.current);
+        setBackgroundOtpBanner({
+          profileId: target.id,
+          profileLabel: target.label,
+          otpCode: otp,
+          kind,
+          ts: Date.now(),
+        });
+      } else {
+        playOtpSound(audioRef.current);
+      }
       if (kind === 'login') {
         updateProfileState(target.id, (prev) => ({...prev, loginOtp: otp}));
         addLog(
@@ -2478,6 +2655,155 @@ export default function App() {
     [addLog]
   );
 
+  const downloadSlipJsonBackup = useCallback(
+    (slipRecord: PaymentSlipRecord) => {
+      try {
+        const safeRef = (slipRecord.bgdrNo || slipRecord.refId || 'booking').replace(
+          /[^A-Za-z0-9_-]/g,
+          ''
+        );
+        const payload = JSON.stringify(
+          {
+            exportedAt: new Date().toISOString(),
+            app: 'Slot Master Pro',
+            receipt: slipRecord,
+          },
+          null,
+          2
+        );
+        const blob = new Blob([payload], {type: 'application/json;charset=utf-8;'});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `IVAC-Slip-Backup-${safeRef}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    []
+  );
+
+  const attemptSlipDownloadWithRetry = useCallback(
+    (target: ProfileSettings, slipRecord: PaymentSlipRecord, startAttempt = 1) => {
+      const refId = slipRecord.refId;
+      const existingTimer = slipRetryTimersRef.current[refId];
+      if (existingTimer) {
+        window.clearTimeout(existingTimer);
+        delete slipRetryTimersRef.current[refId];
+      }
+
+      const maxAttempts = 3;
+      const runAttempt = async (attempt: number) => {
+        try {
+          await downloadPaymentSlipPng(target, slipRecord);
+          const doneIso = new Date().toISOString();
+          handleUpdateBookingRecord(refId, {
+            autoDownloadedAt: doneIso,
+            slipDownloadStatus: 'downloaded',
+            slipDownloadAttempts: attempt,
+          });
+          if (attempt > 1) {
+            addLog(
+              'success',
+              `Payment slip auto-retry succeeded (${refId}, attempt ${attempt}).`,
+              `পেমেন্ট স্লিপ অটো-রিট্রাই সফল হয়েছে (${refId}, চেষ্টা ${attempt})।`,
+              target
+            );
+          }
+        } catch {
+          if (attempt < maxAttempts) {
+            handleUpdateBookingRecord(refId, {
+              slipDownloadStatus: 'pending_retry',
+              slipDownloadAttempts: attempt,
+            });
+            const delayMs = attempt === 1 ? 2000 : 5000;
+            slipRetryTimersRef.current[refId] = window.setTimeout(() => {
+              void runAttempt(attempt + 1);
+            }, delayMs);
+          } else {
+            const backupSaved = downloadSlipJsonBackup(slipRecord);
+            handleUpdateBookingRecord(refId, {
+              slipDownloadStatus: 'failed',
+              slipDownloadAttempts: attempt,
+            });
+            addLog(
+              'warn',
+              backupSaved
+                ? `Slip PNG auto-download failed after ${maxAttempts} tries (${refId}) — saved local JSON backup. Use Retry Slip in History.`
+                : `Slip auto-download failed after ${maxAttempts} tries (${refId}) — use Retry Slip / Save Backup in Booking History.`,
+              backupSaved
+                ? `${maxAttempts} বার চেষ্টার পর স্লিপ PNG ডাউনলোড হয়নি (${refId}) — লোকাল JSON ব্যাকআপ সেভ হয়েছে। হিস্ট্রি থেকে Retry Slip চাপুন।`
+                : `${maxAttempts} বার চেষ্টার পর স্লিপ ডাউনলোড হয়নি (${refId}) — বুকিং হিস্ট্রি থেকে Retry Slip / Save Backup ব্যবহার করুন।`,
+              target
+            );
+          }
+        }
+      };
+
+      void runAttempt(startAttempt);
+    },
+    [addLog, downloadSlipJsonBackup, handleUpdateBookingRecord]
+  );
+
+  const handleRetrySlipBackup = useCallback(
+    async (record: PaymentSlipRecord) => {
+      const target =
+        profilesRef.current.find(
+          (p) =>
+            p.lastConfirmed?.refId === record.refId ||
+            (record.bgdrNo &&
+              String(p.extractedApplicant?.bgdrNo || '').trim().toUpperCase() ===
+                record.bgdrNo.trim().toUpperCase())
+        ) || activeProfileRef.current;
+
+      const nextAttempts = (record.slipDownloadAttempts || 0) + 1;
+      try {
+        await downloadPaymentSlipPng(target, record);
+        handleUpdateBookingRecord(record.refId, {
+          autoDownloadedAt: new Date().toISOString(),
+          slipDownloadStatus: 'downloaded',
+          slipDownloadAttempts: nextAttempts,
+        });
+        addLog(
+          'success',
+          `Retried & saved payment slip (${record.refId}).`,
+          `পেমেন্ট স্লিপ পুনরায় ডাউনলোড ও সেভ হয়েছে (${record.refId})।`,
+          target
+        );
+      } catch {
+        const backupSaved = downloadSlipJsonBackup(record);
+        handleUpdateBookingRecord(record.refId, {
+          slipDownloadStatus: backupSaved ? 'failed' : 'pending_retry',
+          slipDownloadAttempts: nextAttempts,
+        });
+        addLog(
+          backupSaved ? 'warn' : 'error',
+          backupSaved
+            ? `PNG failed — saved local JSON backup for ${record.refId}.`
+            : `Could not download slip or backup for ${record.refId}.`,
+          backupSaved
+            ? `PNG তৈরি করা যায়নি — ${record.refId}-এর লোকাল JSON ব্যাকআপ সেভ হয়েছে।`
+            : `${record.refId}-এর স্লিপ বা ব্যাকআপ ডাউনলোড করা যায়নি।`,
+          target
+        );
+      }
+    },
+    [addLog, downloadSlipJsonBackup, handleUpdateBookingRecord]
+  );
+
+  useEffect(() => {
+    const timersRef = slipRetryTimersRef;
+    return () => {
+      Object.values(timersRef.current).forEach((t) => window.clearTimeout(t));
+      timersRef.current = {};
+    };
+  }, []);
+
   const handleCapturedLivePaymentSlip = useCallback(
     (evt: LivePaymentSlipCapturedEvent) => {
       if (!evt || !evt.id || evt.id === lastCapturedSlipIdRef.current) return;
@@ -2529,7 +2855,9 @@ export default function App() {
         downloadedSlipMime: evt.slipMime || undefined,
         downloadedSlipFileName: evt.slipFileName || undefined,
         downloadedSlipSourceUrl: evt.slipUrl || undefined,
-        autoDownloadedAt: nowIso,
+        autoDownloadedAt: evt.autoDownloaded ? nowIso : undefined,
+        slipDownloadStatus: evt.autoDownloaded ? 'downloaded' : 'pending_retry',
+        slipDownloadAttempts: evt.autoDownloaded ? 1 : 0,
         confirmedAt: nowIso,
       };
 
@@ -2563,17 +2891,25 @@ export default function App() {
       }
       addLog(
         'payment',
-        `Payment completed on live server (${slipRecord.refId}) — slip auto-downloaded and attached to "${target.label}".`,
-        `লাইভ সার্ভারে পেমেন্ট সম্পন্ন (${slipRecord.refId}) — পেমেন্ট স্লিপ অটো-ডাউনলোড হয়ে "${target.label}" প্রোফাইলে যুক্ত হয়েছে।`,
+        `Payment completed on live server (${slipRecord.refId}) — ${
+          evt.autoDownloaded
+            ? 'slip auto-downloaded and attached'
+            : 'queued automatic slip retry & backup'
+        } for "${target.label}".`,
+        `লাইভ সার্ভারে পেমেন্ট সম্পন্ন (${slipRecord.refId}) — "${target.label}" প্রোফাইলে ${
+          evt.autoDownloaded
+            ? 'পেমেন্ট স্লিপ অটো-ডাউনলোড হয়ে যুক্ত হয়েছে।'
+            : 'স্লিপ অটো-রিট্রাই ও ব্যাকআপ চালু করা হয়েছে।'
+        }`,
         target
       );
 
-      // If browser didn't already download the server file directly (e.g., HTML invoice page), auto-download the crisp slip PNG now
+      // If browser didn't already download the server file directly, auto-retry PNG download (up to 3 tries) + JSON backup
       if (!evt.autoDownloaded) {
-        void downloadPaymentSlipPng(updatedTarget, slipRecord).catch(() => {});
+        attemptSlipDownloadWithRetry(updatedTarget, slipRecord, 1);
       }
     },
-    [addLog, triggerNotification, updateProfile, updateProfileState]
+    [addLog, attemptSlipDownloadWithRetry, triggerNotification, updateProfile, updateProfileState]
   );
 
   const handleShareSlip = useCallback(
@@ -2879,7 +3215,22 @@ export default function App() {
     if (ids.length === 0) return;
 
     clearBatchStartTimers();
-    const rawToStart = profilesRef.current.filter((p) => ids.includes(p.id));
+    const priorityRank = (tag?: string) =>
+      tag === 'urgent' ? 0 : tag === 'medical' ? 1 : tag === 'family' ? 2 : tag === 'tourist' ? 3 : 4;
+    const rawToStart = profilesRef.current
+      .filter((p) => ids.includes(p.id))
+      .sort((a, b) => priorityRank(a.priorityTag) - priorityRank(b.priorityTag));
+    const vipCount = rawToStart.filter(
+      (p) => p.priorityTag === 'urgent' || p.priorityTag === 'medical'
+    ).length;
+    if (vipCount > 0 && rawToStart.length > 1) {
+      addLog(
+        'info',
+        `VIP priority queue active — launching ${vipCount} urgent/medical profile(s) first.`,
+        `VIP প্রায়োরিটি কিউ চালু — ${vipCount}টি জরুরি/মেডিকেল প্রোফাইল সবার আগে চালু হচ্ছে।`,
+        {id: 'system', label: 'VIP Queue'}
+      );
+    }
     let toStart = rawToStart;
     if (!isAdminUserRef.current) {
       const maxAllowedTabs = effectiveQuotasRef.current.maxTabs;
@@ -3149,6 +3500,51 @@ export default function App() {
       );
     }
   }, [addLog, clearBatchStartTimers]);
+
+  const handleRetryAllStuckProfiles = useCallback(() => {
+    if (!appEnabledRef.current) {
+      addLog(
+        'warn',
+        'Application is currently OFF. Turn ON the master switch to retry stuck profiles.',
+        'এ্যাপ্লিকেশন এখন বন্ধ আছে। রিট্রাই করতে উপরের অন/অফ সুইচটি অন করুন।',
+        {id: 'system', label: 'Batch Runner'}
+      );
+      return;
+    }
+    const priorityRank = (tag?: string) =>
+      tag === 'urgent' ? 0 : tag === 'medical' ? 1 : tag === 'family' ? 2 : tag === 'tourist' ? 3 : 4;
+    const stuck = profilesRef.current
+      .filter((p) => {
+        if (p.isDemo || p.id === DEMO_PROFILE_ID) return false;
+        const st = profileStatesRef.current[p.id]?.status;
+        return st === 'paused' || st === 'stopped';
+      })
+      .sort((a, b) => priorityRank(a.priorityTag) - priorityRank(b.priorityTag));
+    if (stuck.length === 0) return;
+
+    unlockAudioContext();
+    stuck.forEach((p, idx) => {
+      window.setTimeout(() => {
+        if (!appEnabledRef.current) return;
+        updateProfileState(p.id, (prev) => ({...prev, status: 'running'}));
+        if (isChromeExtension()) {
+          void syncExtProfilePdfs(p, profilesRef.current, true);
+          sendExtMessage({
+            type: 'START_ASSISTANT',
+            profileId: p.id,
+            profile: buildExtProfilePayload(p),
+            pairingCode: p.androidPairingCode,
+          });
+        }
+      }, idx * 120);
+    });
+    addLog(
+      'success',
+      `Retrying ${stuck.length} paused/stuck profile(s) in VIP priority order.`,
+      `পজ/আটকে থাকা ${stuck.length}টি প্রোফাইল প্রায়োরিটি অনুযায়ী পুনরায় চালু হচ্ছে।`,
+      {id: 'system', label: 'Batch Runner'}
+    );
+  }, [addLog, updateProfileState]);
 
   const handleStopAllRunning = useCallback(() => {
     clearBatchStartTimers();
@@ -3635,6 +4031,8 @@ export default function App() {
   useEffect(() => {
     if (mobileSenderMode || !appEnabled) return;
     let cancelled = false;
+    let timerId: number | null = null;
+    let inFlight = false;
 
     if (isChromeExtension()) {
       void readExtLiveDateServerStatus().then((cached) => {
@@ -3643,24 +4041,82 @@ export default function App() {
         }
       });
       requestExtLiveDateServerCheck();
-      const interval = window.setInterval(() => {
-        if (typeof document === 'undefined' || !document.hidden) {
-          requestExtLiveDateServerCheck();
-        }
-      }, 10000);
+      const scheduleExtCheck = () => {
+        if (cancelled) return;
+        const inCooldown = Boolean(
+          smartRetryRef.current.cooldownUntil && smartRetryRef.current.cooldownUntil > Date.now()
+        );
+        const delayMs = inCooldown ? 15_000 : 10_000;
+        if (timerId !== null) window.clearTimeout(timerId);
+        timerId = window.setTimeout(() => {
+          if (cancelled) return;
+          if (typeof document === 'undefined' || !document.hidden) {
+            requestExtLiveDateServerCheck();
+          }
+          scheduleExtCheck();
+        }, delayMs);
+      };
+      const handleExtVis = () => {
+        if (cancelled || typeof document === 'undefined' || document.hidden) return;
+        requestExtLiveDateServerCheck();
+      };
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleExtVis);
+      }
+      scheduleExtCheck();
       return () => {
         cancelled = true;
-        window.clearInterval(interval);
+        if (timerId !== null) window.clearTimeout(timerId);
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', handleExtVis);
+        }
       };
     }
 
-    const interval = window.setInterval(() => {
-      if (!cancelled) void probeRelayDateServer();
-    }, 8000);
-    void probeRelayDateServer();
+    const getRelayProbeDelayMs = (): number => {
+      if (typeof document !== 'undefined' && document.hidden) return 25_000;
+      const inCooldown = Boolean(
+        smartRetryRef.current.cooldownUntil && smartRetryRef.current.cooldownUntil > Date.now()
+      );
+      if (inCooldown) return 15_000;
+      return 8_000;
+    };
+
+    const scheduleProbe = () => {
+      if (cancelled) return;
+      if (timerId !== null) window.clearTimeout(timerId);
+      timerId = window.setTimeout(() => {
+        void runProbe();
+      }, getRelayProbeDelayMs());
+    };
+
+    const runProbe = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        await probeRelayDateServer();
+      } finally {
+        inFlight = false;
+        scheduleProbe();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (cancelled || typeof document === 'undefined' || document.hidden || inFlight) return;
+      if (timerId !== null) window.clearTimeout(timerId);
+      void runProbe();
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    void runProbe();
     return () => {
       cancelled = true;
-      window.clearInterval(interval);
+      if (timerId !== null) window.clearTimeout(timerId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
   }, [appEnabled, applyLiveDateServerStatus, mobileSenderMode, probeRelayDateServer]);
 
@@ -3696,285 +4152,392 @@ export default function App() {
     [profileStates]
   );
 
-  // Parallel 1-second automation coordinator for all running profiles simultaneously
+  // Adaptive parallel automation coordinator for all running profiles simultaneously.
+  // Scales polling cadence based on active profile count, cooldown state, and tab visibility
+  // while tracking elapsed wall-clock seconds so per-profile countdowns stay accurate.
   useEffect(() => {
     if (!appEnabled || !anyProfileRunning) return;
 
-    const timer = window.setInterval(() => {
-      const pendingLogs: Array<{
-        level: LogEntry['level'];
-        en: string;
-        bn: string;
-        profile: ProfileSettings;
-      }> = [];
-      let shouldPlayOtp = false;
-      let shouldPlaySlot = false;
-      const slotNotifications: Array<{label: string; date: string; time: string}> = [];
+    let cancelled = false;
+    let timerId: number | null = null;
+    let lastTickMs = Date.now();
+    let tickActive = false;
 
-      const currentProfiles = profilesRef.current;
-      const currentStates = profileStatesRef.current;
-      const nextStates: Record<string, RoundRobinState> = {...currentStates};
-      let changed = false;
+    const getAdaptiveDelayMs = (runningCount: number, isHidden: boolean): number => {
+      if (isHidden) return 3000;
+      if (runningCount >= 6) return 1500;
+      if (runningCount >= 4) return 1250;
+      return 1000;
+    };
 
-      const inActiveCooldown = Boolean(
-        smartRetryRef.current.cooldownUntil && smartRetryRef.current.cooldownUntil > Date.now()
-      );
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      if (timerId !== null) window.clearTimeout(timerId);
+      timerId = window.setTimeout(runTick, delayMs);
+    };
 
-      for (const p of currentProfiles) {
-        const prev = currentStates[p.id];
-        if (!prev || prev.status !== 'running') continue;
+    const runTick = () => {
+      if (cancelled || tickActive) return;
+      tickActive = true;
+      try {
+        const nowMs = Date.now();
+        const isHidden = typeof document !== 'undefined' && document.hidden;
+        const currentProfiles = profilesRef.current;
+        const currentStates = profileStatesRef.current;
 
-        const isDemoProfile = Boolean(p.isDemo || p.id === DEMO_PROFILE_ID);
-        // Pause real live date-hit cycles automatically while server-block cooldown is active
-        if (!isDemoProfile && inActiveCooldown) continue;
+        let runningCount = 0;
+        let hasRunningDemo = false;
+        for (const p of currentProfiles) {
+          const prev = currentStates[p.id];
+          if (prev && prev.status === 'running') {
+            runningCount += 1;
+            if (p.isDemo || p.id === DEMO_PROFILE_ID) {
+              hasRunningDemo = true;
+            }
+          }
+        }
 
-        changed = true;
-        const safeRetry = Math.max(1, Math.min(60, Number(p.retryIntervalSec) || 2));
-        const maxJitteredCeil = Math.min(60, Math.max(safeRetry * 1.4, safeRetry + 2));
-        const clampedNext = Math.min(prev.nextInSec, maxJitteredCeil);
+        if (runningCount === 0) {
+          lastTickMs = nowMs;
+          return;
+        }
 
-        // Respect each profile's own retryIntervalSec with dynamic jitter backoff on every tick
+        const cooldownUntil = smartRetryRef.current.cooldownUntil || 0;
+        const inActiveCooldown = cooldownUntil > nowMs;
 
-        if (isDemoProfile) {
-          if (prev.stage === 'login' || prev.stage === 'mission' || prev.stage === 'upload' || prev.stage === 'otp') {
-            if (clampedNext > 1) {
-              nextStates[p.id] = {...prev, nextInSec: clampedNext - 1};
+        // Skip the full profile loop during server-block cooldown when no demo sandbox is active
+        if (inActiveCooldown && !hasRunningDemo) {
+          lastTickMs = nowMs;
+          const remainingMs = cooldownUntil - nowMs;
+          scheduleNext(Math.max(1000, Math.min(5000, remainingMs)));
+          return;
+        }
+
+        const rawElapsedSec = Math.floor((nowMs - lastTickMs) / 1000);
+        const stepSec = Math.max(1, Math.min(15, rawElapsedSec || 1));
+        lastTickMs = nowMs;
+
+        // Hoist shared per-tick allocations outside the per-profile loop
+        const todayIso = new Date(nowMs).toISOString().slice(0, 10);
+        const liveAvailableDates = serverSyncRef.current.availableDates;
+        const liveAvailableSet =
+          liveAvailableDates && liveAvailableDates.length > 0 ? new Set(liveAvailableDates) : null;
+
+        const pendingLogs: Array<{
+          level: LogEntry['level'];
+          en: string;
+          bn: string;
+          profile: ProfileSettings;
+        }> = [];
+        let shouldPlayOtp = false;
+        let shouldPlaySlot = false;
+        const slotNotifications: Array<{label: string; date: string; time: string}> = [];
+
+        // Lazy-clone state map only when at least one profile mutates on this tick
+        let nextStates: Record<string, RoundRobinState> | null = null;
+        const ensureNextStates = (): Record<string, RoundRobinState> => {
+          if (!nextStates) nextStates = {...currentStates};
+          return nextStates;
+        };
+        let changed = false;
+
+        for (const p of currentProfiles) {
+          const prev = currentStates[p.id];
+          if (!prev || prev.status !== 'running') continue;
+
+          const isDemoProfile = Boolean(p.isDemo || p.id === DEMO_PROFILE_ID);
+          // Pause real live date-hit cycles automatically while server-block cooldown is active
+          if (!isDemoProfile && inActiveCooldown) continue;
+
+          changed = true;
+          const safeRetry = Math.max(1, Math.min(60, Number(p.retryIntervalSec) || 2));
+          const maxJitteredCeil = Math.min(60, Math.max(safeRetry * 1.4, safeRetry + 2));
+          const clampedNext = Math.min(prev.nextInSec, maxJitteredCeil);
+
+          // Respect each profile's own retryIntervalSec with dynamic jitter backoff on every tick
+
+          if (isDemoProfile) {
+            if (prev.stage === 'login' || prev.stage === 'mission' || prev.stage === 'upload' || prev.stage === 'otp') {
+              if (clampedNext > stepSec) {
+                ensureNextStates()[p.id] = {...prev, nextInSec: clampedNext - stepSec};
+                continue;
+              }
+            }
+
+            if (prev.stage === 'login') {
+              pendingLogs.push({
+                level: 'info',
+                en: '[Demo] Session verified. Selecting mission & center...',
+                bn: '[ডেমো] সেশন যাচাই হয়েছে। মিশন ও সেন্টার নির্বাচন করা হচ্ছে...',
+                profile: p,
+              });
+              ensureNextStates()[p.id] = {...prev, stage: 'mission', nextInSec: safeRetry};
+              continue;
+            }
+
+            if (prev.stage === 'mission') {
+              const mission = IVAC_MISSIONS.find((m) => m.id === p.missionId);
+              pendingLogs.push({
+                level: 'success',
+                en: `[Demo] Auto-selected ${mission?.nameEn || 'Dhaka'} mission & center.`,
+                bn: `[ডেমো] ${mission?.nameBn || 'ঢাকা'} মিশন ও সেন্টার স্বয়ংক্রিয়ভাবে নির্বাচিত হয়েছে।`,
+                profile: p,
+              });
+              ensureNextStates()[p.id] = {...prev, stage: 'upload', nextInSec: safeRetry};
+              continue;
+            }
+
+            if (prev.stage === 'upload') {
+              ensureNextStates()[p.id] = {...prev, stage: 'otp', nextInSec: safeRetry};
+              continue;
+            }
+
+            if (prev.stage === 'otp') {
+              const otp = String(Math.floor(100000 + Math.random() * 899999));
+              shouldPlayOtp = true;
+              pendingLogs.push({
+                level: 'otp',
+                en: `[Demo] OTP sent & auto-filled (${otp}). Starting demo slot round-robin...`,
+                bn: `[ডেমো] OTP পাঠানো হয়েছে ও অটো-ফিলাপ (${otp})। ডেমো স্লট রাউন্ড-রবিন শুরু হচ্ছে...`,
+                profile: p,
+              });
+              ensureNextStates()[p.id] = {
+                ...prev,
+                stage: 'slot',
+                loginOtp: otp,
+                currentDate: p.preferredDates[0] || '2026-12-14',
+                currentDateAttempt: 1,
+                attempts: prev.attempts + 1,
+                nextInSec: safeRetry,
+              };
               continue;
             }
           }
 
-          if (prev.stage === 'login') {
-            pendingLogs.push({
-              level: 'info',
-              en: '[Demo] Session verified. Selecting mission & center...',
-              bn: '[ডেমো] সেশন যাচাই হয়েছে। মিশন ও সেন্টার নির্বাচন করা হচ্ছে...',
-              profile: p,
-            });
-            nextStates[p.id] = {...prev, stage: 'mission', nextInSec: safeRetry};
-            continue;
-          }
-
-          if (prev.stage === 'mission') {
-            const mission = IVAC_MISSIONS.find((m) => m.id === p.missionId);
-            pendingLogs.push({
-              level: 'success',
-              en: `[Demo] Auto-selected ${mission?.nameEn || 'Dhaka'} mission & center.`,
-              bn: `[ডেমো] ${mission?.nameBn || 'ঢাকা'} মিশন ও সেন্টার স্বয়ংক্রিয়ভাবে নির্বাচিত হয়েছে।`,
-              profile: p,
-            });
-            nextStates[p.id] = {...prev, stage: 'upload', nextInSec: safeRetry};
-            continue;
-          }
-
-          if (prev.stage === 'upload') {
-            nextStates[p.id] = {...prev, stage: 'otp', nextInSec: safeRetry};
-            continue;
-          }
-
-          if (prev.stage === 'otp') {
-            const otp = String(Math.floor(100000 + Math.random() * 899999));
-            shouldPlayOtp = true;
-            pendingLogs.push({
-              level: 'otp',
-              en: `[Demo] OTP sent & auto-filled (${otp}). Starting demo slot round-robin...`,
-              bn: `[ডেমো] OTP পাঠানো হয়েছে ও অটো-ফিলাপ (${otp})। ডেমো স্লট রাউন্ড-রবিন শুরু হচ্ছে...`,
-              profile: p,
-            });
-            nextStates[p.id] = {
-              ...prev,
-              stage: 'slot',
-              loginOtp: otp,
-              currentDate: p.preferredDates[0] || '2026-12-14',
-              currentDateAttempt: 1,
-              attempts: prev.attempts + 1,
-              nextInSec: safeRetry,
-            };
-            continue;
-          }
-        }
-
-        if (prev.stage === 'slot' || !isDemoProfile) {
-          let dates = p.preferredDates;
-          if (dates.length === 0) {
-            nextStates[p.id] = {...prev, status: 'paused'};
-            continue;
-          }
-
-          // Smart Preferred-Date Auto-Rotation: skip past dates and boost dates currently open on IVAC server
-          if (p.smartDateRotation !== false) {
-            const todayIso = new Date().toISOString().slice(0, 10);
-            const futureOrToday = dates.filter((d) => !/^\d{4}-\d{2}-\d{2}$/.test(d) || d >= todayIso);
-            const activePool = futureOrToday.length > 0 ? futureOrToday : dates;
-            const liveAvailable = new Set(serverSyncRef.current.availableDates || []);
-            if (liveAvailable.size > 0) {
-              const boosted = activePool.filter((d) => liveAvailable.has(d));
-              const rest = activePool.filter((d) => !liveAvailable.has(d));
-              dates = [...boosted, ...rest];
-            } else {
-              dates = activePool;
+          if (prev.stage === 'slot' || !isDemoProfile) {
+            let dates = p.preferredDates;
+            if (dates.length === 0) {
+              ensureNextStates()[p.id] = {...prev, status: 'paused'};
+              continue;
             }
-          }
 
-          if (clampedNext > 1) {
-            nextStates[p.id] = {...prev, stage: 'slot', nextInSec: clampedNext - 1};
-            continue;
-          }
-
-          const nextAttempt = prev.attempts + 1;
-          const rawIdx = dateIdxMapRef.current[p.id] || 0;
-          const idx = rawIdx % dates.length;
-          const date = dates[idx];
-          const dateAttempt = Math.min(p.maxAttemptsPerDate, prev.currentDateAttempt + 1);
-          const completedCycle = idx === dates.length - 1;
-          const nextCycle = completedCycle ? prev.cycle + 1 : prev.cycle;
-          dateIdxMapRef.current[p.id] = (idx + 1) % dates.length;
-
-          // Demo slot hit & demo booking are strictly restricted to the Demo Sandbox Profile ONLY!
-          if (isDemoProfile && nextAttempt >= 6 && prev.attempts < 6) {
-            const chosenTime = TIME_SLOTS[idx % TIME_SLOTS.length];
-            shouldPlaySlot = true;
-            slotNotifications.push({label: p.label, date, time: chosenTime});
-            pendingLogs.push({
-              level: 'slot',
-              en: `[Demo] Slot found on ${date} (${chosenTime})! Paused Demo Sandbox at payment.`,
-              bn: `[ডেমো] ${date} (${chosenTime}) তারিখে ডেমো স্লট পাওয়া গেছে! ডেমো প্রোফাইল পেমেন্ট ধাপে প্রস্তুত।`,
-              profile: p,
-            });
-            nextStates[p.id] = {
-              ...prev,
-              attempts: nextAttempt,
-              currentDate: date,
-              currentDateAttempt: dateAttempt,
-              status: 'paused',
-              stage: p.autoJumpToPayment ? 'payment' : 'slot',
-              foundDate: date,
-              foundTimeSlot: chosenTime,
-              paymentStep: 'awaiting_method',
-              nextInSec: safeRetry,
-            };
-            continue;
-          }
-
-          // Auto-Failover to Next Verified Active Profile on Cloudflare Block / Tab Error / Empty Cycles
-          if (!isDemoProfile && p.autoFailoverOnBlock !== false) {
-            const nowMs = Date.now();
-            const failoverEval = evaluateFailoverTrigger({
-              profile: p,
-              liveTabStages: liveTabStagesRef.current,
-              boundTabId: boundTabsRef.current[p.id]?.tabId ?? null,
-              smartRetry: smartRetryRef.current,
-              serverHttpStatus: serverSyncRef.current.httpStatus ?? null,
-              serverLiveStatus: serverSyncRef.current.liveStatus ?? null,
-              completedCycle,
-              nextCycle,
-              nowMs,
-            });
-            if (failoverEval.shouldFailover && failoverEval.reason) {
-              const {candidate: nextCandidate, skippedForIdentity} = selectNextFailoverCandidate({
-                currentProfileId: p.id,
-                profiles: profilesRef.current,
-                profileStates: nextStates,
-                demoProfileId: DEMO_PROFILE_ID,
-                recentFailoverCooldowns: failoverCooldownByProfileRef.current,
-                nowMs,
-              });
-              if (nextCandidate) {
-                failoverCooldownByProfileRef.current[p.id] = nowMs + 90_000;
-                nextStates[p.id] = {
-                  ...prev,
-                  status: 'paused',
-                  attempts: nextAttempt,
-                  cycle: nextCycle,
-                  currentDate: date,
-                  nextInSec: safeRetry,
-                };
-                const candPrev =
-                  nextStates[nextCandidate.id] ||
-                  buildInitialProfileStates([nextCandidate])[nextCandidate.id];
-                nextStates[nextCandidate.id] = {
-                  ...candPrev,
-                  status: 'running',
-                  stage: 'slot',
-                  currentDate: nextCandidate.preferredDates[0] || date,
-                  currentDateAttempt: 1,
-                  nextInSec: 1,
-                };
-                const rotEvent: FailoverRotationEvent = {
-                  id: `rot_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
-                  at: nowMs,
-                  fromId: p.id,
-                  fromLabel: p.label,
-                  toId: nextCandidate.id,
-                  toLabel: nextCandidate.label,
-                  reason: failoverEval.reason,
-                  detailEn: failoverEval.detailEn,
-                  detailBn: failoverEval.detailBn,
-                };
-                setFailoverHistory((old) => [rotEvent, ...old].slice(0, 8));
-                pendingLogs.push({
-                  level: 'warn',
-                  en: `Auto-Failover: ${p.label} — ${failoverEval.detailEn}. Rotated to verified profile ${nextCandidate.label}${skippedForIdentity.length > 0 ? ` (${skippedForIdentity.length} skipped for Passport/DOB)` : ''}.`,
-                  bn: `অটো-ফেইলওভার: ${p.label} — ${failoverEval.detailBn}। ভেরিফায়েড প্রোফাইল ${nextCandidate.label}-এ অটো-রোটেট করা হয়েছে${skippedForIdentity.length > 0 ? ` (${skippedForIdentity.length}টি পাসপোর্ট/জন্মতারিখ ত্রুটিতে বাদ)` : ''}।`,
-                  profile: nextCandidate,
-                });
-                setActiveProfileId(nextCandidate.id);
-                syncExtActiveProfile(nextCandidate, profilesRef.current);
-                continue;
+            // Smart Preferred-Date Auto-Rotation: skip past dates and boost dates currently open on IVAC server
+            if (p.smartDateRotation !== false) {
+              const futureOrToday = dates.filter((d) => !/^\d{4}-\d{2}-\d{2}$/.test(d) || d >= todayIso);
+              const activePool = futureOrToday.length > 0 ? futureOrToday : dates;
+              if (liveAvailableSet) {
+                const boosted = activePool.filter((d) => liveAvailableSet.has(d));
+                const rest = activePool.filter((d) => !liveAvailableSet.has(d));
+                dates = [...boosted, ...rest];
+              } else {
+                dates = activePool;
               }
             }
+
+            if (clampedNext > stepSec) {
+              ensureNextStates()[p.id] = {...prev, stage: 'slot', nextInSec: clampedNext - stepSec};
+              continue;
+            }
+
+            const nextAttempt = prev.attempts + 1;
+            const rawIdx = dateIdxMapRef.current[p.id] || 0;
+            const idx = rawIdx % dates.length;
+            const date = dates[idx];
+            const dateAttempt = Math.min(p.maxAttemptsPerDate, prev.currentDateAttempt + 1);
+            const completedCycle = idx === dates.length - 1;
+            const nextCycle = completedCycle ? prev.cycle + 1 : prev.cycle;
+            dateIdxMapRef.current[p.id] = (idx + 1) % dates.length;
+
+            // Demo slot hit & demo booking are strictly restricted to the Demo Sandbox Profile ONLY!
+            if (isDemoProfile && nextAttempt >= 6 && prev.attempts < 6) {
+              const chosenTime = TIME_SLOTS[idx % TIME_SLOTS.length];
+              shouldPlaySlot = true;
+              slotNotifications.push({label: p.label, date, time: chosenTime});
+              pendingLogs.push({
+                level: 'slot',
+                en: `[Demo] Slot found on ${date} (${chosenTime})! Paused Demo Sandbox at payment.`,
+                bn: `[ডেমো] ${date} (${chosenTime}) তারিখে ডেমো স্লট পাওয়া গেছে! ডেমো প্রোফাইল পেমেন্ট ধাপে প্রস্তুত।`,
+                profile: p,
+              });
+              ensureNextStates()[p.id] = {
+                ...prev,
+                attempts: nextAttempt,
+                currentDate: date,
+                currentDateAttempt: dateAttempt,
+                status: 'paused',
+                stage: p.autoJumpToPayment ? 'payment' : 'slot',
+                foundDate: date,
+                foundTimeSlot: chosenTime,
+                paymentStep: 'awaiting_method',
+                nextInSec: safeRetry,
+              };
+              continue;
+            }
+
+            // Auto-Failover to Next Verified Active Profile on Cloudflare Block / Tab Error / Empty Cycles
+            if (!isDemoProfile && p.autoFailoverOnBlock !== false) {
+              const failoverEval = evaluateFailoverTrigger({
+                profile: p,
+                liveTabStages: liveTabStagesRef.current,
+                boundTabId: boundTabsRef.current[p.id]?.tabId ?? null,
+                smartRetry: smartRetryRef.current,
+                serverHttpStatus: serverSyncRef.current.httpStatus ?? null,
+                serverLiveStatus: serverSyncRef.current.liveStatus ?? null,
+                completedCycle,
+                nextCycle,
+                nowMs,
+              });
+              if (failoverEval.shouldFailover && failoverEval.reason) {
+                const workingStates = ensureNextStates();
+                const {candidate: nextCandidate, skippedForIdentity} = selectNextFailoverCandidate({
+                  currentProfileId: p.id,
+                  profiles: currentProfiles,
+                  profileStates: workingStates,
+                  demoProfileId: DEMO_PROFILE_ID,
+                  recentFailoverCooldowns: failoverCooldownByProfileRef.current,
+                  nowMs,
+                });
+                if (nextCandidate) {
+                  failoverCooldownByProfileRef.current[p.id] = nowMs + 90_000;
+                  workingStates[p.id] = {
+                    ...prev,
+                    status: 'paused',
+                    attempts: nextAttempt,
+                    cycle: nextCycle,
+                    currentDate: date,
+                    nextInSec: safeRetry,
+                  };
+                  const candPrev =
+                    workingStates[nextCandidate.id] ||
+                    buildInitialProfileStates([nextCandidate])[nextCandidate.id];
+                  workingStates[nextCandidate.id] = {
+                    ...candPrev,
+                    status: 'running',
+                    stage: 'slot',
+                    currentDate: nextCandidate.preferredDates[0] || date,
+                    currentDateAttempt: 1,
+                    nextInSec: 1,
+                  };
+                  const rotEvent: FailoverRotationEvent = {
+                    id: `rot_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+                    at: nowMs,
+                    fromId: p.id,
+                    fromLabel: p.label,
+                    toId: nextCandidate.id,
+                    toLabel: nextCandidate.label,
+                    reason: failoverEval.reason,
+                    detailEn: failoverEval.detailEn,
+                    detailBn: failoverEval.detailBn,
+                  };
+                  setFailoverHistory((old) => [rotEvent, ...old].slice(0, 8));
+                  pendingLogs.push({
+                    level: 'warn',
+                    en: `Auto-Failover: ${p.label} — ${failoverEval.detailEn}. Rotated to verified profile ${nextCandidate.label}${skippedForIdentity.length > 0 ? ` (${skippedForIdentity.length} skipped for Passport/DOB)` : ''}.`,
+                    bn: `অটো-ফেইলওভার: ${p.label} — ${failoverEval.detailBn}। ভেরিফায়েড প্রোফাইল ${nextCandidate.label}-এ অটো-রোটেট করা হয়েছে${skippedForIdentity.length > 0 ? ` (${skippedForIdentity.length}টি পাসপোর্ট/জন্মতারিখ ত্রুটিতে বাদ)` : ''}।`,
+                    profile: nextCandidate,
+                  });
+                  setActiveProfileId(nextCandidate.id);
+                  syncExtActiveProfile(nextCandidate, currentProfiles);
+                  continue;
+                }
+              }
+            }
+
+            const nextJitterSec = computeJitteredBackoffSec({
+              baseIntervalSec: safeRetry,
+              preset: smartRetryRef.current.preset,
+              consecutiveBlocks: smartRetryRef.current.consecutiveBlocks,
+              cycle: nextCycle,
+            });
+            pendingLogs.push({
+              level: 'info',
+              en: isDemoProfile
+                ? `[Demo] Checking ${date} (attempt ${nextAttempt}, next ~${nextJitterSec}s w/ jitter) — no slot open yet.`
+                : `Live monitoring ${date} on IVAC tab (attempt ${nextAttempt}, next ~${nextJitterSec}s w/ jitter) — waiting for real open slot.`,
+              bn: isDemoProfile
+                ? `[ডেমো] ${date} তারিখ চেক করা হচ্ছে (চেষ্টা ${nextAttempt}, পরের হিট ~${nextJitterSec}সে. জিটারসহ) — এখনো খালি নেই।`
+                : `লাইভ সার্ভারে ${date} তারিখ চেক চলছে (চেষ্টা ${nextAttempt}, পরের হিট ~${nextJitterSec}সে. জিটারসহ) — আসল স্লট ওপেন হলেই বুকিং ধাপে যাবে।`,
+              profile: p,
+            });
+            ensureNextStates()[p.id] = {
+              ...prev,
+              stage: 'slot',
+              attempts: nextAttempt,
+              cycle: nextCycle,
+              currentDate: date,
+              currentDateAttempt: completedCycle ? 1 : dateAttempt,
+              nextInSec: nextJitterSec,
+            };
           }
-
-          const nextJitterSec = computeJitteredBackoffSec({
-            baseIntervalSec: safeRetry,
-            preset: smartRetryRef.current.preset,
-            consecutiveBlocks: smartRetryRef.current.consecutiveBlocks,
-            cycle: nextCycle,
-          });
-          pendingLogs.push({
-            level: 'info',
-            en: isDemoProfile
-              ? `[Demo] Checking ${date} (attempt ${nextAttempt}, next ~${nextJitterSec}s w/ jitter) — no slot open yet.`
-              : `Live monitoring ${date} on IVAC tab (attempt ${nextAttempt}, next ~${nextJitterSec}s w/ jitter) — waiting for real open slot.`,
-            bn: isDemoProfile
-              ? `[ডেমো] ${date} তারিখ চেক করা হচ্ছে (চেষ্টা ${nextAttempt}, পরের হিট ~${nextJitterSec}সে. জিটারসহ) — এখনো খালি নেই।`
-              : `লাইভ সার্ভারে ${date} তারিখ চেক চলছে (চেষ্টা ${nextAttempt}, পরের হিট ~${nextJitterSec}সে. জিটারসহ) — আসল স্লট ওপেন হলেই বুকিং ধাপে যাবে।`,
-            profile: p,
-          });
-          nextStates[p.id] = {
-            ...prev,
-            stage: 'slot',
-            attempts: nextAttempt,
-            cycle: nextCycle,
-            currentDate: date,
-            currentDateAttempt: completedCycle ? 1 : dateAttempt,
-            nextInSec: nextJitterSec,
-          };
         }
-      }
 
-      if (changed) {
-        profileStatesRef.current = nextStates;
-        setProfileStates(nextStates);
-      }
-      if (shouldPlaySlot) {
-        playSlotFoundSound(audioRef.current);
-      } else if (shouldPlayOtp) {
-        playOtpSound(audioRef.current);
-      }
-      for (const note of slotNotifications) {
-        triggerNotification(
-          langRef.current === 'en' ? 'Appointment Slot Found!' : 'স্লট পাওয়া গেছে!',
-          `${note.label}: ${note.date} (${note.time})`,
-          audioRef.current.browserNotifications
-        );
-      }
-      for (const log of pendingLogs) {
-        addLog(log.level, log.en, log.bn, log.profile);
-      }
-    }, 1000);
+        if (changed && nextStates) {
+          profileStatesRef.current = nextStates;
+          const hasActionableEvent =
+            pendingLogs.length > 0 || shouldPlaySlot || shouldPlayOtp || slotNotifications.length > 0;
+          if (!isHidden || hasActionableEvent) {
+            setProfileStates(nextStates);
+          }
+        }
+        if (shouldPlaySlot) {
+          playSlotFoundSound(audioRef.current);
+        } else if (shouldPlayOtp) {
+          playOtpSound(audioRef.current);
+        }
+        for (const note of slotNotifications) {
+          triggerNotification(
+            langRef.current === 'en' ? 'Appointment Slot Found!' : 'স্লট পাওয়া গেছে!',
+            `${note.label}: ${note.date} (${note.time})`,
+            audioRef.current.browserNotifications
+          );
+        }
+        if (pendingLogs.length > 0) {
+          const batchTime = new Date(nowMs).toLocaleTimeString();
+          const newEntries: LogEntry[] = [];
+          for (let i = pendingLogs.length - 1; i >= 0; i -= 1) {
+            const log = pendingLogs[i];
+            newEntries.push({
+              id: `log-${nowMs}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: batchTime,
+              profileId: log.profile.id || 'system',
+              profileLabel: log.profile.label || 'System',
+              level: log.level,
+              messageEn: log.en,
+              messageBn: log.bn,
+            });
+          }
+          setLogs((prev) => [...newEntries, ...prev].slice(0, 250));
+        }
 
-    return () => window.clearInterval(timer);
-  }, [addLog, anyProfileRunning, appEnabled]);
+        scheduleNext(getAdaptiveDelayMs(runningCount, isHidden));
+      } finally {
+        tickActive = false;
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (cancelled || typeof document === 'undefined' || document.hidden) return;
+      // Flush any countdown updates accumulated in profileStatesRef while the tab was hidden
+      setProfileStates({...profileStatesRef.current});
+      if (Date.now() - lastTickMs >= 750) {
+        if (timerId !== null) window.clearTimeout(timerId);
+        runTick();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    scheduleNext(getAdaptiveDelayMs(Object.values(profileStatesRef.current).filter((s) => s.status === 'running').length, typeof document !== 'undefined' && document.hidden));
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
+  }, [anyProfileRunning, appEnabled]);
 
   // Encrypted Vault handlers
   const handleCreateVault = async (pass: string): Promise<boolean> => {
@@ -4084,6 +4647,54 @@ export default function App() {
       setOtpEvents((prev) => [evt, ...prev.filter((x) => x.id !== evt.id)].slice(0, 30));
       const targetProfile = routing.targetProfile;
 
+      // Record real OTP delivery latency & operator success metric
+      const receivedMs = Date.now();
+      const parsedReceivedMs = Date.parse(evt.receivedAt || '');
+      const requestedMs = targetProfile ? otpRequestedAtRef.current[targetProfile.id] : undefined;
+      const measuredLatencyMs = requestedMs
+        ? Math.max(100, receivedMs - requestedMs)
+        : Number.isFinite(parsedReceivedMs) && parsedReceivedMs > 0
+        ? Math.max(100, Math.min(240_000, receivedMs - parsedReceivedMs))
+        : 0;
+      const detectedOp = detectMobileOperator(
+        evt.simPhone || targetProfile?.phone || '',
+        evt.sender || ''
+      );
+      setOtpMetrics((prev) =>
+        appendOtpDeliveryMetric(prev, {
+          id: `sms-${evt.id}`,
+          ts: receivedMs,
+          operator: detectedOp,
+          kind: evt.kind === 'payment' ? 'payment' : 'login',
+          latencyMs: measuredLatencyMs,
+          status: 'delivered',
+          source: 'android_sms',
+          sender: evt.sender,
+          simPhone: evt.simPhone || targetProfile?.phone,
+          pairingCode: pairingCode || targetProfile?.androidPairingCode,
+          profileLabel: targetProfile?.label,
+        })
+      );
+
+      // Instant slow OTP warning chime + browser notification (30s cooldown)
+      if (measuredLatencyMs > 10_000 && receivedMs - otpSlowAlertLastAtRef.current > 30_000) {
+        otpSlowAlertLastAtRef.current = receivedMs;
+        playOtpSlowWarningSound(audioRef.current);
+        if (audioRef.current.browserNotifications) {
+          triggerNotification(
+            langRef.current === 'en' ? 'Slow OTP Delivery Alert' : 'OTP আসতে দেরি হচ্ছে',
+            `${targetProfile?.label || 'Profile'} · ${(measuredLatencyMs / 1000).toFixed(1)}s`,
+            true
+          );
+        }
+        addLog(
+          'warn',
+          `Slow OTP delivery detected (${(measuredLatencyMs / 1000).toFixed(1)}s) on ${targetProfile?.label || 'profile'}. Check operator signal.`,
+          `${targetProfile?.label || 'প্রোফাইল'}-এ OTP আসতে দেরি হয়েছে (${(measuredLatencyMs / 1000).toFixed(1)} সে.) — অপারেটর সিগন্যাল চেক করুন।`,
+          targetProfile ?? undefined
+        );
+      }
+
       if (targetProfile) {
         setOtpRequestedAtByProfile((prev) => {
           if (!(targetProfile.id in prev)) return prev;
@@ -4125,7 +4736,11 @@ export default function App() {
     setOtpTimerNow(Date.now());
     const id = window.setInterval(() => {
       const now = Date.now();
-      setOtpTimerNow(now);
+      const isHidden = typeof document !== 'undefined' && document.hidden;
+      // Avoid redundant 1Hz UI clock updates while the tab is hidden
+      if (!isHidden) {
+        setOtpTimerNow(now);
+      }
       if (
         liveOtpTimer?.active &&
         liveOtpTimer.updatedAt &&
@@ -4133,19 +4748,66 @@ export default function App() {
       ) {
         setLiveOtpTimer(null);
       }
-      // Expire stale pending OTP watches after 4 minutes
-      setOtpRequestedAtByProfile((prev) => {
-        let changed = false;
-        const next: Record<string, number> = {};
-        for (const [pid, ts] of Object.entries(prev)) {
-          if (now - ts < 240_000) {
-            next[pid] = ts;
-          } else {
-            changed = true;
-          }
+      // Pre-check before dispatching state update so steady ticks allocate zero objects
+      const pendingMap = otpRequestedAtRef.current;
+      let hasExpiredOtpWatch = false;
+      for (const ts of Object.values(pendingMap)) {
+        if (now - ts >= 240_000) {
+          hasExpiredOtpWatch = true;
+          break;
         }
-        return changed ? next : prev;
-      });
+      }
+      // Expire stale pending OTP watches after 4 minutes and record real timeout metric
+      if (hasExpiredOtpWatch) {
+        setOtpRequestedAtByProfile((prev) => {
+          let changed = false;
+          const next: Record<string, number> = {};
+          const timedOutIds: Array<{pid: string; startedAt: number}> = [];
+          for (const [pid, ts] of Object.entries(prev)) {
+            if (now - ts < 240_000) {
+              next[pid] = ts;
+            } else {
+              changed = true;
+              timedOutIds.push({pid, startedAt: ts});
+            }
+          }
+          if (timedOutIds.length > 0) {
+            setOtpMetrics((prevMetrics) => {
+              let updated = prevMetrics;
+              for (const item of timedOutIds) {
+                const prof = profilesRef.current.find((p) => p.id === item.pid);
+                updated = appendOtpDeliveryMetric(updated, {
+                  id: `timeout-${item.pid}-${item.startedAt}`,
+                  ts: now,
+                  operator: detectMobileOperator(prof?.phone || ''),
+                  kind: 'login',
+                  latencyMs: now - item.startedAt,
+                  status: 'timeout',
+                  source: 'android_sms',
+                  simPhone: prof?.phone,
+                  pairingCode: prof?.androidPairingCode,
+                  profileLabel: prof?.label,
+                });
+              }
+              return updated;
+            });
+            if (now - otpSlowAlertLastAtRef.current > 30_000) {
+              otpSlowAlertLastAtRef.current = now;
+              playOtpSlowWarningSound(audioRef.current);
+              if (audioRef.current.browserNotifications) {
+                triggerNotification(
+                  langRef.current === 'en' ? 'OTP Timeout Alert' : 'OTP টাইমআউট সতর্কতা',
+                  langRef.current === 'en'
+                    ? `${timedOutIds.length} profile(s) timed out waiting for OTP.`
+                    : `${timedOutIds.length}টি প্রোফাইলে OTP টাইমআউট হয়েছে।`,
+                  true
+                );
+              }
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
       if (smartRetryRef.current.cooldownUntil && now >= smartRetryRef.current.cooldownUntil) {
         setSmartRetry((prev) => ({
           ...prev,
@@ -4328,24 +4990,59 @@ export default function App() {
       onLiveCaptchaAlert: (alert) => {
         if (!alert.active) {
           setLiveCaptchaAlert(null);
+          const pausedId = captchaAutoPausedProfileIdRef.current;
+          if (pausedId && (!alert.profileId || alert.profileId === pausedId)) {
+            captchaAutoPausedProfileIdRef.current = null;
+            if (profileStatesRef.current[pausedId]?.status === 'paused' && appEnabledRef.current) {
+              const target = profilesRef.current.find((p) => p.id === pausedId);
+              updateProfileState(pausedId, (prev) => ({...prev, status: 'running'}));
+              addLog(
+                'success',
+                `CAPTCHA cleared on "${target?.label || alert.profileLabel || 'IVAC Tab'}" — resumed this profile automatically.`,
+                `"${target?.label || alert.profileLabel || 'IVAC ট্যাব'}"-এ ক্যাপচা সমাধান হয়েছে — এই প্রোফাইলটি আবার চালু হয়েছে।`,
+                {id: pausedId, label: target?.label || alert.profileLabel || 'Live IVAC'}
+              );
+            }
+          }
           return;
         }
         setLiveCaptchaAlert(alert);
         if (alert.id && alert.id !== lastCaptchaAlertIdRef.current) {
           lastCaptchaAlertIdRef.current = alert.id;
+          // Isolate pause ONLY to the profile hit by CAPTCHA; keep other running profiles active
+          const targetId = alert.profileId || '';
+          const otherRunningCount = profilesRef.current.filter(
+            (p) =>
+              p.id !== targetId &&
+              !p.isDemo &&
+              p.id !== DEMO_PROFILE_ID &&
+              profileStatesRef.current[p.id]?.status === 'running'
+          ).length;
+          if (targetId && profileStatesRef.current[targetId]?.status === 'running') {
+            captchaAutoPausedProfileIdRef.current = targetId;
+            updateProfileState(targetId, (prev) => ({...prev, status: 'paused'}));
+          }
           if (audioRef.current.enabled) {
             playSlotFoundSound(audioRef.current);
           }
+          const othersNoteEn =
+            otherRunningCount > 0
+              ? ` ${otherRunningCount} other profile(s) keep running.`
+              : '';
+          const othersNoteBn =
+            otherRunningCount > 0
+              ? ` অন্য ${otherRunningCount}টি প্রোফাইল স্বাভাবিকভাবে চলছে।`
+              : '';
           addLog(
             'warn',
-            `CAPTCHA detected on "${alert.profileLabel || 'IVAC Tab'}" — automation auto-paused until solved.`,
-            `"${alert.profileLabel || 'IVAC ট্যাব'}"-এ ক্যাপচা এসেছে — সমাধান না হওয়া পর্যন্ত অটো-পজ করা হয়েছে।`,
-            {id: alert.profileId || 'live-ivac', label: alert.profileLabel || 'Live IVAC'}
+            `CAPTCHA detected on "${alert.profileLabel || 'IVAC Tab'}" — only this profile paused until solved.${othersNoteEn}`,
+            `"${alert.profileLabel || 'IVAC ট্যাব'}"-এ ক্যাপচা এসেছে — শুধুমাত্র এই প্রোফাইলটি অটো-পজ করা হয়েছে।${othersNoteBn}`,
+            {id: targetId || 'live-ivac', label: alert.profileLabel || 'Live IVAC'}
           );
           if (audioRef.current.browserNotifications) {
             triggerNotification(
               'CAPTCHA / Turnstile Alert',
-              `${alert.profileLabel || 'IVAC Tab'} paused for manual captcha solve.`,
+              `${alert.profileLabel || 'IVAC Tab'} paused for manual captcha solve.${othersNoteEn}`,
               true
             );
           }
@@ -4437,7 +5134,7 @@ export default function App() {
         handleCapturedLivePaymentSlip(evt);
       },
     });
-  }, [addLog, applyLiveDateServerStatus, handleCapturedLivePaymentSlip, handleIncomingAndroidOtp, triggerNotification, triggerSlotFound]);
+  }, [addLog, applyLiveDateServerStatus, handleCapturedLivePaymentSlip, handleIncomingAndroidOtp, triggerNotification, triggerSlotFound, updateProfileState]);
 
   const handleSlotLockConfigChange = useCallback((next: SlotLockConfig) => {
     const safe = sanitizeSlotLockConfig(next);
@@ -4639,6 +5336,12 @@ export default function App() {
       } else if (key === 'l' && appEnabledRef.current) {
         e.preventDefault();
         handleHitSelectedSignIn();
+      } else if (key === 'p' && appEnabledRef.current) {
+        e.preventDefault();
+        handlePauseAllRunning();
+      } else if (key === 'y' && appEnabledRef.current) {
+        e.preventDefault();
+        handleRetryAllStuckProfiles();
       } else if (key === 's' && appEnabledRef.current) {
         e.preventDefault();
         const selected = selectedIdsRef.current;
@@ -4658,19 +5361,29 @@ export default function App() {
     addLog,
     handleCheckRealDateServer,
     handleHitSelectedSignIn,
+    handlePauseAllRunning,
     handlePauseSelected,
+    handleRetryAllStuckProfiles,
     handleSelectRetryPreset,
     handleStartSelected,
     handleToggleQuickAudioMute,
   ]);
+
+  const hasRealOtpAccess = useMemo(() => {
+    if (isExtMode && extPassInfo && extPassInfo.expiresAtMs > accessClockMs) return true;
+    if (!authUser || !authUser.emailVerified) return false;
+    if (isAdminUser) return true;
+    return isSubscriptionCurrentlyActive(userSubscription, accessClockMs);
+  }, [accessClockMs, authUser, extPassInfo, isAdminUser, isExtMode, userSubscription]);
 
   const allPairingCodesKey = useMemo(
     () =>
       Array.from(
         new Set(
           profiles
+            .filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID)
             .map((p) => (p.androidPairingCode || '').trim().toUpperCase())
-            .filter(Boolean)
+            .filter((code) => Boolean(code) && code !== 'DEM-000')
         )
       )
         .sort()
@@ -4680,7 +5393,7 @@ export default function App() {
 
   // Live Android OTP Sender phone heartbeat monitor (every 15s)
   const refreshDeviceHeartbeats = useCallback(async () => {
-    if (!allPairingCodesKey) {
+    if (!hasRealOtpAccess || !allPairingCodesKey) {
       setDeviceHeartbeats([]);
       return;
     }
@@ -4697,29 +5410,49 @@ export default function App() {
     } catch {
       // Non-fatal heartbeat poll error
     }
-  }, [allPairingCodesKey]);
+  }, [allPairingCodesKey, hasRealOtpAccess]);
 
   useEffect(() => {
-    if (!appEnabled || mobileSenderMode || !allPairingCodesKey) return;
+    if (!appEnabled || mobileSenderMode || !hasRealOtpAccess || !allPairingCodesKey) return;
     void refreshDeviceHeartbeats();
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void refreshDeviceHeartbeats();
     }, 15_000);
     return () => window.clearInterval(timer);
-  }, [allPairingCodesKey, appEnabled, mobileSenderMode, refreshDeviceHeartbeats]);
+  }, [allPairingCodesKey, appEnabled, hasRealOtpAccess, mobileSenderMode, refreshDeviceHeartbeats]);
 
-  // Real-time Android OTP Relay Polling (/api/otp/latest) across ALL profiles' pairing codes.
-  // Runs in BOTH Web App and Chrome Extension (keeps MV3 service worker awake and guarantees
-  // forwarded SMS OTPs always display immediately & auto-fill/sign-in even with client clock skew).
+  // Real-time Android OTP Relay Polling (/api/otp/latest) across ALL real profiles' pairing codes.
+  // Runs in BOTH Web App and Chrome Extension once access is active (never polls demo DEM-000).
   useEffect(() => {
-    const codes = allPairingCodesKey ? allPairingCodesKey.split(',').filter(Boolean) : [];
-    if (!appEnabled || !liveSyncEnabled || mobileSenderMode || codes.length === 0) return;
+    const codes = allPairingCodesKey
+      ? allPairingCodesKey.split(',').filter((c) => Boolean(c) && c !== 'DEM-000')
+      : [];
+    if (!appEnabled || !liveSyncEnabled || mobileSenderMode || !hasRealOtpAccess || codes.length === 0) return;
 
     const inExt = isChromeExtension();
     let cancelled = false;
+    let inFlight = false;
+    let timerId: number | null = null;
+
+    const getOtpPollDelayMs = (): number => {
+      const isHidden = typeof document !== 'undefined' && document.hidden;
+      const hasActiveOtpWait = Object.keys(otpRequestedAtRef.current).length > 0;
+      if (isHidden) {
+        return hasActiveOtpWait ? 2500 : 5000;
+      }
+      return hasActiveOtpWait ? 1400 : 2200;
+    };
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      if (timerId !== null) window.clearTimeout(timerId);
+      timerId = window.setTimeout(poll, getOtpPollDelayMs());
+    };
 
     const poll = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
       try {
         if (inExt) {
           requestExtPollOtpNow();
@@ -4795,16 +5528,30 @@ export default function App() {
         }
       } catch {
         if (!cancelled) setLastSyncStatus('error');
+      } finally {
+        inFlight = false;
+        scheduleNext();
       }
     };
 
-    const timer = window.setInterval(poll, 1800);
-    poll();
+    const handleVisibilityChange = () => {
+      if (cancelled || typeof document === 'undefined' || document.hidden || inFlight) return;
+      if (timerId !== null) window.clearTimeout(timerId);
+      void poll();
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    void poll();
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timerId !== null) window.clearTimeout(timerId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
-  }, [allPairingCodesKey, appEnabled, handleIncomingAndroidOtp, liveSyncEnabled, mobileSenderMode]);
+  }, [allPairingCodesKey, appEnabled, handleIncomingAndroidOtp, hasRealOtpAccess, liveSyncEnabled, mobileSenderMode]);
 
   const linkedCredential = useMemo(
     () => vaultCredentials.find((c) => c.id === activeProfile.vaultCredentialId) || null,
@@ -4886,7 +5633,6 @@ export default function App() {
         return;
       }
 
-      setAuthReady(false);
       void Promise.all([checkIsAdminUser(nextUser), fetchSubscriptionConfig()])
         .then(([adminFlag, cfg]) => {
           setIsFirebaseAdmin(adminFlag);
@@ -6332,11 +7078,43 @@ export default function App() {
             onSelectProfile={setActiveProfileId}
             onToggleSelectProfile={handleToggleSelectProfile}
             onSelectAllProfiles={handleSelectAllProfiles}
+            onSelectVipProfiles={() => {
+              const vipIds = profiles
+                .filter(
+                  (p) =>
+                    !p.isDemo &&
+                    p.id !== DEMO_PROFILE_ID &&
+                    (p.priorityTag === 'urgent' || p.priorityTag === 'medical')
+                )
+                .map((p) => p.id);
+              if (vipIds.length === 0) return;
+              setSelectedProfileIds(vipIds);
+              addLog(
+                'info',
+                `Selected ${vipIds.length} VIP/medical profile(s).`,
+                `${vipIds.length}টি VIP/মেডিকেল প্রোফাইল নির্বাচন করা হয়েছে।`,
+                {id: 'system', label: 'VIP Queue'}
+              );
+            }}
             onClearSelectedProfiles={handleClearSelectedProfiles}
             onStartSelected={(bypass?: boolean) => handleStartSelected(undefined, Boolean(bypass))}
             onPauseSelected={handlePauseSelected}
             onStopSelected={handleStopSelected}
             onPauseAllRunning={handlePauseAllRunning}
+            onRetryAllStuck={handleRetryAllStuckProfiles}
+            stuckProfileCount={
+              profiles.filter((p) => {
+                if (p.isDemo || p.id === DEMO_PROFILE_ID) return false;
+                const st = profileStates[p.id]?.status;
+                return st === 'paused' || st === 'stopped';
+              }).length
+            }
+            backgroundOtpBanner={backgroundOtpBanner}
+            onDismissBackgroundOtpBanner={() => setBackgroundOtpBanner(null)}
+            onSelectBackgroundOtpProfile={(pid) => {
+              setActiveProfileId(pid);
+              setBackgroundOtpBanner(null);
+            }}
             onStopAllRunning={handleStopAllRunning}
             onStartProfile={handleStartProfileById}
             onPauseResumeProfile={handlePauseResumeProfileById}
@@ -6460,6 +7238,8 @@ export default function App() {
             onUpdateBookingRecord={handleUpdateBookingRecord}
             onDeleteBookingRecord={handleDeleteBookingRecord}
             onClearBookingHistory={handleClearBookingHistory}
+            onRetrySlipBackup={handleRetrySlipBackup}
+            onOpenBackup={() => setBackupPanelOpen(true)}
             sirenActive={sirenActive}
             onStopSiren={handleStopEmergencySiren}
             liveTabStages={liveTabStages}
@@ -6650,6 +7430,56 @@ export default function App() {
               vaultCloudSync={vaultCloudSyncProps}
               juniorStaffMode={juniorStaffMode}
               onToggleJuniorStaffMode={handleToggleJuniorStaffMode}
+            />
+          </Suspense>
+        )}
+
+        {activeTab === 'analytics' && (
+          <Suspense fallback={tabFallback}>
+            <OtpAnalyticsTab
+              lang={lang}
+              theme={theme}
+              metrics={otpMetrics}
+              onClearMetrics={() => setOtpMetrics(clearOtpDeliveryMetrics())}
+              onOpenAndroidBridge={() => {
+                setActiveTab('settings');
+                setSettingsSubTab('android');
+              }}
+              onRunRelayPingTest={async (operator: MobileOperator) => {
+                const start = performance.now();
+                try {
+                  const res = await fetch('/api/otp/health', {cache: 'no-store'});
+                  const latencyMs = Math.max(1, Math.round(performance.now() - start));
+                  const ok = res.ok;
+                  setOtpMetrics((prev) =>
+                    appendOtpDeliveryMetric(prev, {
+                      ts: Date.now(),
+                      operator,
+                      kind: 'login',
+                      latencyMs,
+                      status: ok ? 'delivered' : 'failed',
+                      source: 'relay_probe',
+                      sender: 'OTP Relay Health',
+                    })
+                  );
+                  return {ok, latencyMs, error: ok ? undefined : `HTTP ${res.status}`};
+                } catch (err) {
+                  const latencyMs = Math.max(1, Math.round(performance.now() - start));
+                  const message = err instanceof Error ? err.message : 'Network error';
+                  setOtpMetrics((prev) =>
+                    appendOtpDeliveryMetric(prev, {
+                      ts: Date.now(),
+                      operator,
+                      kind: 'login',
+                      latencyMs,
+                      status: 'failed',
+                      source: 'relay_probe',
+                      sender: 'OTP Relay Health',
+                    })
+                  );
+                  return {ok: false, latencyMs, error: message};
+                }
+              }}
             />
           </Suspense>
         )}

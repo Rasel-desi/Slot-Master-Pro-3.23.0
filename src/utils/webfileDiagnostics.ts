@@ -584,7 +584,12 @@ export function computeMultiProfileWebfileSummary(
         );
 
   const readyProfileIds = items
-    .filter((i) => i.totalConfigured > 0 && i.uploadedCount < i.totalConfigured)
+    .filter(
+      (i) =>
+        i.totalConfigured > 0 &&
+        i.uploadedCount < i.totalConfigured &&
+        !i.hasActiveSequence
+    )
     .map((i) => i.profileId);
 
   const failedProfileIds = items

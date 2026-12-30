@@ -418,6 +418,59 @@ export function playPaymentConfirmedSound(config: AudioConfig) {
   playAlertTone(config.paymentAlert, config);
 }
 
+/** Distinct chime when an OTP arrives for a background (non-active) profile */
+export function playBackgroundProfileOtpSound(config: AudioConfig) {
+  if (!config.enabled) return;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  try {
+    const now = ctx.currentTime;
+    const gainLevel = Math.max(0.05, Math.min(0.45, (config.volume ?? 0.7) * 0.35));
+    const notes = [659.25, 880, 1174.66]; // E5 -> A5 -> D6 distinct ascending chime
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, now + i * 0.085);
+      gain.gain.setValueAtTime(0.0001, now + i * 0.085);
+      gain.gain.exponentialRampToValueAtTime(gainLevel, now + i * 0.085 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.085 + 0.19);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + i * 0.085);
+      osc.stop(now + i * 0.085 + 0.21);
+    });
+  } catch {
+    // Ignore audio context restriction errors
+  }
+}
+
+/** Distinct amber double-pulse tone when OTP delivery is slow (>10s) or times out */
+export function playOtpSlowWarningSound(config: AudioConfig) {
+  if (!config.enabled) return;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  try {
+    const now = ctx.currentTime;
+    const gainLevel = Math.max(0.05, Math.min(0.4, (config.volume ?? 0.7) * 0.3));
+    [392, 329.63].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + i * 0.16);
+      gain.gain.setValueAtTime(0.0001, now + i * 0.16);
+      gain.gain.exponentialRampToValueAtTime(gainLevel, now + i * 0.16 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.16 + 0.14);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + i * 0.16);
+      osc.stop(now + i * 0.16 + 0.16);
+    });
+  } catch {
+    // Ignore audio context restriction errors
+  }
+}
+
 export async function requestNotificationPermission(): Promise<
   NotificationPermission | 'unsupported'
 > {

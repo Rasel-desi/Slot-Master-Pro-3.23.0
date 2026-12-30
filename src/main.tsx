@@ -30,8 +30,19 @@ if (
     });
 }
 
-if (initExtensionRuntimeSync()) {
-  void seedExtensionPresetsOnce().finally(renderApp);
-} else {
+let appRendered = false;
+const renderAppOnce = () => {
+  if (appRendered) return;
+  appRendered = true;
   renderApp();
+};
+
+if (initExtensionRuntimeSync()) {
+  const seedTimeout = window.setTimeout(renderAppOnce, 1200);
+  void seedExtensionPresetsOnce().finally(() => {
+    window.clearTimeout(seedTimeout);
+    renderAppOnce();
+  });
+} else {
+  renderAppOnce();
 }

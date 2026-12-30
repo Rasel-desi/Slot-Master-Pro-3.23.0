@@ -43,14 +43,22 @@ import {
   Radio,
   X,
   Focus,
+  Search,
+  Star,
   Minimize2,
   Clock,
   LogOut,
   Wifi,
   WifiOff,
   Activity,
+  Pin,
 } from 'lucide-react';
 import {useEffect, useMemo, useRef, useState} from 'react';
+import {
+  loadPinnedProfileIds,
+  subscribePinnedProfiles,
+  togglePinnedProfileId,
+} from '../utils/pinnedProfiles';
 import {AnimatePresence, motion} from 'motion/react';
 import {COPY} from '../data/i18n';
 import {IVAC_MISSIONS, PAYMENT_PROVIDERS} from '../data/ivacCatalog';
@@ -59,6 +67,7 @@ import {isChromeExtension, type ExtLiveCaptchaAlert} from '../utils/extRuntime';
 import {AgencyFinanceDashboard} from './AgencyFinanceDashboard';
 import {AgencyOperatorSwitcher} from './AgencyOperatorSwitcher';
 import {BookingHistoryCard, printBookingReceiptIframe} from './BookingHistoryCard';
+import {IvacStepDebuggerBar} from './IvacStepDebuggerBar';
 import {PreDropReadinessBar, evaluateProfilesReadiness} from './PreDropReadinessBar';
 import {ProfileOtpTimerBar} from './ProfileOtpTimerBar';
 import {ProfileStatusMatrix} from './ProfileStatusMatrix';
@@ -130,11 +139,23 @@ interface RunConsoleProps {
   onSelectProfile: (id: string) => void;
   onToggleSelectProfile: (id: string) => void;
   onSelectAllProfiles: () => void;
+  onSelectVipProfiles?: () => void;
   onClearSelectedProfiles: () => void;
   onStartSelected: (bypassReadiness?: boolean) => void;
   onPauseSelected: () => void;
   onStopSelected: () => void;
   onPauseAllRunning: () => void;
+  onRetryAllStuck?: () => void;
+  stuckProfileCount?: number;
+  backgroundOtpBanner?: {
+    profileId: string;
+    profileLabel: string;
+    otpCode: string;
+    kind: 'login' | 'payment';
+    ts: number;
+  } | null;
+  onDismissBackgroundOtpBanner?: () => void;
+  onSelectBackgroundOtpProfile?: (profileId: string) => void;
   onStopAllRunning: () => void;
   onStartProfile: (profileId: string) => void;
   onPauseResumeProfile: (profileId: string) => void;
@@ -195,6 +216,8 @@ interface RunConsoleProps {
   onUpdateBookingRecord?: (refId: string, patch: Partial<PaymentSlipRecord>) => void;
   onDeleteBookingRecord: (refId: string) => void;
   onClearBookingHistory: () => void;
+  onRetrySlipBackup?: (record: PaymentSlipRecord) => void | Promise<void>;
+  onOpenBackup?: () => void;
   liveTabStages?: LiveTabStageInfo[];
   liveCaptchaAlert?: ExtLiveCaptchaAlert | null;
   liveSessionLogoutAlert?: LiveSessionLogoutAlert | null;
@@ -393,11 +416,17 @@ export function RunConsole({
   onSelectProfile,
   onToggleSelectProfile,
   onSelectAllProfiles,
+  onSelectVipProfiles,
   onClearSelectedProfiles,
   onStartSelected,
   onPauseSelected,
   onStopSelected,
   onPauseAllRunning,
+  onRetryAllStuck,
+  stuckProfileCount = 0,
+  backgroundOtpBanner = null,
+  onDismissBackgroundOtpBanner,
+  onSelectBackgroundOtpProfile,
   onStopAllRunning,
   onStartProfile,
   onPauseResumeProfile,
@@ -448,6 +477,8 @@ export function RunConsole({
   onUpdateBookingRecord,
   onDeleteBookingRecord,
   onClearBookingHistory,
+  onRetrySlipBackup,
+  onOpenBackup,
   liveTabStages = [],
   liveCaptchaAlert = null,
   liveSessionLogoutAlert = null,
@@ -497,6 +528,8 @@ export function RunConsole({
   const [logFilter, setLogFilter] = useState<
     'all' | 'sync' | 'otp' | 'slot' | 'upload' | 'payment' | 'error'
   >('all');
+  const [logProfileFilter, setLogProfileFilter] = useState<string>('all');
+  const [logSearch, setLogSearch] = useState<string>('');
   const [showFullHealReport, setShowFullHealReport] = useState(false);
   const [visiblePasswords, setVisiblePasswords] = useState<Record<string, boolean>>({});
   const [copiedPaymentField, setCopiedPaymentField] = useState<string | null>(null);
@@ -511,6 +544,25 @@ export function RunConsole({
       return false;
     }
   });
+  const [miniHudMode, setMiniHudMode] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('smp_mini_hud_mode') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const hideSecondaryPanels = Boolean(dropFocusMode || miniHudMode);
+  const toggleMiniHudMode = () => {
+    setMiniHudMode((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('smp_mini_hud_mode', next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
   const lastReloadAtByTabRef = useRef<Record<number, number>>({});
   const lastLatencyKeyRef = useRef<string>('');
   const lastBlockCountRef = useRef<number>(smartRetry.consecutiveBlocks || 0);
@@ -656,7 +708,39 @@ export function RunConsole({
     }
   };
 
+  const [profileSearch, setProfileSearch] = useState('');
+  const [pinnedIds, setPinnedIds] = useState<string[]>(() => loadPinnedProfileIds());
+  useEffect(() => subscribePinnedProfiles(setPinnedIds), []);
+  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const realProfiles = useMemo(() => profiles.filter((p) => !p.isDemo), [profiles]);
+  const vipProfileCount = useMemo(
+    () =>
+      realProfiles.filter((p) => p.priorityTag === 'urgent' || p.priorityTag === 'medical').length,
+    [realProfiles]
+  );
+  const visibleRealProfiles = useMemo(() => {
+    const q = profileSearch.trim().toLowerCase();
+    const filtered = !q
+      ? realProfiles
+      : realProfiles.filter((p) => {
+          const hay = [
+            p.label,
+            p.applicantName,
+            p.phone,
+            p.email,
+            p.extractedApplicant?.fullName || '',
+            p.extractedApplicant?.passportNo || '',
+            p.extractedApplicant?.bgdrNo || '',
+          ]
+            .join(' ')
+            .toLowerCase();
+          return hay.includes(q);
+        });
+    if (pinnedSet.size === 0) return filtered;
+    const pinned = filtered.filter((p) => pinnedSet.has(p.id));
+    const rest = filtered.filter((p) => !pinnedSet.has(p.id));
+    return [...pinned, ...rest];
+  }, [realProfiles, profileSearch, pinnedSet]);
   const profile = activeProfile.isDemo && realProfiles.length > 0 ? realProfiles[0] : activeProfile;
   const state = profileStates[profile.id] || {
     stage: 'idle' as AutomationStage,
@@ -724,13 +808,34 @@ export function RunConsole({
     confirmed: t.stageConfirmed,
   };
 
+  const logProfileOptions = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const l of logs) {
+      if (!l.profileId || seen.has(l.profileId)) continue;
+      seen.set(l.profileId, l.profileLabel || l.profileId);
+    }
+    return Array.from(seen.entries()).map(([id, label]) => ({id, label}));
+  }, [logs]);
+
   const filteredLogs = useMemo(() => {
-    if (logFilter === 'all') return logs;
-    return logs.filter((l) => l.level === logFilter);
-  }, [logs, logFilter]);
+    const q = logSearch.trim().toLowerCase();
+    return logs.filter((l) => {
+      if (logFilter !== 'all' && l.level !== logFilter) return false;
+      if (logProfileFilter !== 'all' && l.profileId !== logProfileFilter) return false;
+      if (q) {
+        const hay = `${l.messageEn} ${l.messageBn} ${l.profileLabel} ${l.level} ${l.timestamp}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [logs, logFilter, logProfileFilter, logSearch]);
+
+  const hasActiveLogFilter =
+    logFilter !== 'all' || logProfileFilter !== 'all' || logSearch.trim().length > 0;
 
   const exportLogs = () => {
-    const content = logs
+    const source = filteredLogs.length > 0 ? filteredLogs : logs;
+    const content = source
       .map(
         (l) =>
           `[${l.timestamp}] [${l.level.toUpperCase()}] [${l.profileLabel}] ${
@@ -742,7 +847,7 @@ export function RunConsole({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `slot-master-log.txt`;
+    a.download = hasActiveLogFilter ? 'slot-master-log-filtered.txt' : 'slot-master-log.txt';
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -890,6 +995,25 @@ export function RunConsole({
                 ? 'Select All'
                 : 'সব নির্বাচন'}
             </button>
+            {onSelectVipProfiles && vipProfileCount > 0 && (
+              <button
+                type="button"
+                onClick={onSelectVipProfiles}
+                title={
+                  lang === 'en'
+                    ? 'Select all urgent/medical VIP profiles in 1 click'
+                    : 'সব জরুরি/মেডিকেল VIP প্রোফাইল ১ ক্লিকে নির্বাচন করুন'
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/12 hover:bg-amber-500/20 px-2.5 py-1.5 text-xs font-bold text-amber-800 dark:text-amber-300 cursor-pointer whitespace-nowrap"
+              >
+                <Star className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {lang === 'en'
+                    ? `Select VIP (${vipProfileCount})`
+                    : `VIP নির্বাচন (${vipProfileCount})`}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onHitSelectedSignIn}
@@ -967,6 +1091,25 @@ export function RunConsole({
                   : 'সব পজ'}
               </span>
             </button>
+            {onRetryAllStuck && stuckProfileCount > 0 && (
+              <button
+                type="button"
+                onClick={onRetryAllStuck}
+                title={
+                  lang === 'en'
+                    ? 'Resume & retry all paused or stuck profiles in priority order'
+                    : 'পজ বা আটকে থাকা সব প্রোফাইল প্রায়োরিটি অনুযায়ী ১ ক্লিকে চালু করুন'
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/60 bg-sky-500/15 hover:bg-sky-500/25 px-2.5 py-1.5 text-xs font-bold text-sky-800 dark:text-sky-200 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {lang === 'en'
+                    ? `Retry Stuck (${stuckProfileCount})`
+                    : `আটকা রিট্রাই (${stuckProfileCount})`}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onStopAllRunning}
@@ -974,6 +1117,11 @@ export function RunConsole({
             >
               <span>{lang === 'en' ? 'Stop All' : 'সব স্টপ'}</span>
             </button>
+            <span className="hidden xl:inline text-[10px] font-mono text-slate-400 dark:text-slate-500 whitespace-nowrap ml-1">
+              {lang === 'en'
+                ? 'Alt+S Start/Pause · Alt+P Pause All · Alt+Y Retry'
+                : 'Alt+S চালু/পজ · Alt+P সব পজ · Alt+Y রিট্রাই'}
+            </span>
             <button
               type="button"
               onClick={onAddProfile}
@@ -1272,8 +1420,17 @@ export function RunConsole({
           </div>
         )}
 
+        {/* Live 5-Step Automation Debugger, 1-Click Retry, Selector Picker & Mini-HUD Toggle */}
+        <IvacStepDebuggerBar
+          lang={lang}
+          liveTabStages={liveTabStages}
+          miniHudMode={miniHudMode}
+          onToggleMiniHudMode={toggleMiniHudMode}
+          onLog={onLog}
+        />
+
         {/* Cron-Style Scheduling Timer */}
-        {!dropFocusMode && (
+        {!hideSecondaryPanels && (
           <ScheduleTimerBar
             lang={lang}
             schedule={schedule}
@@ -1285,7 +1442,7 @@ export function RunConsole({
         )}
 
         {/* Smart Retry Presets & Adaptive Auto-Cooldown Bar */}
-        {!dropFocusMode && (
+        {!hideSecondaryPanels && (
           <SmartRetryBar
             lang={lang}
             config={smartRetry}
@@ -1306,7 +1463,7 @@ export function RunConsole({
         )}
 
         {/* Express Slot-Lock, Collision Guard & Payment Session Cookie Recovery Bar */}
-        {(!dropFocusMode ||
+        {(!hideSecondaryPanels ||
           Boolean(liveSlotLockHold && liveSlotLockHold.expiresAt > otpTimerNow) ||
           Boolean(
             paymentRecoverySnapshot &&
@@ -1393,7 +1550,7 @@ export function RunConsole({
         )}
 
         {/* Pre-Drop Readiness Check & Cookie Expiry Warning */}
-        {(!dropFocusMode || preStartWarningActive) && (
+        {(!hideSecondaryPanels || preStartWarningActive) && (
           <div id="pre-drop-readiness-anchor">
           <PreDropReadinessBar
             lang={lang}
@@ -1419,6 +1576,7 @@ export function RunConsole({
             onEditProfile={onEditProfile}
             onOpenVault={onOpenVault}
             onOpenCookiesSettings={onOpenCookiesSettings}
+            onOpenBackup={onOpenBackup}
           />
           </div>
         )}
@@ -1505,8 +1663,60 @@ export function RunConsole({
           />
         )}
 
+        {/* Distinct Alert Banner When OTP Arrives for a Background (Non-Active) Profile */}
+        {backgroundOtpBanner && (
+          <div
+            role="status"
+            className="rounded-lg border border-indigo-500/50 bg-indigo-500/10 dark:bg-indigo-950/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <KeyRound className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              <div className="min-w-0 text-xs">
+                <span className="font-bold text-indigo-900 dark:text-indigo-100">
+                  {lang === 'en'
+                    ? `OTP received for "${backgroundOtpBanner.profileLabel}"`
+                    : `"${backgroundOtpBanner.profileLabel}" প্রোফাইলে OTP এসেছে`}
+                </span>
+                <span className="ml-2 font-mono font-bold tabular-nums text-indigo-700 dark:text-indigo-300">
+                  {backgroundOtpBanner.otpCode}
+                </span>
+                <span className="ml-1.5 text-[11px] text-indigo-700/80 dark:text-indigo-300/80">
+                  · {backgroundOtpBanner.kind === 'payment'
+                    ? lang === 'en'
+                      ? 'Payment OTP'
+                      : 'পেমেন্ট OTP'
+                    : lang === 'en'
+                    ? 'Login OTP'
+                    : 'লগইন OTP'}
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {onSelectBackgroundOtpProfile && (
+                <button
+                  type="button"
+                  onClick={() => onSelectBackgroundOtpProfile(backgroundOtpBanner.profileId)}
+                  className="h-7 rounded-md bg-indigo-600 hover:bg-indigo-500 px-2.5 text-[11px] font-bold text-white cursor-pointer whitespace-nowrap"
+                >
+                  {lang === 'en' ? 'Open Profile' : 'প্রোফাইল দেখুন'}
+                </button>
+              )}
+              {onDismissBackgroundOtpBanner && (
+                <button
+                  type="button"
+                  onClick={onDismissBackgroundOtpBanner}
+                  aria-label={lang === 'en' ? 'Dismiss OTP alert' : 'বন্ধ করুন'}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-indigo-500/40 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-500/15 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Concurrent Multi-Profile OTP Queue & SIM-Number Auto Routing Filter */}
-        {!dropFocusMode || otpQueue.length > 0 ? (
+        {!hideSecondaryPanels || otpQueue.length > 0 ? (
           onSimFilterChange && onStrictSimOnlyChange ? (
             <OtpQueueStrip
               lang={lang}
@@ -1569,8 +1779,8 @@ export function RunConsole({
                 </div>
                 <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90">
                   {lang === 'en'
-                    ? 'Solve the checkbox in the IVAC tab — automation will resume automatically as soon as it clears.'
-                    : 'IVAC ট্যাবে গিয়ে ক্যাপচাটি টিক দিন — সমাধান হওয়া মাত্রই অটোমেশন নিজে থেকেই আবার চালু হবে।'}
+                    ? 'Only this profile is paused — other queued profiles keep running. Solve the checkbox to auto-resume.'
+                    : 'শুধুমাত্র এই প্রোফাইলটি পজ আছে — কিউয়ের অন্য প্রোফাইলগুলো চলছে। ক্যাপচা সমাধান করলেই এটি নিজে থেকেই চালু হবে।'}
                 </p>
               </div>
             </div>
@@ -2141,6 +2351,12 @@ export function RunConsole({
                               {lang === 'en' ? 'ID BLOCK' : 'ID ব্লক'}
                             </span>
                           )}
+                          {!p.isDemo && pinnedSet.has(p.id) && (
+                            <Pin
+                              className="h-3 w-3 text-amber-500 fill-amber-500/80 shrink-0"
+                              aria-label={lang === 'en' ? 'Pinned profile' : 'পিন করা প্রোফাইল'}
+                            />
+                          )}
                           <span
                             className={`text-[11px] font-bold truncate ${
                               p.isDemo
@@ -2245,6 +2461,29 @@ export function RunConsole({
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                        {!p.isDemo && (
+                          <button
+                            type="button"
+                            onClick={() => setPinnedIds(togglePinnedProfileId(p.id))}
+                            title={
+                              pinnedSet.has(p.id)
+                                ? lang === 'en'
+                                  ? 'Unpin from top'
+                                  : 'টপ থেকে আনপিন করুন'
+                                : lang === 'en'
+                                ? 'Pin to top of queue'
+                                : 'কিউর টপে পিন করুন'
+                            }
+                            aria-label={pinnedSet.has(p.id) ? `Unpin ${p.label}` : `Pin ${p.label}`}
+                            className={`p-1 rounded-md border cursor-pointer transition-colors ${
+                              pinnedSet.has(p.id)
+                                ? 'border-amber-500/50 bg-amber-500/15 text-amber-600 dark:text-amber-300 hover:bg-amber-500/25'
+                                : 'border-slate-300 dark:border-slate-700 bg-white/85 dark:bg-[#0F1B2B] text-slate-400 hover:text-amber-600 dark:hover:text-amber-300 hover:border-amber-500/40'
+                            }`}
+                          >
+                            <Pin className={`h-3 w-3 ${pinnedSet.has(p.id) ? 'fill-current' : ''}`} />
+                          </button>
+                        )}
                         {inExt ? (
                           <button
                             type="button"
@@ -2894,10 +3133,45 @@ export function RunConsole({
                   </button>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
-                  <AnimatePresence mode="popLayout">
-                    {realProfiles.map((p, idx) => renderProfileCard(p, idx))}
-                  </AnimatePresence>
+                <div className="space-y-3">
+                  <div className="relative max-w-md">
+                    <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={profileSearch}
+                      onChange={(e) => setProfileSearch(e.target.value)}
+                      placeholder={
+                        lang === 'en'
+                          ? 'Search profile by name, phone, passport, BGDR, or email...'
+                          : 'প্রোফাইল নাম, ফোন, পাসপোর্ট, BGDR বা ইমেইল দিয়ে খুঁজুন...'
+                      }
+                      aria-label={lang === 'en' ? 'Search profiles' : 'প্রোফাইল খুঁজুন'}
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] pl-8 pr-8 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
+                    />
+                    {profileSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setProfileSearch('')}
+                        aria-label={lang === 'en' ? 'Clear search' : 'সার্চ মুছুন'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  {visibleRealProfiles.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 p-5 text-center text-xs text-slate-500 dark:text-slate-400">
+                      {lang === 'en'
+                        ? `No profile matched "${profileSearch}".`
+                        : `"${profileSearch}"-এর সাথে কোনো প্রোফাইল মেলেনি।`}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+                      <AnimatePresence mode="popLayout">
+                        {visibleRealProfiles.map((p, idx) => renderProfileCard(p, idx))}
+                      </AnimatePresence>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -2907,7 +3181,7 @@ export function RunConsole({
       </section>
 
       {/* Date Server Update Auto-Detect & Self-Heal Full Report Panel */}
-      {!dropFocusMode && (
+      {!hideSecondaryPanels && (
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
@@ -3084,7 +3358,7 @@ export function RunConsole({
 
       {/* Main Split: Active Profile Control Surface + Live Log */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        <div className={dropFocusMode ? 'xl:col-span-12 space-y-5' : 'xl:col-span-7 space-y-5'}>
+        <div className={hideSecondaryPanels ? 'xl:col-span-12 space-y-5' : 'xl:col-span-7 space-y-5'}>
           {/* Slot Found & Payment Gateway Auto-OTP Panel */}
           <AnimatePresence>
             {!profile.isDemo && (state.foundDate || state.stage === 'payment' || state.stage === 'confirmed') && (
@@ -3350,7 +3624,7 @@ export function RunConsole({
         </div>
 
         {/* Right Column: Live Activity Log */}
-        {!dropFocusMode && (
+        {!hideSecondaryPanels && (
         <aside className="xl:col-span-5 space-y-5">
           <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1624] flex flex-col h-[500px]">
             <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-3">
@@ -3396,6 +3670,58 @@ export function RunConsole({
                     {cat === 'all' ? t.allLogs : cat}
                   </button>
                 ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[140px]">
+                  <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={logSearch}
+                    onChange={(e) => setLogSearch(e.target.value)}
+                    placeholder={lang === 'en' ? 'Search logs...' : 'লগে খুঁজুন...'}
+                    aria-label={lang === 'en' ? 'Search activity logs' : 'অ্যাক্টিভিটি লগ খুঁজুন'}
+                    className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] pl-8 pr-7 py-1 text-[11px] text-slate-800 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                  />
+                  {logSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setLogSearch('')}
+                      aria-label={lang === 'en' ? 'Clear log search' : 'সার্চ মুছুন'}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+                {logProfileOptions.length > 1 && (
+                  <select
+                    value={logProfileFilter}
+                    onChange={(e) => setLogProfileFilter(e.target.value)}
+                    aria-label={lang === 'en' ? 'Filter logs by profile' : 'প্রোফাইল অনুযায়ী লগ ফিল্টার'}
+                    className="max-w-[150px] rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#070E17] px-2 py-1 text-[11px] text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-emerald-500 cursor-pointer"
+                  >
+                    <option value="all">{lang === 'en' ? 'All Profiles' : 'সব প্রোফাইল'}</option>
+                    {logProfileOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {hasActiveLogFilter && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLogFilter('all');
+                      setLogProfileFilter('all');
+                      setLogSearch('');
+                    }}
+                    className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer whitespace-nowrap"
+                  >
+                    {lang === 'en' ? 'Reset' : 'রিসেট'}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -3451,7 +3777,7 @@ export function RunConsole({
       </div>
 
       {/* Live Slot Opening History Chart by Center */}
-      {!dropFocusMode && onLogManualSlotOpening && onClearSlotDropHistory && (
+      {!hideSecondaryPanels && onLogManualSlotOpening && onClearSlotDropHistory && (
         <SlotDropHistoryChart
           lang={lang}
           entries={slotDropHistory}
@@ -3462,7 +3788,7 @@ export function RunConsole({
       )}
 
       {/* Agency Monthly Revenue & Operator Leaderboard Dashboard */}
-      {!dropFocusMode && onSelectActiveOperator && onAddOperator && onRemoveOperator && (
+      {!hideSecondaryPanels && onSelectActiveOperator && onAddOperator && onRemoveOperator && (
         <AgencyFinanceDashboard
           lang={lang}
           records={bookingHistory}
@@ -3477,13 +3803,14 @@ export function RunConsole({
       )}
 
       {/* Local Booking History & 1-Click Printable Client Receipts */}
-      {!dropFocusMode && (
+      {!hideSecondaryPanels && (
         <BookingHistoryCard
           lang={lang}
           records={bookingHistory}
           onUpdateRecord={onUpdateBookingRecord}
           onDeleteRecord={onDeleteBookingRecord}
           onClearAll={onClearBookingHistory}
+          onRetrySlipBackup={onRetrySlipBackup}
           onLog={(level, en, bn) => onLog(level, en, bn)}
         />
       )}

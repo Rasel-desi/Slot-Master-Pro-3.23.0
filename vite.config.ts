@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
+import {BUILD_APP_VERSION, formatBrandTitle} from './src/utils/appVersion.ts';
 
 export default defineConfig(() => {
   const isExtBuild = process.env.BUILD_TARGET === 'extension';
@@ -46,7 +47,7 @@ export default defineConfig(() => {
               ],
               manifest: {
                 id: '/',
-                name: 'Slot Master Pro 3.26.0',
+                name: formatBrandTitle(BUILD_APP_VERSION),
                 short_name: 'Slot Master',
                 description:
                   'Indian Visa slot booking assistant, multi-profile manager, encrypted payment vault, and Android OTP companion app.',
@@ -155,6 +156,7 @@ export default defineConfig(() => {
         'firebase/firestore',
         'jszip',
         'motion/react',
+        'recharts',
       ],
       exclude: ['pdfjs-dist'],
     },

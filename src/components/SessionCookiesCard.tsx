@@ -49,12 +49,28 @@ export function SessionCookiesCard({
     setCopiedCookies(false);
   }, [activeProfile.id, activeProfile.cookieString]);
 
-  // Live 1-second tick for cookie expiry countdown while saved cookies exist
+  // Adaptive tick for cookie expiry countdown while saved cookies exist (skips hidden tabs)
   useEffect(() => {
     if (!activeProfile.cookieString.trim()) return;
     setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
+    const id = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setNowMs(Date.now());
+    }, 5000);
+    const onVis = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        setNowMs(Date.now());
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVis);
+    }
+    return () => {
+      window.clearInterval(id);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVis);
+      }
+    };
   }, [activeProfile.cookieString, activeProfile.cookieUpdatedAt]);
 
   const health = useMemo(

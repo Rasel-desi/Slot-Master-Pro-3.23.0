@@ -51,8 +51,24 @@ export function ScheduleTimerBar({
   useEffect(() => {
     if (!schedule.enabled && !expanded) return;
     setNowTick(new Date());
-    const id = window.setInterval(() => setNowTick(new Date()), 1000);
-    return () => window.clearInterval(id);
+    const id = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setNowTick(new Date());
+    }, 1000);
+    const onVis = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        setNowTick(new Date());
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVis);
+    }
+    return () => {
+      window.clearInterval(id);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVis);
+      }
+    };
   }, [schedule.enabled, expanded]);
 
   const cronValid =

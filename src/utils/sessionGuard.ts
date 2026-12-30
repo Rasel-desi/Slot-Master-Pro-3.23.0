@@ -180,7 +180,10 @@ export function startLocalTabGuard(opts: {
     // ignore
   }
 
-  const intervalId = window.setInterval(() => evaluate(true), 3500);
+  const intervalId = window.setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    evaluate(true);
+  }, 5000);
 
   const claimTakeover = () => {
     takenOverByOther = false;

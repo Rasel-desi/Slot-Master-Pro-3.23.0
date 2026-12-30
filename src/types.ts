@@ -6,6 +6,7 @@ export type ActiveTab =
   | 'profiles'
   | 'demo'
   | 'vault'
+  | 'analytics'
   | 'android'
   | 'extension'
   | 'settings';
@@ -207,6 +208,8 @@ export interface PaymentSlipRecord {
   downloadedSlipFileName?: string;
   downloadedSlipSourceUrl?: string;
   autoDownloadedAt?: string;
+  slipDownloadStatus?: 'downloaded' | 'pending_retry' | 'failed';
+  slipDownloadAttempts?: number;
   confirmedAt: string; // ISO string
 }
 

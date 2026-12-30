@@ -348,7 +348,11 @@ async function buildProfilePdfBundle(profile: ProfileSettings): Promise<SyncedEx
         slotIndex: slot.slotIndex,
         fileId: slot.fileId,
         fileName: slot.fileName || stored.name || `webfile-${slot.slotIndex + 1}.pdf`,
-        bgdrNo: slot.extractedApplicant?.bgdrNo || profile.extractedApplicant?.bgdrNo || '',
+        // Never inherit primary applicant's BGDR onto secondary family-member slots;
+        // doing so causes multi-PDF upload to falsely mark PDF #2+ as confirmed after PDF #1 uploads.
+        bgdrNo:
+          slot.extractedApplicant?.bgdrNo ||
+          (slot.slotIndex === 0 ? profile.extractedApplicant?.bgdrNo || '' : ''),
         base64,
       });
     } catch {
@@ -366,7 +370,8 @@ async function buildProfilePdfBundle(profile: ProfileSettings): Promise<SyncedEx
 export async function syncExtProfilePdfs(
   profile: ProfileSettings,
   allProfiles?: ProfileSettings[],
-  force = false
+  force = false,
+  options?: {forceConfirmContinue?: boolean; autoUploadQueue?: boolean}
 ): Promise<void> {
   if (!isChromeExtension() || !isExtContextValid()) return;
   const targets =
@@ -443,6 +448,8 @@ export async function syncExtProfilePdfs(
       sendExtMessage({
         type: 'SYNC_PDFS_TO_TABS',
         activeProfilePdfs: activeBundle,
+        forceConfirmContinue: Boolean(options?.forceConfirmContinue),
+        autoUploadQueue: Boolean(options?.autoUploadQueue),
       });
     }
   } catch {
@@ -1194,6 +1201,99 @@ export function openSafeExternalUrl(rawUrl: string): boolean {
 
 export function requestExtLiveDateServerCheck(): void {
   sendExtMessage({type: 'CHECK_LIVE_DATE_SERVER'});
+}
+
+export type LiveDebugStepKey =
+  | 'signin_otp'
+  | 'confirm_modal'
+  | 'pdf_upload'
+  | 'confirm_details_save'
+  | 'date_booking';
+
+export interface LiveStepDebugState {
+  stepKey: LiveDebugStepKey;
+  status: 'idle' | 'running' | 'waiting' | 'ok' | 'stuck';
+  hintEn: string;
+  hintBn: string;
+  retryCount: number;
+  url?: string;
+  tabId?: number;
+  customMapped?: boolean;
+  ts: number;
+}
+
+export type CustomSelectorMap = Partial<Record<LiveDebugStepKey, string>>;
+
+export async function readExtStepDebuggerState(): Promise<{
+  debug: LiveStepDebugState | null;
+  selectors: CustomSelectorMap;
+}> {
+  if (!isChromeExtension() || !isExtContextValid()) {
+    return {debug: null, selectors: {}};
+  }
+  const ch = getChrome();
+  if (!ch?.storage?.local?.get) return {debug: null, selectors: {}};
+  try {
+    const res = await ch.storage.local.get(['liveStepDebug', 'customSelectorMap']);
+    const debug =
+      res?.liveStepDebug && typeof res.liveStepDebug === 'object'
+        ? (res.liveStepDebug as LiveStepDebugState)
+        : null;
+    const selectors =
+      res?.customSelectorMap && typeof res.customSelectorMap === 'object'
+        ? (res.customSelectorMap as CustomSelectorMap)
+        : {};
+    return {debug, selectors};
+  } catch {
+    return {debug: null, selectors: {}};
+  }
+}
+
+export function retryExtCurrentStep(stepKey?: LiveDebugStepKey): void {
+  sendExtMessage({type: 'RETRY_CURRENT_STEP', stepKey: stepKey || ''});
+}
+
+export function startExtSelectorPicker(stepKey: LiveDebugStepKey): void {
+  sendExtMessage({type: 'START_SELECTOR_PICKER', stepKey});
+}
+
+export function resetExtCustomSelector(stepKey?: LiveDebugStepKey): void {
+  sendExtMessage({type: 'RESET_CUSTOM_SELECTOR', stepKey: stepKey || ''});
+}
+
+export function subscribeExtStepDebugger(handlers: {
+  onDebugChange?: (debug: LiveStepDebugState | null) => void;
+  onSelectorsChange?: (selectors: CustomSelectorMap) => void;
+}): () => void {
+  if (!isChromeExtension() || !isExtContextValid()) return () => {};
+  const ch = getChrome();
+  if (!ch?.storage?.onChanged?.addListener) return () => {};
+  const listener = (
+    changes: Record<string, {oldValue?: unknown; newValue?: unknown}>,
+    areaName: string
+  ) => {
+    if (areaName !== 'local') return;
+    if (changes.liveStepDebug && handlers.onDebugChange) {
+      const next = changes.liveStepDebug.newValue;
+      handlers.onDebugChange(
+        next && typeof next === 'object' ? (next as LiveStepDebugState) : null
+      );
+    }
+    if (changes.customSelectorMap && handlers.onSelectorsChange) {
+      const next = changes.customSelectorMap.newValue;
+      handlers.onSelectorsChange(
+        next && typeof next === 'object' ? (next as CustomSelectorMap) : {}
+      );
+    }
+  };
+  ch.storage.onChanged.addListener(listener);
+  return () => {
+    try {
+      ch.storage?.onChanged?.removeListener?.(listener);
+    } catch {
+      // Ignore invalidated context
+    }
+  };
 }
 
 export function subscribeExtStorageEvents(handlers: {

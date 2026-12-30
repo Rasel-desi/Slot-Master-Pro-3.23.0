@@ -28,6 +28,10 @@ export interface ExtensionUpdateInfo {
     availableDates: string[];
     recommendedRetrySec: number;
   };
+  smokeCheck?: {
+    ok: boolean;
+    checks: Array<{name: string; ok: boolean; detail?: string}>;
+  };
   error?: string;
 }
 
@@ -392,6 +396,7 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
     builtAt?: string;
     fileCount?: number;
     dateServer?: ExtensionUpdateInfo['dateServer'];
+    smokeCheck?: ExtensionUpdateInfo['smokeCheck'];
     error?: string;
   };
 
@@ -532,6 +537,7 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
     authRequired: serverIsOlderThanInstalled && anyAuthRequired,
     checkedAt,
     dateServer: data.dateServer,
+    smokeCheck: data.smokeCheck,
   };
 }
 

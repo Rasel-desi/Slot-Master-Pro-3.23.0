@@ -109,6 +109,11 @@ export function WebfileRetryProgressPanel({
                   ? 'Auto-retry OFF'
                   : 'অটো-রিট্রাই বন্ধ'}
               </span>
+              {activeProgress.totalConfigured > 1 && (
+                <span className="font-mono text-[10px] font-semibold text-cyan-700 dark:text-cyan-400">
+                  · {lang === 'en' ? 'Sequential + Auto-Confirm' : 'সিরিয়াল + অটো-কনফার্ম'}
+                </span>
+              )}
             </div>
           </div>
         </div>

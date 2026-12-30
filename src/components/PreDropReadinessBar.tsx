@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronUp,
   Cookie,
+  DatabaseBackup,
   ExternalLink,
   Flame,
   KeyRound,
@@ -13,7 +14,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import {useMemo} from 'react';
+import {useEffect, useMemo, useState} from 'react';
 import type {Language, ProfileSettings, ScheduleConfig, VaultCredential} from '../types';
 import {analyzeProfileCookies} from '../utils/cookieHealth';
 import {normalizeDateToIso} from '../utils/pdfExtractor';
@@ -309,6 +310,7 @@ interface PreDropReadinessBarProps {
   onEditProfile: (profileId: string) => void;
   onOpenVault: () => void;
   onOpenCookiesSettings: (profileId: string) => void;
+  onOpenBackup?: () => void;
 }
 
 export function PreDropReadinessBar({
@@ -331,7 +333,35 @@ export function PreDropReadinessBar({
   onEditProfile,
   onOpenVault,
   onOpenCookiesSettings,
+  onOpenBackup,
 }: PreDropReadinessBarProps) {
+  const [lastBackupMs, setLastBackupMs] = useState<number>(() => {
+    try {
+      return Number(window.localStorage.getItem('smp_last_backup_at_v1') || 0);
+    } catch {
+      return 0;
+    }
+  });
+
+  useEffect(() => {
+    const syncBackupTs = () => {
+      try {
+        setLastBackupMs(Number(window.localStorage.getItem('smp_last_backup_at_v1') || 0));
+      } catch {
+        // ignore storage errors
+      }
+    };
+    window.addEventListener('smp:backup-saved', syncBackupTs);
+    window.addEventListener('storage', syncBackupTs);
+    return () => {
+      window.removeEventListener('smp:backup-saved', syncBackupTs);
+      window.removeEventListener('storage', syncBackupTs);
+    };
+  }, []);
+
+  const backupAgeHours = lastBackupMs > 0 ? Math.max(0, (nowMs - lastBackupMs) / (60 * 60 * 1000)) : null;
+  const isBackupOverdue = backupAgeHours === null || backupAgeHours >= 24;
+
   const report = useMemo(
     () =>
       evaluateProfilesReadiness(
@@ -444,6 +474,52 @@ export function PreDropReadinessBar({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {onOpenBackup && isBackupOverdue && (
+            <button
+              type="button"
+              onClick={onOpenBackup}
+              title={
+                backupAgeHours === null
+                  ? lang === 'en'
+                    ? 'No encrypted backup saved yet — click to back up before drop'
+                    : 'এখনো কোনো ব্যাকআপ নেওয়া হয়নি — ড্রপের আগে ব্যাকআপ নিন'
+                  : lang === 'en'
+                  ? `Last backup was ${Math.floor(backupAgeHours)}h ago`
+                  : `সর্বশেষ ব্যাকআপ ${Math.floor(backupAgeHours)} ঘন্টা আগে`
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-indigo-500/45 bg-indigo-500/12 hover:bg-indigo-500/20 px-2.5 py-1 text-[11px] font-bold text-indigo-800 dark:text-indigo-200 cursor-pointer whitespace-nowrap"
+            >
+              <DatabaseBackup className="h-3 w-3 shrink-0" />
+              <span>{lang === 'en' ? 'Backup Due' : 'ব্যাকআপ নিন'}</span>
+            </button>
+          )}
+          {!allCriticalOk || hasCookieAlert || !vaultUnlocked ? (
+            <button
+              type="button"
+              onClick={() => {
+                const firstCritical = report.items.find((i) => i.missingCritical.length > 0);
+                if (firstCritical) {
+                  onEditProfile(firstCritical.profile.id);
+                  return;
+                }
+                const firstCookie = report.items.find(
+                  (i) => i.cookieStatus === 'expired' || i.cookieStatus === 'expiring_soon'
+                );
+                if (firstCookie) {
+                  onOpenCookiesSettings(firstCookie.profile.id);
+                  return;
+                }
+                if (!vaultUnlocked) {
+                  onOpenVault();
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 px-2.5 py-1 text-[11px] font-bold text-amber-900 dark:text-amber-200 cursor-pointer whitespace-nowrap"
+            >
+              <Pencil className="h-3 w-3 shrink-0" />
+              <span>{lang === 'en' ? '1-Click Fix' : '১-ক্লিকে ঠিক করুন'}</span>
+            </button>
+          ) : null}
+
           {triggeredBeforeStart && !allCriticalOk && (
             <>
               <button

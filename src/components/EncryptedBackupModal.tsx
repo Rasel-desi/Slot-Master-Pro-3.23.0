@@ -189,6 +189,12 @@ export function EncryptedBackupModal({
       });
       const envelope = await encryptBackupPayload(payload, passphrase);
       const fileName = downloadEncryptedBackupFile(envelope);
+      try {
+        window.localStorage.setItem('smp_last_backup_at_v1', String(Date.now()));
+        window.dispatchEvent(new Event('smp:backup-saved'));
+      } catch {
+        // ignore storage errors
+      }
 
       // Clear passphrases from component memory immediately
       setPassphrase('');
