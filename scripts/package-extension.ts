@@ -21,9 +21,8 @@ const OUTPUT_ZIP_PATH = path.join(ROOT_DIR, 'Slot-Master-Pro-Extension.zip');
 const DEFAULT_RELAY_ORIGIN =
   process.env.APP_URL?.replace(/\/+$/, '') ||
   'https://ais-pre-2dbncrn7wj7ufgxnr5pyhz-984495279464.asia-southeast1.run.app';
-const DEFAULT_UPDATE_ORIGIN =
-  process.env.DEV_APP_URL?.replace(/\/+$/, '') ||
-  'https://ais-dev-2dbncrn7wj7ufgxnr5pyhz-984495279464.asia-southeast1.run.app';
+// Point directly to the public zero-login origin so in-extension updates never require Web Portal sign-in
+const DEFAULT_UPDATE_ORIGIN = DEFAULT_RELAY_ORIGIN;
 
 const PORTAL_MATCHES = [
   'https://appointment.ivacbd.com/*',
@@ -85,7 +84,9 @@ async function packageExtension() {
     .update(`${BUILD_APP_VERSION}|${builtAt}`)
     .digest('hex')
     .slice(0, 8);
-  const buildId = `${BUILD_APP_VERSION}-${shortHash}`;
+  const buildRev = 1000 + (parseInt(shortHash.slice(0, 4), 16) % 59000);
+  const manifestVersion = `${BUILD_APP_VERSION}.${buildRev}`;
+  const buildId = `${manifestVersion}-${shortHash.slice(0, 4)}`;
   const brandName = formatBrandTitle(BUILD_APP_VERSION);
 
   const hostPermissions = Array.from(
@@ -106,7 +107,7 @@ async function packageExtension() {
   const manifest = {
     manifest_version: 3,
     name: brandName,
-    version: BUILD_APP_VERSION,
+    version: manifestVersion,
     version_name: buildId,
     author: 'মোঃ মনিরুজ্জামান রাসেল (017rasel@gmail.com | WhatsApp: 01740610375)',
     description: `${brandName} — Indian Visa appointment assistant, analytics dashboard, multi-profile webfile PDF uploader, encrypted payment vault, payment slip generator, and Android OTP bridge.`,
@@ -183,7 +184,7 @@ async function packageExtension() {
     `window.__SLOT_MASTER_API_BASE__ = ${JSON.stringify(DEFAULT_RELAY_ORIGIN)};\n` +
     `window.__SLOT_MASTER_UPDATE_ORIGIN__ = ${JSON.stringify(DEFAULT_UPDATE_ORIGIN)};\n` +
     `window.__SLOT_MASTER_BUILD_ID__ = ${JSON.stringify(buildId)};\n` +
-    `window.__SLOT_MASTER_MANIFEST_VERSION__ = ${JSON.stringify(BUILD_APP_VERSION)};\n` +
+    `window.__SLOT_MASTER_MANIFEST_VERSION__ = ${JSON.stringify(manifestVersion)};\n` +
     `window.__SLOT_MASTER_BUILT_AT__ = ${JSON.stringify(builtAt)};\n` +
     `(function(){try{document.documentElement.classList.add('ext-mode');var p=new URLSearchParams(location.search).get('mode');` +
     `if(p!=='window'&&p!=='tab'&&p!=='sidepanel'){document.documentElement.classList.add('ext-popup-mode');}` +

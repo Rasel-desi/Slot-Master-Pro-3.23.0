@@ -35,19 +35,14 @@ import {
   openSafeExternalUrl,
   reloadChromeExtension,
   requestExtSyncLiveRules,
-  requestExtSyncLiveRulesAsync,
   sendExtMessage,
 } from '../utils/extRuntime';
 import {
-  checkExtensionUpdate,
   clearRememberedExtensionDir,
   getActiveUpdateOrigin,
-  hasRememberedDirPermission,
   isDirectFolderUpdateSupported,
-  isExtensionSidePanel,
   isNarrowExtensionPopup,
   loadRememberedExtensionDir,
-  needsFullTabForFolderPicker,
   openExtensionUpdaterTab,
   performDirectFolderUpdate,
   type DirectUpdateProgress,
@@ -145,52 +140,17 @@ export function ExtensionShowcase({
   const handleDirectFolderUpdate = async (forceRepick = false) => {
     setUpdatingFolder(true);
     setUpdateMessage(null);
+    setNeedsSessionHelp(false);
     try {
-      if (inExtension && !forceRepick) {
-        setUpdateProgress({phase: 'downloading', written: 0, total: 0});
-        const [latestCheck, rulesSync] = await Promise.all([
-          checkExtensionUpdate(),
-          requestExtSyncLiveRulesAsync(getActiveUpdateOrigin()),
-        ]);
-        if (latestCheck.ok && !latestCheck.updateAvailable) {
-          setUpdateMessage({
-            kind: 'success',
-            text:
-              lang === 'en'
-                ? `Extension is already on the latest build (${latestCheck.latestBuildId || installedBuildId})${rulesSync.ok ? ' & live IVAC rules synced!' : '!'} No folder action needed.`
-                : `এক্সটেনশন ইতিমধ্যেই সর্বশেষ ভার্সনে (${latestCheck.latestBuildId || installedBuildId}) আছে${rulesSync.ok ? ' এবং লাইভ রুলস এক্সটেনশনেই সিঙ্ক হয়েছে!' : '!'} কোনো ফোল্ডার বাছাইয়ের প্রয়োজন নেই।`,
-          });
-          return;
-        }
-      }
 
-      if (inExtension) {
-        const permInfo = forceRepick
-          ? {saved: false, granted: false, folderName: ''}
-          : await hasRememberedDirPermission();
-        const inSidePanel = isExtensionSidePanel();
-        if (inSidePanel && !permInfo.saved && !forceRepick) {
-          await requestExtSyncLiveRulesAsync(getActiveUpdateOrigin());
-          setUpdateMessage({
-            kind: 'success',
-            text:
-              lang === 'en'
-                ? 'Updated live automation rules right inside the sidebar extension — no separate tab opened and no folder saved.'
-                : 'কোনো আলাদা ট্যাব বা ফোল্ডার সেভ ছাড়াই সাইডবার এক্সটেনশনের ভেতরেই লাইভ আপডেট/রুলস সিঙ্ক সম্পন্ন হয়েছে।',
-          });
-          return;
-        }
-        const mustOpenTab =
-          !inSidePanel &&
-          ((isNarrowExtensionPopup() && !permInfo.granted) ||
-            (needsFullTabForFolderPicker() && !permInfo.saved));
-        if (mustOpenTab && openExtensionUpdaterTab()) {
+      if (inExtension && isNarrowExtensionPopup() && (!rememberedFolder || forceRepick)) {
+        if (openExtensionUpdaterTab()) {
           setUpdateMessage({
             kind: 'info',
             text:
               lang === 'en'
-                ? 'Opened full extension updater tab — click "Update Directly in Extension" there once to apply & auto-reload.'
-                : 'আপডেট সম্পন্ন করতে নতুন ট্যাব খোলা হয়েছে — ওই ট্যাবে "এক্সটেনশনেই সরাসরি আপডেট" বাটনে ১ বার ক্লিক করুন।',
+                ? 'Opened built-in extension updater tab (no web portal login needed) — click "Update Directly in Extension" there once to apply all new features & auto-reload.'
+                : 'এক্সটেনশনের নিজস্ব আপডেট ট্যাব খোলা হয়েছে (ওয়েব পোর্টাল লগইন লাগবে না) — ওই ট্যাবে "এক্সটেনশনেই সরাসরি আপডেট" বাটনে ১ বার ক্লিক করুন।',
           });
           return;
         }
@@ -207,8 +167,8 @@ export function ExtensionShowcase({
       setRememberedFolder(result.folderName);
       onLog(
         'success',
-        `Updated extension in-place to v${result.manifestVersion} (${result.buildId}, ${result.writtenCount} files).`,
-        `এক্সটেনশন সরাসরি v${result.manifestVersion} (${result.buildId})-এ ইন-প্লেস আপডেট সম্পন্ন হয়েছে।`
+        `Updated extension in-place to v${result.manifestVersion} (${result.buildId}, ${result.writtenCount} files) without web portal login.`,
+        `ওয়েব পোর্টাল লগইন ছাড়াই এক্সটেনশন সরাসরি v${result.manifestVersion} (${result.buildId})-এ ইন-প্লেস আপডেট সম্পন্ন হয়েছে।`
       );
 
       if (inExtension) {
@@ -231,14 +191,14 @@ export function ExtensionShowcase({
           kind: 'success',
           text:
             lang === 'en'
-              ? `Verified v${result.manifestVersion} (${result.buildId}, ${result.writtenCount} files) in "${result.folderName}". Reloading extension & activating new features...`
-              : `"${result.folderName}" ফোল্ডারে v${result.manifestVersion} (${result.writtenCount}টি ফাইল) আপডেট সম্পন্ন! এক্সটেনশন রিলোড হয়ে নতুন ফিচার চালু হচ্ছে...`,
+              ? `Verified v${result.manifestVersion} (${result.buildId}, ${result.writtenCount} files) in "${result.folderName}". Reloading extension & activating all new features...`
+              : `"${result.folderName}" ফোল্ডারে v${result.manifestVersion} (${result.writtenCount}টি ফাইল) আপডেট সম্পন্ন! এক্সটেনশন রিলোড হয়ে নতুন সকল ফিচার চালু হচ্ছে...`,
         });
         requestExtSyncLiveRules();
         sendExtMessage({type: 'PREPARE_EXT_RELOAD_AFTER_UPDATE', buildId: result.buildId});
         window.setTimeout(() => {
           reloadChromeExtension();
-        }, 700);
+        }, 650);
       } else {
         setUpdateMessage({
           kind: 'success',
@@ -251,24 +211,13 @@ export function ExtensionShowcase({
     } catch (err) {
       const errName = err instanceof DOMException ? err.name : '';
       if ((errName === 'SecurityError' || errName === 'NotAllowedError') && inExtension) {
-        if (isExtensionSidePanel()) {
-          await requestExtSyncLiveRulesAsync(getActiveUpdateOrigin());
+        if (openExtensionUpdaterTab()) {
           setUpdateMessage({
             kind: 'info',
             text:
               lang === 'en'
-                ? 'Live rules updated inside the sidebar without opening another tab.'
-                : 'অন্য কোনো ট্যাব না খুলেই সাইডবারে লাইভ রুলস আপডেট হয়েছে।',
-          });
-          return;
-        }
-        if (needsFullTabForFolderPicker() && openExtensionUpdaterTab()) {
-          setUpdateMessage({
-            kind: 'info',
-            text:
-              lang === 'en'
-                ? 'Chrome popup blocked folder selection — opened full updater tab automatically.'
-                : 'Chrome পপআপে ফোল্ডার বাছাই ব্লক ছিল — নতুন ট্যাবে আপডেটার খোলা হয়েছে।',
+                ? 'Opened built-in extension updater tab (no web portal login needed) — click Update there to install all new features.'
+                : 'ফোল্ডার বাছাইয়ের জন্য এক্সটেনশনের নিজস্ব আপডেট ট্যাব খোলা হয়েছে (ওয়েব পোর্টাল লগইন লাগবে না) — ওই ট্যাবে আপডেট চাপুন।',
           });
           return;
         }
@@ -288,7 +237,7 @@ export function ExtensionShowcase({
             : lang === 'en'
             ? 'Direct folder update failed.'
             : 'সরাসরি আপডেট করা যায়নি।';
-        if (inExtension) setNeedsSessionHelp(true);
+        if (inExtension && /session|auth|login|সেশন/i.test(msg)) setNeedsSessionHelp(true);
         setUpdateMessage({kind: 'error', text: msg});
         onLog('error', `Extension update failed: ${msg}`, `এক্সটেনশন আপডেট ব্যর্থ: ${msg}`);
       }
@@ -735,15 +684,15 @@ export function ExtensionShowcase({
               <button
                 type="button"
                 onClick={() => {
-                  const base = getActiveUpdateOrigin();
+                  const base = getActiveUpdateOrigin().replace('ais-dev-', 'ais-pre-');
                   openSafeExternalUrl(
-                    `${base}/api/extension/download-zip?t=${Date.now()}&rawOrigin=${encodeURIComponent(base)}`
+                    `${base}/Slot-Master-Pro-Extension.zip?t=${Date.now()}`
                   );
                 }}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-500/50 bg-white dark:bg-[#08101C] hover:bg-amber-50 dark:hover:bg-slate-800 px-3 text-[11px] font-bold text-amber-800 dark:text-amber-200 cursor-pointer"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 text-[11px] font-bold text-white cursor-pointer"
               >
                 <Download className="h-3.5 w-3.5" />
-                <span>{lang === 'en' ? 'Browser ZIP Download' : 'ব্রাউজারে ZIP ডাউনলোড'}</span>
+                <span>{lang === 'en' ? 'Direct ZIP (No Login)' : 'সরাসরি ZIP (লগইন ছাড়া)'}</span>
               </button>
             </div>
           </div>

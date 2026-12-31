@@ -263,15 +263,25 @@ export function getActiveApiBaseForBrowserFetch(customRelayUrl?: string): string
 }
 
 export function getPreferredUpdateOrigin(): string {
-  if (typeof window === 'undefined') return DEFAULT_DEV_UPDATE_ORIGIN;
+  if (typeof window === 'undefined') return DEFAULT_PUBLIC_API_BASE;
   if (isChromeExtension()) {
-    const explicit = window.__SLOT_MASTER_UPDATE_ORIGIN__ || '';
-    if (explicit) return explicit.replace(/\/+$/, '');
-    const apiBase = (window.__SLOT_MASTER_API_BASE__ || resolvedApiBase || DEFAULT_DEV_UPDATE_ORIGIN).replace(
+    const savedCustom = getSavedRelayBaseUrl();
+    if (savedCustom && !savedCustom.includes('ais-dev-')) {
+      return savedCustom.replace(/\/+$/, '');
+    }
+    const explicit = (window.__SLOT_MASTER_UPDATE_ORIGIN__ || '').replace(/\/+$/, '');
+    if (explicit) {
+      return explicit.includes('ais-dev-')
+        ? explicit.replace('ais-dev-', 'ais-pre-')
+        : explicit;
+    }
+    const apiBase = (window.__SLOT_MASTER_API_BASE__ || resolvedApiBase || DEFAULT_PUBLIC_API_BASE).replace(
       /\/+$/,
       ''
     );
-    return apiBase;
+    return apiBase.includes('ais-dev-')
+      ? apiBase.replace('ais-dev-', 'ais-pre-')
+      : apiBase;
   }
   return window.location.origin.replace(/\/+$/, '');
 }

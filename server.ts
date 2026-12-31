@@ -1663,6 +1663,16 @@ async function startServer() {
     return extBuildPromise;
   }
 
+  const GENERATED_EXT_ROOT_FILES = new Set([
+    'index.html',
+    'manifest.json',
+    'popup.html',
+    'ext-boot.js',
+    'background.js',
+    'content.js',
+    'README.md',
+  ]);
+
   function addDirectoryToZip(zip: JSZip, rootDir: string, currentDir: string, skipRootIndex = true) {
     if (!fs.existsSync(currentDir)) return;
     for (const entry of fs.readdirSync(currentDir, {withFileTypes: true})) {
@@ -1672,7 +1682,7 @@ async function startServer() {
         if (relPath === 'assets/aistudio' || relPath.startsWith('assets/aistudio/')) continue;
         addDirectoryToZip(zip, rootDir, fullPath, skipRootIndex);
       } else {
-        if (skipRootIndex && relPath === 'index.html') continue;
+        if (skipRootIndex && GENERATED_EXT_ROOT_FILES.has(relPath)) continue;
         if (relPath === EXT_SOURCE_STAMP_FILE) continue;
         if (relPath.endsWith('.map')) continue;
         zip.file(relPath, fs.readFileSync(fullPath));
@@ -1958,12 +1968,15 @@ async function startServer() {
     const rawOrigin =
       typeof opts.rawOriginInput === 'string' && /^https?:\/\//i.test(opts.rawOriginInput.trim())
         ? opts.rawOriginInput.trim().replace(/\/+$/, '')
-        : rawRelay;
-    const updateOrigin = rawOrigin;
-    const peerUpdateOrigin = updateOrigin.includes('ais-dev-')
-      ? updateOrigin.replace('ais-dev-', 'ais-pre-')
-      : updateOrigin.includes('ais-pre-')
+        : relayOrigin;
+    // Always default embedded updateOrigin to the public zero-login origin (ais-pre-*) so extension updates never require Web Portal login
+    const updateOrigin = rawOrigin.includes('ais-dev-')
+      ? rawOrigin.replace('ais-dev-', 'ais-pre-')
+      : rawOrigin;
+    const peerUpdateOrigin = updateOrigin.includes('ais-pre-')
       ? updateOrigin.replace('ais-pre-', 'ais-dev-')
+      : updateOrigin.includes('ais-dev-')
+      ? updateOrigin.replace('ais-dev-', 'ais-pre-')
       : '';
 
     const rawProfiles = (Array.isArray(opts.profilesInput)
@@ -2266,20 +2279,34 @@ async function startServer() {
     }
   });
 
-  // Direct download route for pre-built Slot-Master-Pro-Extension.zip
+  // Direct public zero-login download route for Slot-Master-Pro-Extension.zip (always fresh + CORS enabled)
+  app.options('/Slot-Master-Pro-Extension.zip', (req: Request, res: Response) => {
+    const origin = req.headers.origin;
+    res.setHeader('Access-Control-Allow-Origin', origin || '*');
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'X-Extension-Build-Id, X-Extension-Manifest-Version, X-Extension-Built-At, Content-Disposition'
+    );
+    res.status(204).end();
+  });
+
   app.get('/Slot-Master-Pro-Extension.zip', async (req: Request, res: Response) => {
     try {
-      const staticZipPath = path.resolve(__dirname, 'Slot-Master-Pro-Extension.zip');
-      if (fs.existsSync(staticZipPath)) {
-        res.setHeader('Content-Type', 'application/zip');
-        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-        res.setHeader(
-          'Content-Disposition',
-          'attachment; filename="Slot-Master-Pro-Extension.zip"'
-        );
-        res.sendFile(staticZipPath);
-        return;
+      const origin = req.headers.origin;
+      res.setHeader('Access-Control-Allow-Origin', origin || '*');
+      if (origin) {
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Vary', 'Origin');
       }
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'X-Extension-Build-Id, X-Extension-Manifest-Version, X-Extension-Built-At, Content-Disposition'
+      );
       const reqOrigin = resolveRequestOrigin(req);
       const {zipBuffer, buildMeta} = await buildExtensionZipPackage({
         forceRebuild: false,

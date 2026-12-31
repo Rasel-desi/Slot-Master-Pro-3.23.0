@@ -1,4 +1,5 @@
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {createPortal} from 'react-dom';
 import {
   ArrowDown,
   Check,
@@ -60,27 +61,90 @@ export const AgencyOperatorSwitcher: React.FC<AgencyOperatorSwitcherProps> = ({
   const [open, setOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const dropdownRef = useRef<HTMLDivElement | null>(null);
+  const [popoverStyle, setPopoverStyle] = useState<React.CSSProperties>({
+    position: 'fixed',
+    top: 0,
+    left: 8,
+    width: 380,
+    maxHeight: 420,
+    visibility: 'hidden',
+  });
+
+  const updatePopoverPosition = useCallback(() => {
+    const triggerEl = containerRef.current;
+    if (!triggerEl || typeof window === 'undefined') return;
+    const rect = triggerEl.getBoundingClientRect();
+    const margin = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const panelWidth = Math.min(420, Math.max(260, vw - margin * 2));
+
+    // Prefer right-aligning with trigger, then clamp strictly inside viewport
+    const preferredLeft = rect.right - panelWidth;
+    const clampedLeft = Math.max(
+      margin,
+      Math.min(preferredLeft, vw - panelWidth - margin)
+    );
+
+    const spaceBelow = vh - rect.bottom - margin - 6;
+    const spaceAbove = rect.top - margin - 6;
+    const openUpward = spaceBelow < 260 && spaceAbove > spaceBelow;
+
+    if (openUpward) {
+      const maxHeight = Math.max(180, Math.min(460, spaceAbove));
+      setPopoverStyle({
+        position: 'fixed',
+        bottom: Math.max(margin, vh - rect.top + 6),
+        left: clampedLeft,
+        width: panelWidth,
+        maxHeight,
+        visibility: 'visible',
+      });
+    } else {
+      const maxHeight = Math.max(180, Math.min(460, spaceBelow));
+      setPopoverStyle({
+        position: 'fixed',
+        top: Math.max(margin, rect.bottom + 6),
+        left: clampedLeft,
+        width: panelWidth,
+        maxHeight,
+        visibility: 'visible',
+      });
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    updatePopoverPosition();
+  }, [open, updatePopoverPosition]);
 
   useEffect(() => {
     if (!open) return;
     const handleOutside = (ev: MouseEvent) => {
-      if (
-        containerRef.current &&
-        !containerRef.current.contains(ev.target as Node)
-      ) {
+      const target = ev.target as Node;
+      const inTrigger = containerRef.current?.contains(target);
+      const inDropdown = dropdownRef.current?.contains(target);
+      if (!inTrigger && !inDropdown) {
         setOpen(false);
       }
     };
     const handleEsc = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') setOpen(false);
     };
+    const handleReposition = () => updatePopoverPosition();
+
     document.addEventListener('mousedown', handleOutside);
     document.addEventListener('keydown', handleEsc);
+    window.addEventListener('resize', handleReposition);
+    window.addEventListener('scroll', handleReposition, true);
     return () => {
       document.removeEventListener('mousedown', handleOutside);
       document.removeEventListener('keydown', handleEsc);
+      window.removeEventListener('resize', handleReposition);
+      window.removeEventListener('scroll', handleReposition, true);
     };
-  }, [open]);
+  }, [open, updatePopoverPosition]);
 
   const stats = useMemo(
     () =>
@@ -169,14 +233,18 @@ export const AgencyOperatorSwitcher: React.FC<AgencyOperatorSwitcherProps> = ({
         />
       </button>
 
-      {open && (
-        <div
-          role="dialog"
-          aria-label={isBn ? 'স্টাফ বুকিং লিডারবোর্ড' : 'Staff Booking Leaderboard'}
-          className="absolute right-0 mt-1.5 z-50 w-[min(92vw,420px)] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1624] shadow-xl shadow-slate-900/15 dark:shadow-black/50 overflow-hidden"
-        >
-          {/* Header */}
-          <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#070E17] flex items-center justify-between gap-2">
+      {open &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={dropdownRef}
+            role="dialog"
+            aria-label={isBn ? 'স্টাফ বুকিং লিডারবোর্ড' : 'Staff Booking Leaderboard'}
+            style={popoverStyle}
+            className="z-[9999] flex flex-col rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0D1624] shadow-2xl shadow-slate-900/25 dark:shadow-black/70 overflow-hidden"
+          >
+            {/* Header */}
+            <div className="shrink-0 px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#070E17] flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <Trophy className="h-3.5 w-3.5 text-amber-500 shrink-0" />
               <div className="min-w-0">
@@ -198,7 +266,7 @@ export const AgencyOperatorSwitcher: React.FC<AgencyOperatorSwitcherProps> = ({
           </div>
 
           {/* Dedicated Compact Leaderboard Table */}
-          <div className="max-h-64 overflow-y-auto overflow-x-auto">
+          <div className="flex-1 min-h-0 overflow-y-auto overflow-x-auto">
             <table className="w-full text-xs text-left border-collapse">
               <thead className="sticky top-0 bg-white dark:bg-[#0D1624] border-b border-slate-200 dark:border-slate-800 text-[10px] uppercase tracking-wide text-slate-500 dark:text-slate-400">
                 <tr>
@@ -317,7 +385,7 @@ export const AgencyOperatorSwitcher: React.FC<AgencyOperatorSwitcherProps> = ({
           </div>
 
           {/* Footer: Quick Add Staff + Jump to Full Leaderboard */}
-          <div className="px-3 py-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#070E17] flex flex-wrap items-center justify-between gap-2">
+          <div className="shrink-0 px-3 py-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#070E17] flex flex-wrap items-center justify-between gap-2">
             {onAddOperator ? (
               <form onSubmit={handleAdd} className="flex items-center gap-1.5 flex-1 min-w-[170px]">
                 <input
@@ -349,7 +417,8 @@ export const AgencyOperatorSwitcher: React.FC<AgencyOperatorSwitcherProps> = ({
               <ArrowDown className="h-3 w-3" />
             </button>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );

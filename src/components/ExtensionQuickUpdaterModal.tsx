@@ -18,12 +18,9 @@ import {
   ExtensionUpdateFetchError,
   fetchLatestExtensionZipBlob,
   getActiveUpdateOrigin,
-  hasRememberedDirPermission,
   isDirectFolderUpdateSupported,
-  isExtensionSidePanel,
   isNarrowExtensionPopup,
   loadRememberedExtensionDir,
-  needsFullTabForFolderPicker,
   openExtensionUpdaterTab,
   performDirectFolderUpdate,
   type DirectUpdateProgress,
@@ -36,7 +33,6 @@ import {
   openSafeExternalUrl,
   reloadChromeExtension,
   requestExtSyncLiveRules,
-  requestExtSyncLiveRulesAsync,
   sendExtMessage,
 } from '../utils/extRuntime';
 import {BUILD_APP_VERSION} from '../utils/appVersion';
@@ -189,76 +185,25 @@ export function ExtensionQuickUpdaterModal({
   const handleDirectFolderUpdate = async (forceRepick = false) => {
     setUpdatingFolder(true);
     setStatusMsg(null);
+    setNeedsPortalSession(false);
 
     try {
-      // Stage 1 (Zero-Folder, Inside Extension): Sync live IVAC automation rules & verify whether a new compiled build actually exists
-      if (inExtension && !forceRepick) {
-        setProgress({phase: 'downloading', written: 0, total: 0});
-        const [latestCheck, rulesSync] = await Promise.all([
-          checkExtensionUpdate(),
-          requestExtSyncLiveRulesAsync(getActiveUpdateOrigin()),
-        ]);
-        setUpdateInfo(latestCheck);
-        setNeedsPortalSession(Boolean(latestCheck.authRequired));
-        onUpdateInfoChangeRef.current?.(latestCheck);
-
-        if (latestCheck.ok && !latestCheck.updateAvailable) {
-          setStatusMsg({
-            kind: 'success',
-            text:
-              lang === 'en'
-                ? `Extension is already up to date (${latestCheck.latestBuildId || installedBuildId})${rulesSync.ok ? ' and live IVAC rules were synced inside the extension!' : '!'} No folder action needed.`
-                : `এক্সটেনশন ইতিমধ্যেই সর্বশেষ ভার্সনে (${latestCheck.latestBuildId || installedBuildId}) আপডেট আছে${rulesSync.ok ? ' এবং সব লাইভ রুলস এক্সটেনশনেই সিঙ্ক হয়েছে!' : '!'} কোনো ফোল্ডার বাছাইয়ের প্রয়োজন নেই।`,
-          });
-          onLog?.(
-            'success',
-            `In-extension live update verified (${latestCheck.latestBuildId || installedBuildId}).`,
-            `এক্সটেনশনের ভেতরেই লাইভ আপডেট সম্পন্ন (${latestCheck.latestBuildId || installedBuildId})।`
-          );
-          return;
-        }
-      }
-
-      // Stage 2 (New compiled UI/Engine build available):
-      // Stay strictly inside the Side Panel extension (never open a separate extension tab elsewhere!).
-      // Only hand off from the tiny auto-closing Toolbar Popup when no folder permission exists yet.
-      if (inExtension) {
-        const permInfo = forceRepick
-          ? {saved: false, granted: false, folderName: ''}
-          : await hasRememberedDirPermission();
-        const inSidePanel = isExtensionSidePanel();
-        if (inSidePanel && !permInfo.saved && !forceRepick) {
-          const liveSync = await requestExtSyncLiveRulesAsync(getActiveUpdateOrigin());
-          setStatusMsg({
-            kind: 'success',
-            text:
-              lang === 'en'
-                ? `Updated live automation rules directly inside the sidebar extension${liveSync.ok ? '' : ' (local cache)'} — no separate tab opened and no folder saved. For a full Chrome binary rebuild, use "Change Link" once to bind your existing unpacked folder.`
-                : `কোনো আলাদা ট্যাব বা ফোল্ডার সেভ ছাড়াই সাইডবার এক্সটেনশনের ভেতরেই লাইভ আপডেট/রুলস সিঙ্ক হয়ে গেছে${liveSync.ok ? '' : ''}। শুধু সম্পূর্ণ নতুন UI বিল্ড বসাতে চাইলে ১ বার "লিংক বদলান" থেকে পুরোনো এক্সটেনশন ফোল্ডার দেখিয়ে দিন।`,
-          });
-          onLog?.(
-            'success',
-            'Synced live update directly inside the sidebar extension (no new tab or folder).',
-            'কোনো নতুন ট্যাব বা ফোল্ডার ছাড়াই সাইডবার এক্সটেনশনেই লাইভ আপডেট সম্পন্ন হয়েছে।'
-          );
-          return;
-        }
-        const mustOpenTab =
-          !inSidePanel &&
-          ((isNarrowExtensionPopup() && !permInfo.granted) ||
-            (needsFullTabForFolderPicker() && !permInfo.saved));
-        if (mustOpenTab && openExtensionUpdaterTab()) {
+      // Only the narrow toolbar popup auto-closes when OS folder picker opens; hand off to internal extension tab (zero web login)
+      if (inExtension && isNarrowExtensionPopup() && (!rememberedFolder || forceRepick)) {
+        if (openExtensionUpdaterTab()) {
           setStatusMsg({
             kind: 'info',
             text:
               lang === 'en'
-                ? 'Opened full extension updater tab — click "Update Directly in Extension" there once to link & auto-reload in-place.'
-                : 'এক্সটেনশন আপডেট সম্পন্ন করতে নতুন ট্যাব খোলা হয়েছে — ওই ট্যাবে "এক্সটেনশনেই সরাসরি আপডেট" বাটনে ১ বার ক্লিক করুন।',
+                ? 'Opened built-in extension updater tab (no web portal login needed) — click "Update Directly in Extension" there once to install all new features & auto-reload.'
+                : 'এক্সটেনশনের নিজস্ব আপডেট ট্যাব খোলা হয়েছে (ওয়েব পোর্টাল লগইন লাগবে না) — ওই ট্যাবে "এক্সটেনশনেই সরাসরি আপডেট" বাটনে ১ বার ক্লিক করুন।',
           });
           return;
         }
       }
 
+      // Call performDirectFolderUpdate IMMEDIATELY inside the user click gesture (before any network await!)
+      // so Chrome's showDirectoryPicker / folder permission prompt never expires and ALL new UI/engine files install cleanly without web portal login.
       setProgress({phase: 'picking', written: 0, total: 0});
       const result = await performDirectFolderUpdate({
         profiles,
@@ -270,8 +215,8 @@ export function ExtensionQuickUpdaterModal({
       setRememberedFolder(result.folderName);
       onLog?.(
         'success',
-        `Updated extension in-place to v${result.manifestVersion} (${result.buildId}, ${result.writtenCount} files).`,
-        `এক্সটেনশন সরাসরি v${result.manifestVersion} (${result.buildId})-এ ইন-প্লেস আপডেট সম্পন্ন হয়েছে।`
+        `Updated extension in-place to v${result.manifestVersion} (${result.buildId}, ${result.writtenCount} files) without web portal login.`,
+        `ওয়েব পোর্টাল লগইন ছাড়াই এক্সটেনশন সরাসরি v${result.manifestVersion} (${result.buildId})-এ আপডেট সম্পন্ন হয়েছে।`
       );
 
       if (inExtension) {
@@ -280,8 +225,8 @@ export function ExtensionQuickUpdaterModal({
             kind: 'error',
             text:
               lang === 'en'
-                ? `Folder mismatch detected! Files (${result.buildId}) were written to "${result.folderName}", but Chrome is currently running a different folder (Chrome: ${installedBuildId}, folder had: ${result.previousFolderBuildId || result.previousManifestVersion || 'other'}). Open chrome://extensions → Details to check the exact folder path, then click "Change Folder" and pick that exact folder.`
-                : `ভুল ফোল্ডার বাছাই হয়েছে! নতুন ফাইল (${result.buildId}) "${result.folderName}" ফোল্ডারে গেছে, কিন্তু Chrome অন্য ফোল্ডার থেকে চলছে (Chrome: ${installedBuildId}, ওই ফোল্ডারে ছিল: ${result.previousFolderBuildId || result.previousManifestVersion || 'অন্য বিল্ড'})। chrome://extensions → Details থেকে সঠিক ফোল্ডার দেখে "ফোল্ডার বদলান" বাটনে ক্লিক করে সেই ফোল্ডার বাছাই করুন।`,
+                ? `Folder mismatch detected! Files (${result.buildId}) were written to "${result.folderName}", but Chrome is currently running a different folder (Chrome: ${installedBuildId}, folder had: ${result.previousFolderBuildId || result.previousManifestVersion || 'other'}). Open chrome://extensions → Details to check the exact folder path, then click "Change Link" and pick that exact folder.`
+                : `ভুল ফোল্ডার বাছাই হয়েছে! নতুন ফাইল (${result.buildId}) "${result.folderName}" ফোল্ডারে গেছে, কিন্তু Chrome অন্য ফোল্ডার থেকে চলছে (Chrome: ${installedBuildId}, ওই ফোল্ডারে ছিল: ${result.previousFolderBuildId || result.previousManifestVersion || 'অন্য বিল্ড'})। chrome://extensions → Details থেকে সঠিক ফোল্ডার দেখে "লিংক বদলান" বাটনে ক্লিক করে সেই ফোল্ডার বাছাই করুন।`,
           });
           setProgress(null);
           return;
@@ -290,15 +235,15 @@ export function ExtensionQuickUpdaterModal({
           kind: 'success',
           text:
             lang === 'en'
-              ? `Updated ${result.writtenCount} files to v${result.manifestVersion} (${result.buildId}) in "${result.folderName}"! Reloading extension & activating new features...`
-              : `"${result.folderName}" ফোল্ডারে ${result.writtenCount}টি ফাইল v${result.manifestVersion} (${result.buildId})-এ আপডেট সম্পন্ন! এক্সটেনশন অটো-রিলোড হয়ে নতুন ফিচার চালু হচ্ছে...`,
+              ? `Updated ${result.writtenCount} files to v${result.manifestVersion} (${result.buildId}) in "${result.folderName}"! Reloading extension & activating all new features...`
+              : `"${result.folderName}" ফোল্ডারে ${result.writtenCount}টি ফাইল v${result.manifestVersion} (${result.buildId})-এ আপডেট সম্পন্ন! এক্সটেনশন অটো-রিলোড হয়ে নতুন সকল ফিচার চালু হচ্ছে...`,
         });
         setProgress({phase: 'reloading', written: result.writtenCount, total: result.writtenCount});
         requestExtSyncLiveRules();
         sendExtMessage({type: 'PREPARE_EXT_RELOAD_AFTER_UPDATE', buildId: result.buildId});
         window.setTimeout(() => {
           reloadChromeExtension();
-        }, 700);
+        }, 650);
       } else {
         setStatusMsg({
           kind: 'success',
@@ -311,24 +256,14 @@ export function ExtensionQuickUpdaterModal({
     } catch (err) {
       const errName = err instanceof DOMException ? err.name : '';
       if ((errName === 'SecurityError' || errName === 'NotAllowedError') && inExtension) {
-        if (isExtensionSidePanel()) {
-          await requestExtSyncLiveRulesAsync(getActiveUpdateOrigin());
+        // If Side Panel or Popup blocked showDirectoryPicker, open the extension's own internal full tab (zero web portal login!)
+        if (openExtensionUpdaterTab()) {
           setStatusMsg({
             kind: 'info',
             text:
               lang === 'en'
-                ? 'Live rules updated inside the sidebar without opening another tab. Chrome blocked folder access in the sidebar for replacing compiled files — click Reload (↻) in chrome://extensions only when replacing the full build.'
-                : 'অন্য কোনো ট্যাব বা ফোল্ডার না খুলেই সাইডবারে লাইভ রুলস আপডেট হয়েছে। Chrome সাইডবার থেকে সরাসরি ফাইল রাইট ব্লক করে রেখেছে বলে নতুন ট্যাব খোলা হয়নি।',
-          });
-          return;
-        }
-        if (needsFullTabForFolderPicker() && openExtensionUpdaterTab()) {
-          setStatusMsg({
-            kind: 'info',
-            text:
-              lang === 'en'
-                ? 'Chrome popup blocked the folder picker — opened full updater tab automatically. Click Update there.'
-                : 'Chrome পপআপে ফোল্ডার বাছাই ব্লক ছিল — নতুন ট্যাবে আপডেটার খোলা হয়েছে। ওই ট্যাবে আপডেট চাপুন।',
+                ? 'Opened built-in extension updater tab (no web portal login needed) — click "Update Directly in Extension" there to write all new files & auto-reload.'
+                : 'ফোল্ডার বাছাই সম্পন্ন করতে এক্সটেনশনের নিজস্ব আপডেট ট্যাব খোলা হয়েছে (ওয়েব পোর্টাল লগইন লাগবে না) — ওই ট্যাবে "এক্সটেনশনেই সরাসরি আপডেট" বাটনে ক্লিক করুন।',
           });
           return;
         }
@@ -342,7 +277,7 @@ export function ExtensionQuickUpdaterModal({
               : 'ফোল্ডার বাছাই বাতিল করা হয়েছে।',
         });
       } else {
-        if (inExtension || err instanceof ExtensionUpdateFetchError) {
+        if (err instanceof ExtensionUpdateFetchError && err.code === 'PREVIEW_AUTH_REQUIRED') {
           setNeedsPortalSession(true);
         }
         const msg =
@@ -410,16 +345,16 @@ export function ExtensionQuickUpdaterModal({
   };
 
   const handleBrowserDirectZipDownload = () => {
-    const base = getActiveUpdateOrigin();
+    const base = getActiveUpdateOrigin().replace('ais-dev-', 'ais-pre-');
     openSafeExternalUrl(
-      `${base}/api/extension/download-zip?t=${Date.now()}&rawOrigin=${encodeURIComponent(base)}`
+      `${base}/Slot-Master-Pro-Extension.zip?t=${Date.now()}`
     );
     setStatusMsg({
       kind: 'info',
       text:
         lang === 'en'
-          ? 'Direct ZIP download started in Chrome tab. Extract & Replace All into your existing folder, then click Reload (↻) in chrome://extensions.'
-          : 'Chrome ট্যাবে সরাসরি ZIP ডাউনলোড শুরু হয়েছে। পুরোনো ফোল্ডারে Extract (Replace All) করে chrome://extensions থেকে রিলোড (↻) চাপুন।',
+          ? 'Direct ZIP download started without web portal login. Extract & Replace All into your existing folder, then click Reload (↻) in chrome://extensions.'
+          : 'ওয়েব পোর্টাল লগইন ছাড়াই সরাসরি ZIP ডাউনলোড শুরু হয়েছে। পুরোনো ফোল্ডারে Extract (Replace All) করে chrome://extensions থেকে রিলোড (↻) চাপুন।',
     });
   };
 
@@ -674,34 +609,34 @@ export function ExtensionQuickUpdaterModal({
             </div>
           )}
 
-          {(needsPortalSession || (inExtension && (!updateInfo?.ok || statusMsg?.kind === 'error'))) && (
+          {(needsPortalSession || (inExtension && updateInfo?.authRequired)) && (
             <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 space-y-2">
               <div className="text-[11px] font-semibold text-amber-900 dark:text-amber-200">
                 {lang === 'en'
-                  ? 'How to Enable Server Session (1-Click Fix):'
-                  : 'সার্ভার সেশন চালু করার উপায় (১-ক্লিক সমাধান):'}
+                  ? 'Alternative Direct Update (No Login Needed):'
+                  : 'বিকল্প সরাসরি আপডেট (লগইন ছাড়াই):'}
               </div>
               <p className="text-[10.5px] leading-relaxed text-amber-900/90 dark:text-amber-200/90">
                 {lang === 'en'
-                  ? '1) Click "Open Web Portal" below and wait 2 seconds for the dashboard to load. 2) Come back here and click Update again — or click "Browser ZIP Download" directly.'
-                  : '১) নিচের "ওয়েব পোর্টাল খুলুন" বাটনে ক্লিক করে পেজটি ২ সেকেন্ড লোড হতে দিন। ২) এরপর এখানে ফিরে আবার আপডেট চাপুন — অথবা সরাসরি "ব্রাউজারে ZIP ডাউনলোড" চাপুন।'}
+                  ? 'Download the latest ZIP directly without signing in to the web portal, or open the portal only if you want to test an unpublished dev build.'
+                  : 'ওয়েব পোর্টালে লগইন ছাড়াই সরাসরি "ব্রাউজারে ZIP ডাউনলোড" বাটনে ক্লিক করে সর্বশেষ ভার্সন নামিয়ে নিন।'}
               </p>
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={handleOpenWebPortalSession}
-                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 px-2.5 text-[11px] font-bold text-white cursor-pointer"
+                  onClick={handleBrowserDirectZipDownload}
+                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-2.5 text-[11px] font-bold text-white cursor-pointer"
                 >
-                  <ExternalLink className="h-3.5 w-3.5 shrink-0" />
-                  <span>{lang === 'en' ? 'Open Web Portal' : 'ওয়েব পোর্টাল খুলুন'}</span>
+                  <Download className="h-3.5 w-3.5 shrink-0" />
+                  <span>{lang === 'en' ? 'Direct ZIP (No Login)' : 'সরাসরি ZIP (লগইন ছাড়া)'}</span>
                 </button>
                 <button
                   type="button"
-                  onClick={handleBrowserDirectZipDownload}
+                  onClick={handleOpenWebPortalSession}
                   className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-amber-500/50 bg-white dark:bg-[#08101C] hover:bg-amber-50 dark:hover:bg-slate-800 px-2.5 text-[11px] font-bold text-amber-800 dark:text-amber-200 cursor-pointer"
                 >
-                  <Download className="h-3.5 w-3.5 shrink-0" />
-                  <span>{lang === 'en' ? 'Browser ZIP Download' : 'ব্রাউজারে ZIP ডাউনলোড'}</span>
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                  <span>{lang === 'en' ? 'Open Web Portal' : 'ওয়েব পোর্টাল খুলুন'}</span>
                 </button>
               </div>
             </div>

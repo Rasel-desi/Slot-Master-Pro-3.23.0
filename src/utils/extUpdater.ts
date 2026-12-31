@@ -204,32 +204,42 @@ function compareServerBuildFreshness(
   return compareVersionTuples(a.manifestVersion || a.buildId, b.manifestVersion || b.buildId);
 }
 
+function isAuthGatedOrigin(origin: string): boolean {
+  return origin.includes('ais-dev-');
+}
+
 export function getCandidateUpdateOrigins(): string[] {
   const preferred = getPreferredUpdateOrigin().replace(/\/+$/, '');
   const publicOrigin = getPublicOrigin().replace(/\/+$/, '');
-  const list: string[] = [];
+  const publicList: string[] = [];
+  const devList: string[] = [];
   const pushUnique = (u: string) => {
     const clean = u.trim().replace(/\/+$/, '');
-    if (clean && !list.includes(clean)) list.push(clean);
+    if (!clean) return;
+    const target = isAuthGatedOrigin(clean) ? devList : publicList;
+    if (!target.includes(clean)) target.push(clean);
   };
+  // Always prioritize public zero-login origins (ais-pre-* or custom server) FIRST so updates NEVER require Web Portal login
   if (lastWorkingUpdateOrigin) pushUnique(lastWorkingUpdateOrigin);
-  // Always include live ais-dev- peer alongside ais-pre- so live updates are discovered even when shared snapshot is older
-  if (preferred.includes('ais-dev-')) {
-    pushUnique(preferred);
-    pushUnique(preferred.replace('ais-dev-', 'ais-pre-'));
-  } else if (preferred.includes('ais-pre-')) {
-    pushUnique(preferred.replace('ais-pre-', 'ais-dev-'));
-    pushUnique(preferred);
-  } else {
-    pushUnique(preferred);
-  }
   if (publicOrigin) {
+    if (publicOrigin.includes('ais-dev-')) {
+      pushUnique(publicOrigin.replace('ais-dev-', 'ais-pre-'));
+    }
+    pushUnique(publicOrigin);
     if (publicOrigin.includes('ais-pre-')) {
       pushUnique(publicOrigin.replace('ais-pre-', 'ais-dev-'));
     }
-    pushUnique(publicOrigin);
   }
-  return list;
+  if (preferred) {
+    if (preferred.includes('ais-dev-')) {
+      pushUnique(preferred.replace('ais-dev-', 'ais-pre-'));
+    }
+    pushUnique(preferred);
+    if (preferred.includes('ais-pre-')) {
+      pushUnique(preferred.replace('ais-pre-', 'ais-dev-'));
+    }
+  }
+  return [...publicList, ...devList];
 }
 
 export function getActiveUpdateOrigin(): string {
@@ -419,6 +429,7 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
 
   const probeOrigin = async (apiBase: string): Promise<OriginProbeResult> => {
     const versionUrl = `${apiBase}/api/extension/version?t=${Date.now()}`;
+    const isPublicOrigin = !isAuthGatedOrigin(apiBase);
     let data: VersionJson | null = null;
     let authRequired = false;
     let lastError = '';
@@ -427,8 +438,8 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
       const res = await fetch(versionUrl, {
         method: 'GET',
         cache: 'no-store',
-        credentials: inExt ? 'include' : 'same-origin',
-        redirect: inExt ? 'manual' : 'follow',
+        credentials: inExt ? (isPublicOrigin ? 'omit' : 'include') : 'same-origin',
+        redirect: inExt ? (isPublicOrigin ? 'follow' : 'manual') : 'follow',
       });
       if (isHtmlOrCookieGateResponse(res)) {
         authRequired = true;
@@ -458,6 +469,7 @@ export async function checkExtensionUpdate(): Promise<ExtensionUpdateInfo> {
         {
           type: 'BG_CHECK_EXTENSION_VERSION',
           url: versionUrl,
+          publicNoAuth: isPublicOrigin,
         },
         30000
       );
@@ -605,6 +617,7 @@ export async function fetchLatestExtensionZipBlob(
   };
 
   for (const apiBase of candidateOrigins) {
+    const isPublicOrigin = !isAuthGatedOrigin(apiBase);
     const resolvedRawOrigin =
       apiBase ||
       (typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)
@@ -622,13 +635,25 @@ export async function fetchLatestExtensionZipBlob(
     const getUrl = `${apiBase}/api/extension/download-zip?t=${ts}&relayOrigin=${encodeURIComponent(
       relayOrigin
     )}&rawOrigin=${encodeURIComponent(resolvedRawOrigin)}`;
+    const directZipUrl = `${apiBase}/Slot-Master-Pro-Extension.zip?t=${ts}`;
 
-    // Tier 1: Preflight-free POST using text/plain (no OPTIONS preflight!) with slim payload + credentials
+    const fetchCreds: RequestCredentials = inExt
+      ? isPublicOrigin
+        ? 'omit'
+        : 'include'
+      : 'same-origin';
+    const fetchRedirect: RequestRedirect = inExt
+      ? isPublicOrigin
+        ? 'follow'
+        : 'manual'
+      : 'follow';
+
+    // Tier 1: Preflight-free POST using text/plain (zero login on public origin!)
     const tier1 = await tryDirectFetch(postUrl, {
       method: 'POST',
       cache: 'no-store',
-      credentials: inExt ? 'include' : 'same-origin',
-      redirect: inExt ? 'manual' : 'follow',
+      credentials: fetchCreds,
+      redirect: fetchRedirect,
       headers: {'Content-Type': 'text/plain;charset=UTF-8'},
       body: slimPayload,
     });
@@ -640,12 +665,12 @@ export async function fetchLatestExtensionZipBlob(
       return {...tier1, sourceOrigin: resolvedRawOrigin, fileName: 'Slot-Master-Pro-Extension.zip'};
     }
 
-    // Tier 2: Preflight-free GET download endpoint (zero request body, works across strict proxies)
+    // Tier 2: Preflight-free GET download endpoint (zero request body, zero login on public origin)
     const tier2 = await tryDirectFetch(getUrl, {
       method: 'GET',
       cache: 'no-store',
-      credentials: inExt ? 'include' : 'same-origin',
-      redirect: inExt ? 'manual' : 'follow',
+      credentials: fetchCreds,
+      redirect: fetchRedirect,
     });
     if (tier2) {
       if (apiBase) {
@@ -655,11 +680,27 @@ export async function fetchLatestExtensionZipBlob(
       return {...tier2, sourceOrigin: resolvedRawOrigin, fileName: 'Slot-Master-Pro-Extension.zip'};
     }
 
+    // Tier 2.5: Direct public /Slot-Master-Pro-Extension.zip route (zero login)
+    const tier25 = await tryDirectFetch(directZipUrl, {
+      method: 'GET',
+      cache: 'no-store',
+      credentials: fetchCreds,
+      redirect: fetchRedirect,
+    });
+    if (tier25) {
+      if (apiBase) {
+        lastWorkingUpdateOrigin = apiBase;
+        lastOriginCheckedAtMs = Date.now();
+      }
+      return {...tier25, sourceOrigin: resolvedRawOrigin, fileName: 'Slot-Master-Pro-Extension.zip'};
+    }
+
     // Tier 3: Inside Chrome Extension, proxy through MV3 background service worker (host_permissions bypasses CORS)
     if (inExt) {
       const bgAttempts: Array<{url: string; method: 'POST' | 'GET'; body?: string}> = [
         {url: postUrl, method: 'POST', body: slimPayload},
         {url: getUrl, method: 'GET'},
+        {url: directZipUrl, method: 'GET'},
       ];
       for (const attempt of bgAttempts) {
         const bgRes = await sendBgUpdaterRequest<{
@@ -667,6 +708,7 @@ export async function fetchLatestExtensionZipBlob(
           authRequired?: boolean;
           base64?: string;
           buildId?: string;
+          manifestVersion?: string;
           error?: string;
         }>(
           {
@@ -674,6 +716,7 @@ export async function fetchLatestExtensionZipBlob(
             url: attempt.url,
             method: attempt.method,
             body: attempt.body,
+            publicNoAuth: isPublicOrigin,
           },
           90000
         );
@@ -685,7 +728,7 @@ export async function fetchLatestExtensionZipBlob(
           return {
             blob: decodeBase64ToZipBlob(bgRes.base64),
             buildId: bgRes.buildId || BUILD_APP_VERSION,
-            manifestVersion: '',
+            manifestVersion: bgRes.manifestVersion || '',
             sourceOrigin: resolvedRawOrigin,
             fileName: 'Slot-Master-Pro-Extension.zip',
           };
@@ -699,21 +742,21 @@ export async function fetchLatestExtensionZipBlob(
     }
   }
 
-  // If preview session cookie is missing or Chrome blocked cross-origin fetch due to cookie redirect, show clear recovery error
-  if (sawAuthGate || (inExt && /failed to fetch/i.test(lastErrorMsg))) {
+  // Only surface auth guidance if literally every public zero-login origin was unreachable
+  if (sawAuthGate && !lastWorkingUpdateOrigin) {
     throw new ExtensionUpdateFetchError(
       'PREVIEW_AUTH_REQUIRED',
       lang === 'en'
-        ? 'Server session refresh needed in Chrome. Click "Open Web Portal" below (wait 2 seconds), then click Direct Update again — or use "Browser Direct ZIP Download".'
-        : 'Chrome-এ আপডেট সার্ভারের সেশন চালু করতে হবে। নিচের "ওয়েব পোর্টাল খুলুন" বাটনে ক্লিক করে ২ সেকেন্ড পর আবার চেষ্টা করুন — অথবা "ব্রাউজারে সরাসরি ZIP ডাউনলোড" চাপুন।'
+        ? 'Could not reach public update server directly. Please check your internet connection and retry — or use "Browser Direct ZIP Download".'
+        : 'পাবলিক আপডেট সার্ভারের সাথে সরাসরি সংযোগ করা যায়নি। ইন্টারনেট সংযোগ যাচাই করে আবার চেষ্টা করুন — অথবা "ব্রাউজারে সরাসরি ZIP ডাউনলোড" চাপুন।'
     );
   }
 
   throw new ExtensionUpdateFetchError(
     'NETWORK_ERROR',
     lang === 'en'
-      ? `Could not download latest update (${lastErrorMsg || 'network error'}). Please try "Browser Direct ZIP Download" below.`
-      : `নতুন আপডেট ডাউনলোড করা যায়নি (${lastErrorMsg || 'নেটওয়ার্ক সমস্যা'})। অনুগ্রহ করে নিচের "ব্রাউজারে সরাসরি ZIP ডাউনলোড" বাটন ব্যবহার করুন।`
+      ? `Could not download latest update (${lastErrorMsg || 'network error'}). Please check your internet connection and retry.`
+      : `নতুন আপডেট ডাউনলোড করা যায়নি (${lastErrorMsg || 'নেটওয়ার্ক সমস্যা'})। ইন্টারনেট সংযোগ যাচাই করে আবার চেষ্টা করুন।`
   );
 }
 

@@ -7987,11 +7987,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return runMessageAsync(async () => {
       const targetUrl = isSafeHttpsUrlBg(msg.url || '');
       if (!targetUrl) return { ok: false, error: 'Invalid version check URL' };
+      const useNoAuth = msg.publicNoAuth === true || !String(targetUrl).includes('ais-dev-');
       const res = await fetch(targetUrl, {
         method: 'GET',
         cache: 'no-store',
-        credentials: 'include',
-        redirect: 'manual',
+        credentials: useNoAuth ? 'omit' : 'include',
+        redirect: useNoAuth ? 'follow' : 'manual',
       });
       const isAuthRedirect = res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400);
       const ct = isAuthRedirect ? '' : String(res.headers.get('content-type') || '').toLowerCase();
@@ -8026,12 +8027,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return runMessageAsync(async () => {
       const targetUrl = isSafeHttpsUrlBg(msg.url || '');
       if (!targetUrl) return { ok: false, error: 'Invalid ZIP download URL' };
+      const useNoAuth = msg.publicNoAuth === true || !String(targetUrl).includes('ais-dev-');
       const method = msg.method === 'POST' ? 'POST' : 'GET';
       const fetchOpts = {
         method,
         cache: 'no-store',
-        credentials: 'include',
-        redirect: 'manual',
+        credentials: useNoAuth ? 'omit' : 'include',
+        redirect: useNoAuth ? 'follow' : 'manual',
       };
       if (method === 'POST' && typeof msg.body === 'string') {
         fetchOpts.headers = { 'Content-Type': 'text/plain;charset=UTF-8' };
@@ -8084,6 +8086,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         ok: true,
         base64,
         buildId: res.headers.get('X-Extension-Build-Id') || '',
+        manifestVersion: res.headers.get('X-Extension-Manifest-Version') || '',
         byteLength: bytes.length,
       };
     }, sendResponse);
