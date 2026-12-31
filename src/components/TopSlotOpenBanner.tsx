@@ -371,8 +371,8 @@ export function TopSlotOpenBanner({
                         ? 'SLOT OPEN! Live IVAC Date Server Released Dates'
                         : 'স্লট ওপেন হয়েছে! লাইভ ডেট সার্ভারে ডেট পাওয়া গেছে'}
                     </span>
-                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/45 bg-emerald-600 dark:bg-emerald-500 px-2 py-0.5 text-[10px] font-mono font-bold uppercase text-white dark:text-slate-950 whitespace-nowrap">
-                      <BellRing className="h-2.5 w-2.5 shrink-0" />
+                    <span className="slot-alert-badge-pulse inline-flex items-center gap-1 rounded-full border border-emerald-500/55 bg-emerald-600 dark:bg-emerald-500 px-2.5 py-0.5 text-[10px] font-mono font-bold uppercase text-white dark:text-slate-950 whitespace-nowrap">
+                      <BellRing className="h-2.5 w-2.5 shrink-0 motion-safe:animate-pulse" />
                       <span>
                         {lang === 'en'
                           ? `LIVE · ${serverSync.availableDates.length} DATES${

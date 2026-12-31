@@ -6,6 +6,10 @@ import {ExtensionHeader} from './components/ExtensionHeader';
 import {OtpReceiveLinkBar} from './components/OtpReceiveLinkBar';
 import {RunConsole} from './components/RunConsole';
 import {TopSlotOpenBanner} from './components/TopSlotOpenBanner';
+import {LiveIdentityMismatchBanner} from './components/LiveIdentityMismatchBanner';
+import {LiveTabStageTrackerBar} from './components/LiveTabStageTrackerBar';
+import {LiveServerStatusStrip} from './components/LiveServerStatusStrip';
+import {QuickSignInOtpCard} from './components/QuickSignInOtpCard';
 import {VersionUpdateBanner} from './components/VersionUpdateBanner';
 import {LiveBroadcastBanner} from './components/LiveBroadcastBanner';
 import {ExpiryRenewalBanner} from './components/ExpiryRenewalBanner';
@@ -232,6 +236,7 @@ import {
   clearExtPaymentLinkAlert,
   clearExtPaymentRecoverySnapshot,
   clearExtSessionLogoutAlert,
+  type LiveIdentityMismatchAlert,
   type LivePaymentFailAlert,
   focusExtTab,
   getExtPaymentRecoveryCookies,
@@ -993,6 +998,9 @@ export default function App() {
   const failoverCooldownByProfileRef = useRef<Record<string, number>>({});
   const lastLiveIdentityMismatchIdRef = useRef<string>('');
   const lastLiveFailoverEventIdRef = useRef<string>('');
+  const [liveIdentityMismatchAlert, setLiveIdentityMismatchAlert] =
+    useState<LiveIdentityMismatchAlert | null>(null);
+  const [antiBlockStaggerApplied, setAntiBlockStaggerApplied] = useState<boolean>(false);
 
   // Encrypted local Vault state (passphrase kept only in memory while unlocked)
   const [vaultInitialized, setVaultInitialized] = useState<boolean>(() => hasEncryptedVault());
@@ -3482,6 +3490,90 @@ export default function App() {
     );
   }, [addLog]);
 
+  const handleFixIdentityFromPdfAndResume = useCallback(
+    (profileId: string) => {
+      const target = profilesRef.current.find((p) => p.id === profileId);
+      if (!target) return;
+      const slot1Applicant =
+        target.webfiles?.[0]?.extractedApplicant || target.extractedApplicant;
+      if (!slot1Applicant) {
+        setActiveProfileId(target.id);
+        setActiveTab('profiles');
+        return;
+      }
+      const nextDob = slot1Applicant.dateOfBirth?.trim() || target.dateOfBirth || '';
+      const synced: ProfileSettings = {
+        ...target,
+        dateOfBirth: nextDob,
+        extractedApplicant: {
+          ...(target.extractedApplicant || slot1Applicant),
+          ...slot1Applicant,
+          passportNo:
+            slot1Applicant.passportNo || target.extractedApplicant?.passportNo || '',
+          dateOfBirth:
+            slot1Applicant.dateOfBirth || target.extractedApplicant?.dateOfBirth || '',
+        },
+      };
+      updateProfile(synced);
+      syncExtActiveProfile(synced, profilesRef.current.map((p) => (p.id === synced.id ? synced : p)));
+      setLiveIdentityMismatchAlert(null);
+      if (isChromeExtension()) {
+        sendExtMessage({
+          type: 'CLEAR_LIVE_IDENTITY_MISMATCH',
+          profileId: synced.id,
+          profileLabel: synced.label,
+        });
+      }
+      updateProfileState(synced.id, (prev) => ({...prev, status: 'running'}));
+      addLog(
+        'success',
+        `Synced Passport/DOB from PDF #1 for ${synced.label} and resumed live automation.`,
+        `${synced.label}-এর পাসপোর্ট/জন্মতারিখ PDF #1 থেকে সিঙ্ক করে অটোমেশন পুনরায় চালু করা হয়েছে।`,
+        synced
+      );
+    },
+    [addLog, updateProfile, updateProfileState]
+  );
+
+  const handleApplyAntiBlockStagger = useCallback(() => {
+    const real = profilesRef.current.filter((p) => !p.isDemo && p.id !== DEMO_PROFILE_ID);
+    const baseSec = smartRetry.preset === 'stealth' ? 4 : smartRetry.preset === 'turbo' ? 1 : 2;
+    const staggerMs = smartRetry.preset === 'stealth' ? 1200 : smartRetry.preset === 'turbo' ? 350 : 650;
+    const updatedList = profilesRef.current.map((p) => {
+      if (p.isDemo || p.id === DEMO_PROFILE_ID) return p;
+      const idx = real.findIndex((r) => r.id === p.id);
+      const offsetSec = idx >= 0 ? idx % 3 : 0;
+      return {
+        ...p,
+        retryIntervalSec: Math.max(1, Math.min(12, baseSec + offsetSec)),
+      };
+    });
+    setProfiles(updatedList);
+    profilesRef.current = updatedList;
+    setSmartRetry((prev) => ({...prev, autoCooldownOnBlock: true}));
+    setAntiBlockStaggerApplied(true);
+    try {
+      const ch = (
+        window as unknown as {
+          chrome?: {storage?: {local?: {set?: (v: Record<string, unknown>) => void}}};
+        }
+      ).chrome;
+      ch?.storage?.local?.set?.({antiBlockStaggerMs: staggerMs});
+    } catch {
+      // ignore outside extension
+    }
+    const activeUpdated =
+      updatedList.find((p) => p.id === activeProfileRef.current?.id) || updatedList[0];
+    if (activeUpdated) {
+      syncExtActiveProfile(activeUpdated, updatedList);
+    }
+    addLog(
+      'success',
+      `Anti-429 Stagger applied across ${real.length} profile(s) (${baseSec}s–${baseSec + 2}s offset + ${staggerMs}ms tab jitter, Auto-Cooldown ON).`,
+      `${real.length}টি প্রোফাইলে অ্যান্টি-৪২৯ স্ট্যাগার চালু হয়েছে (${baseSec}–${baseSec + 2}সে. অফসেট + ${staggerMs}ms ট্যাব জিটার, অটো-কুলডাউন চালু)।`
+    );
+  }, [addLog, smartRetry.preset]);
+
   // Cron-style auto-scheduler polling loop (only runs when scheduler is enabled -> 0 CPU when off)
   useEffect(() => {
     if (!appEnabled || !schedule.enabled) return;
@@ -5845,9 +5937,14 @@ export default function App() {
         handleCapturedLivePaymentSlip(evt);
       },
       onLiveIdentityMismatchBlock: (alert) => {
-        if (!alert?.active || !alert.id) return;
+        if (!alert?.id) return;
+        if (!alert.active) {
+          setLiveIdentityMismatchAlert(null);
+          return;
+        }
         if (lastLiveIdentityMismatchIdRef.current === alert.id) return;
         lastLiveIdentityMismatchIdRef.current = alert.id;
+        setLiveIdentityMismatchAlert(alert);
         if (alert.profileId) {
           updateProfileState(alert.profileId, (prev) => ({...prev, status: 'paused'}));
         }
@@ -7593,6 +7690,37 @@ export default function App() {
         onOpenExtensionUpdater={() => {
           setQuickUpdaterOpen(true);
         }}
+        aboveProfileBar={
+          activeTab === 'run' ? (
+            <>
+              <LiveTabStageTrackerBar
+                lang={lang}
+                liveTabStages={liveTabStages}
+                onFocusLiveTab={(tabId) => focusExtTab(tabId)}
+                onReloadLiveTab={(tabId) => {
+                  const ok = reloadExtTab(tabId);
+                  if (ok) {
+                    addLog(
+                      'info',
+                      `Reloaded frozen/stale IVAC tab #${tabId} for recovery.`,
+                      `ফ্রিজ হওয়া IVAC ট্যাব #${tabId} রিকভারির জন্য রিলোড করা হয়েছে।`
+                    );
+                  }
+                }}
+              />
+              <div className="border-b border-slate-200/90 dark:border-slate-800/80 bg-white/95 dark:bg-[#08101C]">
+                <div className="mx-auto max-w-7xl px-4 md:px-6 py-2">
+                  <LiveServerStatusStrip
+                    lang={lang}
+                    serverSync={serverSync}
+                    liveTabStages={liveTabStages}
+                    onCheckLiveDateServer={handleCheckRealDateServer}
+                  />
+                </div>
+              </div>
+            </>
+          ) : undefined
+        }
       />
 
       {/* Global Version Update Notification Banner — Visible on ALL Panels */}
@@ -7662,6 +7790,50 @@ export default function App() {
         onLog={(level, en, bn) => addLog(level, en, bn)}
       />
 
+      {/* Run Menu: Full Profile Cards (Photo, Tab, Edit, Rotate, Failover, Sign-In · Password · OTP) directly ABOVE Slot Monitor banner */}
+      {activeTab === 'run' && (
+        <QuickSignInOtpCard
+          lang={lang}
+          profiles={profiles}
+          activeProfile={activeProfile}
+          profileStates={profileStates}
+          selectedProfileIds={selectedProfileIds}
+          boundTabs={boundTabs}
+          serverSync={serverSync}
+          vaultCredentials={vaultCredentials}
+          liveOtpTimer={liveOtpTimer}
+          otpTimerNow={otpTimerNow}
+          onSelectProfile={setActiveProfileId}
+          onToggleSelectProfile={handleToggleSelectProfile}
+          onLaunchProfileTab={handleLaunchProfileTab}
+          onEditProfile={handleEditProfile}
+          onOpenCookiesSettings={(profileId) => {
+            setActiveProfileId(profileId);
+            setActiveTab('settings');
+            setSettingsSubTab('general');
+            window.setTimeout(() => {
+              document.getElementById('session-cookies-section')?.scrollIntoView({
+                behavior: 'smooth',
+                block: 'center',
+              });
+            }, 140);
+          }}
+          onOpenVault={() => setActiveTab('vault')}
+          onAddProfile={handleAddProfile}
+          onUpdateProfileCredentials={handleUpdateProfileCredentials}
+          onUpdateProfileOtp={handleUpdateProfileOtp}
+          onResendProfileOtp={handleResendProfileOtp}
+          onHitProfileSignIn={handleHitProfileSignIn}
+          onStartProfile={handleStartProfileById}
+          onPauseResumeProfile={handlePauseResumeProfileById}
+          onStopProfile={handleStopProfileById}
+          onConfirmPaymentForProfile={(profileId) => handleConfirmPayment(profileId)}
+          onDownloadSlip={handleDownloadSlip}
+          onPrintSlip={handlePrintSlip}
+          onShareSlip={handleShareSlip}
+        />
+      )}
+
       {/* Slot Open & Live Date Server Notification at the VERY TOP */}
       <TopSlotOpenBanner
         lang={lang}
@@ -7686,6 +7858,40 @@ export default function App() {
             });
           }, 120);
         }}
+      />
+
+      {/* Live Passport / DOB Mismatch Top Blocker Banner — 1-Click Fix from PDF or Failover */}
+      <LiveIdentityMismatchBanner
+        lang={lang}
+        alert={liveIdentityMismatchAlert}
+        canFixFromPdf={Boolean(
+          liveIdentityMismatchAlert?.profileId &&
+            (() => {
+              const p = profiles.find((x) => x.id === liveIdentityMismatchAlert.profileId);
+              return Boolean(p && (p.webfiles?.[0]?.extractedApplicant || p.extractedApplicant));
+            })()
+        )}
+        hasFailoverCandidate={
+          profiles.filter(
+            (p) =>
+              !p.isDemo &&
+              p.id !== DEMO_PROFILE_ID &&
+              p.id !== liveIdentityMismatchAlert?.profileId &&
+              p.preferredDates.length > 0 &&
+              !p.lastConfirmed
+          ).length > 0
+        }
+        onFixFromPdfAndResume={handleFixIdentityFromPdfAndResume}
+        onFailoverNow={() => {
+          setLiveIdentityMismatchAlert(null);
+          handleRotateFailoverNow();
+        }}
+        onEditProfile={(pid) => {
+          setActiveProfileId(pid);
+          setActiveTab('profiles');
+        }}
+        onFocusTab={(tabId) => focusExtTab(tabId)}
+        onDismiss={() => setLiveIdentityMismatchAlert(null)}
       />
 
       {/* Instant Payment Fail / Timeout Alert Banner — Visible on ALL Tabs */}
@@ -8182,6 +8388,8 @@ export default function App() {
             }}
             dropFocusMode={dropFocusMode}
             onToggleDropFocusMode={() => setDropFocusMode((prev) => !prev)}
+            staggerApplied={antiBlockStaggerApplied}
+            onApplyAntiBlockStagger={handleApplyAntiBlockStagger}
             deviceHeartbeats={deviceHeartbeats}
             delayedOtpAlert={delayedOtpAlert}
             otpQueue={otpQueue}

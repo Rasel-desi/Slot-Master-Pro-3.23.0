@@ -2138,6 +2138,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       let restoredCookies = 0;
       if (chrome.cookies && typeof chrome.cookies.getAll === 'function' && typeof chrome.cookies.set === 'function') {
         const collected = [];
+        const targetParsed = new URL(safeUrl);
         try {
           const byUrl = await chrome.cookies.getAll({ url: safeUrl });
           if (Array.isArray(byUrl)) collected.push(...byUrl);
@@ -2147,16 +2148,41 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           if (Array.isArray(ivacList)) collected.push(...ivacList);
         } catch {}
         try {
-          const snapStore = await chrome.storage.local.get(['livePaymentRecoverySnapshot']);
+          const snapStore = await chrome.storage.local.get(['livePaymentRecoverySnapshot', 'activeProfile']);
           const snapCookies = snapStore?.livePaymentRecoverySnapshot?.cookies;
           if (Array.isArray(snapCookies)) collected.push(...snapCookies);
+          const rawCookieStr = String(msg.cookieString || snapStore?.activeProfile?.cookieString || '').trim();
+          if (rawCookieStr) {
+            if (rawCookieStr.startsWith('[')) {
+              try {
+                const parsedArr = JSON.parse(rawCookieStr);
+                if (Array.isArray(parsedArr)) collected.push(...parsedArr);
+              } catch {}
+            } else {
+              const pairs = rawCookieStr.split(';');
+              for (const p of pairs) {
+                const idx = p.indexOf('=');
+                if (idx <= 0) continue;
+                const name = p.slice(0, idx).trim();
+                const value = p.slice(idx + 1).trim();
+                if (!name) continue;
+                collected.push({
+                  name,
+                  value,
+                  domain: targetParsed.hostname,
+                  path: '/',
+                  secure: targetParsed.protocol === 'https:',
+                  httpOnly: false,
+                });
+              }
+            }
+          }
         } catch {}
 
         const seen = new Set();
-        const targetParsed = new URL(safeUrl);
         for (const c of collected) {
           if (!c || !c.name) continue;
-          const key = `${c.domain || ''}|${c.path || '/'}|${c.name}`;
+          const key = `${c.domain || targetParsed.hostname}|${c.path || '/'}|${c.name}`;
           if (seen.has(key)) continue;
           seen.add(key);
           try {
@@ -2185,6 +2211,31 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const tab = await chrome.tabs.create({ url: safeUrl, active: true });
       await appendBgLog(`Opened ${safeUrl} in new tab with ${restoredCookies} session cookie(s) injected.`);
       return { ok: true, tabId: (tab && tab.id) || 0, restoredCookies, url: safeUrl };
+    }, sendResponse);
+  }
+
+  if (msg.type === 'GET_ACTIVE_LIVE_TAB_URL') {
+    return runMessageAsync(async () => {
+      try {
+        const tabs = await chrome.tabs.query({});
+        const httpTabs = (tabs || []).filter((t) => t && typeof t.url === 'string' && /^https?:\/\//i.test(t.url));
+        const payRe = /pay|payment|checkout|gateway|bkash|nagad|sslcommerz|shurjopay|upay|rocket/i;
+        const ivacRe = /ivacbd\.com/i;
+        const pick =
+          httpTabs.find((t) => payRe.test(t.url) && t.active) ||
+          httpTabs.find((t) => payRe.test(t.url)) ||
+          httpTabs.find((t) => ivacRe.test(t.url) && t.active) ||
+          httpTabs.find((t) => ivacRe.test(t.url)) ||
+          httpTabs.find((t) => t.active) ||
+          null;
+        if (pick && pick.url) {
+          const safeUrl = normalizeSafeHttpUrlBg(pick.url);
+          if (safeUrl) {
+            return { ok: true, url: safeUrl, tabId: pick.id || 0, title: String(pick.title || '') };
+          }
+        }
+      } catch {}
+      return { ok: false, url: '' };
     }, sendResponse);
   }
 
@@ -2692,12 +2743,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (!tabId) return { ok: false };
       const pid = String(msg.profileId || tabProfileMap.get(tabId) || '');
       if (pid) tabProfileMap.set(tabId, pid);
+      const safeTabUrl = normalizeSafeHttpUrlBg(msg.url || sender?.tab?.url || '');
+      const normalizedStage = String(msg.stage || 'signin').toLowerCase();
       tabStageMap.set(tabId, {
         tabId,
         profileId: pid,
         profileLabel: String(msg.profileLabel || ''),
         stage: String(msg.stage || 'signin'),
-        url: String(msg.url || sender?.tab?.url || ''),
+        url: safeTabUrl || String(msg.url || sender?.tab?.url || ''),
         hostname: String(msg.hostname || ''),
         hint: String(msg.hint || ''),
         captchaActive: Boolean(msg.captchaActive),
@@ -2706,7 +2759,33 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         updatedAt: Date.now(),
       });
       persistLiveTabStages();
-      const normalizedStage = String(msg.stage || '').toLowerCase();
+      if (safeTabUrl) {
+        chrome.storage.local.set({ lastLiveIvacTabUrl: safeTabUrl }).catch(() => {});
+        if (normalizedStage === 'error_recovery' || Boolean(msg.errorCode) || normalizedStage === 'captcha' || normalizedStage === 'payment') {
+          const autoReason = normalizedStage === 'payment' ? 'payment_page' : 'page_stuck';
+          const autoEn = msg.errorCode
+            ? `HTTP ${msg.errorCode} error`
+            : normalizedStage === 'captcha'
+            ? 'Captcha waiting'
+            : normalizedStage === 'payment'
+            ? 'Payment Page'
+            : 'Error / Recovery page';
+          const autoBn = msg.errorCode
+            ? `HTTP ${msg.errorCode} এরর`
+            : normalizedStage === 'captcha'
+            ? 'ক্যাপচা অপেক্ষমাণ'
+            : normalizedStage === 'payment'
+            ? 'পেমেন্ট পেজ'
+            : 'এরর / আটকে যাওয়া পেজ';
+          recordAutoStuckPageUrlBg(safeTabUrl, autoReason, {
+            tabId,
+            profileId: pid,
+            profileLabel: String(msg.profileLabel || ''),
+            reasonEn: autoEn,
+            reasonBn: autoBn,
+          }).catch(() => {});
+        }
+      }
       if (normalizedStage === 'signin' || normalizedStage === 'otp') {
         pollAndroidOtp().catch(() => {});
       }

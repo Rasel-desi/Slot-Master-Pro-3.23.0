@@ -56,6 +56,7 @@
   let autoFillOnLoad = true;
   let autoAdvanceSteps = true;
   let turboMode = false;
+  let antiBlockStaggerMs = 450;
   let slotLockConfig = { enabled: true, preferredTimeWindow: 'earliest', collisionGuard: true, autoFocusPaymentTab: true, preserveSessionCookieOnLock: true, autoRetryPaymentLoad: true, paymentAutoRetryMax: 3, paymentAutoRetryDelaySec: 3, holdDurationSec: 300 };
   let slotLockClaimsCache = {};
   let currentState = 'idle';
@@ -457,6 +458,12 @@
   let lastStepDebugAt = 0;
   let stepRetryCounts = {};
   let stepStuckNotified = {};
+  let hudServerStatus = null;
+  let hudLastServerOpenState = false;
+  let hudServerBannerDismissedKey = '';
+  let hudLiveStepDebug = null;
+  let hudSelectedDebugStep = 'confirm_modal';
+  let hudPassVisible = false;
 
   let lastReportedStuckSig = '';
   let lastReportedStuckAt = 0;
@@ -499,7 +506,18 @@
         isPaymentGatewaySite ||
         /pay|payment|checkout|gateway|bkash|nagad|sslcommerz|shurjopay|upay|rocket/.test(lowerUrl);
 
-      const bodySample = String(document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+      const bodySample = String(document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+      const hasHardError =
+        Boolean(serverErrorActiveCode) ||
+        /\b(403|429|500|502|503|504)\b|bad gateway|service unavailable|too many requests|access denied|cloudflare|gateway time-?out/i.test(
+          bodySample
+        );
+      if (hasHardError) {
+        const codeTag = serverErrorActiveCode ? `HTTP ${serverErrorActiveCode}` : 'Server Error';
+        reportStuckPageUrl('page_stuck', `${codeTag} detected`, `${codeTag} আটকে গেছে`);
+        return;
+      }
+
       const hasSpinner = Boolean(
         document.querySelector(
           '.animate-spin, [role="progressbar"], .spinner, .loading, .loader, [class*="spinner"], [class*="loader"]'
@@ -525,24 +543,24 @@
       const spinnerMs = stuckSpinnerSince ? now - stuckSpinnerSince : 0;
 
       if (isPayPage) {
-        if (spinnerMs >= 6000 || elapsedMs >= 10000) {
+        if (spinnerMs >= 4000 || elapsedMs >= 7000) {
           reportStuckPageUrl(
             'payment_stuck',
-            spinnerMs >= 6000 ? 'Payment loading stuck' : 'Payment page waiting',
-            spinnerMs >= 6000 ? 'পেমেন্ট লোডিং আটকে আছে' : 'পেমেন্ট পেজে আটকে আছে'
+            spinnerMs >= 4000 ? 'Payment loading stuck' : 'Payment page waiting',
+            spinnerMs >= 4000 ? 'পেমেন্ট লোডিং আটকে আছে' : 'পেমেন্ট পেজে আটকে আছে'
           );
         }
         return;
       }
 
-      // Skip capturing idle homepage or untouched signin screen unless a spinner is stuck
+      // Skip capturing idle homepage unless a spinner is stuck
       const isIdleHome = location.pathname === '/' || location.pathname === '';
-      if (isIdleHome && spinnerMs < 12000) return;
+      if (isIdleHome && spinnerMs < 6000) return;
 
-      if (spinnerMs >= 12000) {
+      if (spinnerMs >= 6000) {
         reportStuckPageUrl('page_stuck', 'Page loading stuck', 'পেজ লোডিং আটকে গেছে');
-      } else if (appEnabled && currentState === 'running' && elapsedMs >= 22000) {
-        reportStuckPageUrl('page_stuck', 'Page stalled (22s+)', 'পেজ আটকে আছে (২২সে+)');
+      } else if (appEnabled && currentState === 'running' && elapsedMs >= 12000) {
+        reportStuckPageUrl('page_stuck', 'Page stalled (12s+)', 'পেজ আটকে আছে (১২সে+)');
       }
     } catch (_e) {}
   }
@@ -9379,8 +9397,19 @@
     const onDatePage = isAppointmentDatePage();
     const rawMs = (Number(activeProfile?.retryIntervalSec) || (turboMode ? 0.35 : 0.7)) * 1000;
     const minMs = onDatePage ? (turboMode ? 180 : 280) : (turboMode ? 450 : 750);
-    const maxMs = onDatePage ? 450 : 60000;
-    const visibleMs = Math.max(minMs, Math.min(maxMs, turboMode ? Math.min(rawMs, onDatePage ? 220 : 550) : rawMs));
+    const maxMs = onDatePage ? (antiBlockStaggerMs >= 1000 ? 1800 : 850) : 60000;
+    const baseVisibleMs = Math.max(minMs, Math.min(maxMs, turboMode ? Math.min(rawMs, onDatePage ? 220 : 550) : rawMs));
+    // Anti-403/429 multi-tab stagger: offset each profile slightly so open IVAC tabs never fire in lockstep
+    let staggerOffset = 0;
+    if (antiBlockStaggerMs > 0) {
+      const pid = String(activeProfile?.id || '');
+      let hash = 0;
+      for (let i = 0; i < pid.length; i++) hash = ((hash * 31) + pid.charCodeAt(i)) | 0;
+      const slotBucket = Math.abs(hash) % 4;
+      const scale = onDatePage ? (turboMode ? 0.12 : 0.35) : 0.5;
+      staggerOffset = Math.round(slotBucket * antiBlockStaggerMs * scale + Math.random() * Math.min(260, antiBlockStaggerMs * 0.25));
+    }
+    const visibleMs = baseVisibleMs + staggerOffset;
     if (document.hidden) {
       return Math.max(Math.round(visibleMs * 2.5), onDatePage ? 1200 : 2500);
     }
@@ -9686,6 +9715,109 @@
         hudRefs.phoneOtpStatus.style.color = '#38bdf8';
       }
     }
+    syncHudServerOpenBanner();
+    syncHudLoginOtpFields();
+    syncHudStepDebugger();
+  }
+
+  function syncHudServerOpenBanner() {
+    if (!hudRefs?.srvBanner || !hudRefs?.srvTitle || !hudRefs?.srvMeta) return;
+    const st = hudServerStatus;
+    const dates = Array.isArray(st?.availableDates) ? st.availableDates : [];
+    const slotCount = Number(st?.openSlotCount || (Array.isArray(st?.availableSlots) ? st.availableSlots.length : 0) || 0);
+    const isOpen = Boolean(st?.serverOpen && (dates.length > 0 || slotCount > 0));
+    const sigKey = isOpen ? `${dates.join(',')}|s:${slotCount}` : '';
+    if (isOpen && !hudLastServerOpenState) {
+      hudServerBannerDismissedKey = '';
+      flashHud('🔔 SERVER OPEN!');
+      setHudHint(
+        uiLang === 'bn'
+          ? `সার্ভার ওপেন! ${dates.length}টি ডেট · ${slotCount}টি স্লট পাওয়া গেছে`
+          : `Server OPEN! ${dates.length} date(s) · ${slotCount} slot(s) available`
+      );
+    }
+    hudLastServerOpenState = isOpen;
+    if (isOpen && hudServerBannerDismissedKey !== sigKey) {
+      hudRefs.srvBanner.style.display = 'flex';
+      hudRefs.srvTitle.textContent =
+        uiLang === 'bn'
+          ? `🔔 সার্ভার ওপেন! ${dates.length} ডেট · ${slotCount} স্লট`
+          : `🔔 SERVER OPEN! ${dates.length} Date · ${slotCount} Slot`;
+      hudRefs.srvMeta.textContent =
+        dates.length > 0
+          ? dates.slice(0, 3).join(', ') + (dates.length > 3 ? ` +${dates.length - 3}` : '')
+          : (uiLang === 'bn' ? 'লাইভ স্লট পাওয়া গেছে' : 'Live slots ready');
+    } else {
+      hudRefs.srvBanner.style.display = 'none';
+    }
+  }
+
+  function syncHudLoginOtpFields() {
+    if (!hudRefs?.loginPhone || !hudRefs?.loginPass || !hudRefs?.otpInput) return;
+    const rootDoc = hudHost && hudHost.shadowRoot ? hudHost.shadowRoot : null;
+    const activeEl = rootDoc ? rootDoc.activeElement : null;
+    if (hudRefs.loginProfTag) {
+      hudRefs.loginProfTag.textContent = String(activeProfile?.label || activeProfile?.applicantName || 'Profile');
+    }
+    const desiredPhone = String(activeProfile?.simPhone || activeProfile?.phone || activeProfile?.extractedApplicant?.mobileNo || '');
+    const desiredPass = String(activeProfile?.portalPassword || '');
+    if (activeEl !== hudRefs.loginPhone && hudRefs.loginPhone.value !== desiredPhone) {
+      hudRefs.loginPhone.value = desiredPhone;
+    }
+    if (activeEl !== hudRefs.loginPass && hudRefs.loginPass.value !== desiredPass) {
+      hudRefs.loginPass.value = desiredPass;
+    }
+    if (latestOtpCodeDisplay && activeEl !== hudRefs.otpInput && !hudRefs.otpInput.value) {
+      hudRefs.otpInput.value = latestOtpCodeDisplay;
+    }
+  }
+
+  function syncHudStepDebugger() {
+    if (!hudRefs?.dbgStatus || !hudRefs?.dbgHint || !hudRefs?.dbgSteps) return;
+    const dbg = hudLiveStepDebug;
+    const isStuck = dbg?.status === 'stuck';
+    const isRunning = dbg?.status === 'running';
+    const isOk = dbg?.status === 'ok';
+    hudRefs.dbgStatus.textContent = isStuck
+      ? (uiLang === 'bn' ? 'আটকে গেছে' : 'STUCK')
+      : isRunning
+      ? (uiLang === 'bn' ? 'চলছে' : 'RUN')
+      : isOk
+      ? 'OK'
+      : (uiLang === 'bn' ? 'রেডি' : 'READY');
+    hudRefs.dbgStatus.style.background = isStuck
+      ? 'rgba(244,63,94,.22)'
+      : isRunning
+      ? 'rgba(245,158,11,.22)'
+      : isOk
+      ? 'rgba(16,185,129,.22)'
+      : 'rgba(148,163,184,.16)';
+    hudRefs.dbgStatus.style.color = isStuck
+      ? '#fda4af'
+      : isRunning
+      ? '#fcd34d'
+      : isOk
+      ? '#6ee7b7'
+      : '#cbd5e1';
+    hudRefs.dbgSteps.forEach((btn) => {
+      const key = btn.getAttribute('data-dbg-step') || '';
+      const mapped = Boolean(customSelectorMap && customSelectorMap[key]);
+      btn.classList.toggle('active', key === hudSelectedDebugStep);
+      btn.classList.toggle('mapped', mapped);
+      btn.classList.toggle('stuck', isStuck && dbg?.stepKey === key);
+    });
+    const hasCustom = Boolean(customSelectorMap && customSelectorMap[hudSelectedDebugStep]);
+    if (hudRefs.dbgResetBtn) {
+      hudRefs.dbgResetBtn.disabled = !hasCustom;
+    }
+    const hintText = dbg
+      ? (uiLang === 'bn' ? (dbg.hintBn || dbg.hintEn) : (dbg.hintEn || dbg.hintBn))
+      : '';
+    hudRefs.dbgHint.textContent = hintText
+      ? hintText
+      : hasCustom
+      ? (uiLang === 'bn' ? `ম্যাপড: ${customSelectorMap[hudSelectedDebugStep]}` : `Mapped: ${customSelectorMap[hudSelectedDebugStep]}`)
+      : (uiLang === 'bn' ? 'অটো সিলেক্টর সক্রিয় · আটকালে Retry বা Map Btn দিন' : 'Auto selector active · Retry or Map Btn if stuck');
   }
 
   function mountFloatingHud() {
@@ -9735,7 +9867,27 @@
         .stop{background:rgba(244,63,94,.16);border-color:#f43f5e;color:#fda4af;}
         .pdfbtn{background:rgba(14,165,233,.16);border-color:#0ea5e9;color:#7dd3fc;}
         .min{padding:2px 7px;font-size:11px;}
-        .collapsed .btns,.collapsed .hint,.collapsed .otpbar,.collapsed .liveotp,.collapsed .steps,.collapsed .phonebar{display:none!important;}
+        .srvbanner{display:none;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;padding:6px 8px;border-radius:8px;background:rgba(16,185,129,.22);border:1px solid #34d399;color:#ecfdf5;font-size:10.5px;font-weight:800;animation:srvPulse 1.2s infinite;}
+        @keyframes srvPulse{0%,100%{box-shadow:0 0 0 0 rgba(16,185,129,.5);}50%{box-shadow:0 0 0 5px rgba(16,185,129,0);}}
+        .srvmeta{font-size:9.5px;font-weight:600;color:#a7f3d0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:190px;}
+        .loginbox,.dbgbox{margin-top:6px;padding:6px 7px;border-radius:8px;background:rgba(15,23,42,.86);border:1px solid #1e3a5f;}
+        .sec-head{display:flex;align-items:center;justify-content:space-between;gap:5px;margin-bottom:5px;font-size:9.5px;font-weight:800;color:#94a3b8;letter-spacing:.02em;}
+        .sec-tag{font-size:9px;font-weight:700;padding:1px 5px;border-radius:5px;background:rgba(56,189,248,.16);color:#7dd3fc;max-width:130px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+        .inprow{display:flex;align-items:center;gap:4px;margin-bottom:4px;}
+        .inprow:last-child{margin-bottom:0;}
+        .hudinp{flex:1;min-width:0;background:#0b1524;color:#f1f5f9;border:1px solid #334155;border-radius:6px;padding:3.5px 6px;font-size:10.5px;font-family:ui-monospace,monospace;outline:none;}
+        .hudinp:focus{border-color:#10b981;}
+        .hudinp::placeholder{color:#64748b;}
+        .mini-btn{padding:3.5px 6px;font-size:10px;border-radius:6px;white-space:nowrap;}
+        .dbgsteps{display:grid;grid-template-columns:repeat(5,1fr);gap:3px;margin-bottom:5px;}
+        .dbgstep{justify-content:center;padding:2.5px 2px;font-size:9px;border-radius:5px;background:#0f172a;border-color:#334155;color:#94a3b8;}
+        .dbgstep.active{background:rgba(14,165,233,.22);border-color:#38bdf8;color:#e0f2fe;}
+        .dbgstep.mapped{border-color:#10b981;color:#6ee7b7;}
+        .dbgstep.stuck{background:rgba(244,63,94,.22);border-color:#f43f5e;color:#fecdd3;}
+        .dbghint{font-size:9.5px;color:#94a3b8;margin-bottom:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+        .dbgacts{display:flex;align-items:center;gap:4px;}
+        .dbgacts button{flex:1;justify-content:center;padding:3px 5px;font-size:9.5px;border-radius:6px;}
+        .collapsed .btns,.collapsed .hint,.collapsed .otpbar,.collapsed .liveotp,.collapsed .steps,.collapsed .phonebar,.collapsed .loginbox,.collapsed .dbgbox{display:none!important;}
         .collapsed{min-width:220px;}
       </style>
       <div class="box" id="hudBox">
@@ -9755,6 +9907,16 @@
         <div class="phonebar" id="hudPhoneOtp">
           <span id="hudBoundPhone" style="color:#e2e8f0;">SIM: Not Set</span>
           <span id="hudOtpGuardStatus" style="color:#38bdf8;">Strict OTP · ON</span>
+        </div>
+        <div class="srvbanner" id="hudServerOpenBanner">
+          <div style="min-width:0;flex:1;">
+            <div id="hudSrvTitle">🔔 সার্ভার ওপেন!</div>
+            <div class="srvmeta" id="hudSrvMeta">লাইভ স্লট পাওয়া গেছে</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:4px;">
+            <button type="button" class="mini-btn run" id="hudSrvBookBtn">বুক</button>
+            <button type="button" class="xbtn" id="hudSrvDismissBtn" title="Hide alert">×</button>
+          </div>
         </div>
         <div class="capbar" id="hudCaptchaBanner">
           <span>⚠️ CAPTCHA! Solve now · Auto-resumes</span>
@@ -9799,6 +9961,41 @@
           <button type="button" id="hudTurbo">⚡ Turbo</button>
           <button type="button" id="hudAuto">Auto: ON</button>
         </div>
+        <div class="loginbox" id="hudLoginOtpBox">
+          <div class="sec-head">
+            <span>লগইন · পাসওয়ার্ড · OTP</span>
+            <span class="sec-tag" id="hudLoginProfTag">Profile</span>
+          </div>
+          <div class="inprow">
+            <input class="hudinp" id="hudLoginPhone" type="text" placeholder="017XXXXXXXX" autocomplete="off" />
+            <input class="hudinp" id="hudLoginPass" type="password" placeholder="পাসওয়ার্ড" autocomplete="off" />
+            <button type="button" class="mini-btn" id="hudPassEye" title="Show/Hide password">👁</button>
+            <button type="button" class="mini-btn run" id="hudQuickSignIn" title="Fill & Sign-In">সাইন-ইন</button>
+          </div>
+          <div class="inprow">
+            <input class="hudinp" id="hudOtpInput" type="text" inputmode="numeric" maxlength="8" placeholder="OTP কোড (6 সংখ্যা)" autocomplete="off" />
+            <button type="button" class="mini-btn pdfbtn" id="hudQuickOtpFill" title="Fill OTP on page">OTP বসান</button>
+          </div>
+        </div>
+        <div class="dbgbox" id="hudStepDebugBox">
+          <div class="sec-head">
+            <span>লাইভ স্টেপ ডিবাগার</span>
+            <span class="sec-tag" id="hudDbgStatus">READY</span>
+          </div>
+          <div class="dbgsteps" id="hudDbgSteps">
+            <button type="button" class="dbgstep" data-dbg-step="otp_verify">OTP</button>
+            <button type="button" class="dbgstep active" data-dbg-step="confirm_modal">Confirm</button>
+            <button type="button" class="dbgstep" data-dbg-step="pdf_upload">PDF</button>
+            <button type="button" class="dbgstep" data-dbg-step="save_next">Save</button>
+            <button type="button" class="dbgstep" data-dbg-step="date_continue">Date</button>
+          </div>
+          <div class="dbghint" id="hudDbgHint">অটো সিলেক্টর সক্রিয়</div>
+          <div class="dbgacts">
+            <button type="button" id="hudDbgRetry">↻ Retry</button>
+            <button type="button" class="pdfbtn" id="hudDbgMap">⌖ Map Btn</button>
+            <button type="button" id="hudDbgReset">Reset</button>
+          </div>
+        </div>
       </div>
     `;
     document.documentElement.appendChild(hudHost);
@@ -9826,6 +10023,17 @@
       otpBar: shadow.getElementById('hudOtpBar'),
       otpTimer: shadow.getElementById('hudOtpTimer'),
       resendBtn: shadow.getElementById('hudResendBtn'),
+      srvBanner: shadow.getElementById('hudServerOpenBanner'),
+      srvTitle: shadow.getElementById('hudSrvTitle'),
+      srvMeta: shadow.getElementById('hudSrvMeta'),
+      loginProfTag: shadow.getElementById('hudLoginProfTag'),
+      loginPhone: shadow.getElementById('hudLoginPhone'),
+      loginPass: shadow.getElementById('hudLoginPass'),
+      otpInput: shadow.getElementById('hudOtpInput'),
+      dbgStatus: shadow.getElementById('hudDbgStatus'),
+      dbgHint: shadow.getElementById('hudDbgHint'),
+      dbgSteps: Array.from(shadow.querySelectorAll('#hudDbgSteps .dbgstep')),
+      dbgResetBtn: shadow.getElementById('hudDbgReset'),
     };
 
     // Lightweight drag support so HUD never blocks IVAC buttons or CAPTCHA
@@ -9837,7 +10045,7 @@
     let offsetY = 0;
     if (dragHandle) {
       dragHandle.addEventListener('pointerdown', (ev) => {
-        if (ev.target && (ev.target.tagName === 'BUTTON' || ev.target.tagName === 'SELECT' || ev.target.tagName === 'OPTION')) return;
+        if (ev.target && (ev.target.tagName === 'BUTTON' || ev.target.tagName === 'SELECT' || ev.target.tagName === 'OPTION' || ev.target.tagName === 'INPUT')) return;
         dragging = true;
         dragStartX = ev.clientX - offsetX;
         dragStartY = ev.clientY - offsetY;
@@ -10036,6 +10244,116 @@
       setHudHint(autoAdvanceSteps ? 'Auto-progression enabled' : 'Manual mode (Auto OFF)');
       updateHud();
     });
+
+    const persistHudLoginEdits = () => {
+      if (!activeProfile) return;
+      const phoneVal = String(hudRefs.loginPhone?.value || '').trim();
+      const passVal = String(hudRefs.loginPass?.value || '');
+      const updated = {
+        ...activeProfile,
+        phone: phoneVal || activeProfile.phone || '',
+        simPhone: phoneVal || activeProfile.simPhone || '',
+        portalPassword: passVal,
+      };
+      activeProfile = updated;
+      lastAutoFilledLoginSig = '';
+      if (Array.isArray(cachedProfiles) && cachedProfiles.length > 0) {
+        cachedProfiles = cachedProfiles.map((p) => (p && p.id === updated.id ? updated : p));
+        safeStorageSet({ activeProfile: updated, savedProfiles: cachedProfiles });
+      } else {
+        safeStorageSet({ activeProfile: updated });
+      }
+    };
+
+    shadow.getElementById('hudLoginPhone')?.addEventListener('change', persistHudLoginEdits);
+    shadow.getElementById('hudLoginPass')?.addEventListener('change', persistHudLoginEdits);
+    shadow.getElementById('hudPassEye')?.addEventListener('click', () => {
+      hudPassVisible = !hudPassVisible;
+      if (hudRefs.loginPass) hudRefs.loginPass.type = hudPassVisible ? 'text' : 'password';
+    });
+    shadow.getElementById('hudQuickSignIn')?.addEventListener('click', async () => {
+      const prof = (await ensureActiveProfileLoaded()) || activeProfile;
+      if (!prof) {
+        flashHud('NO PROFILE');
+        return;
+      }
+      persistHudLoginEdits();
+      const curProf = activeProfile || prof;
+      fillProfileFields(curProf);
+      const hitOk = executeAutoSignInOnStart(curProf, true);
+      flashHud(hitOk ? 'SIGN-IN HIT' : 'FILLED');
+      setHudHint(hitOk ? 'Sign-In triggered from HUD' : 'Login fields filled from HUD');
+    });
+    const triggerHudOtpFill = () => {
+      const code = String(hudRefs.otpInput?.value || latestOtpCodeDisplay || '').replace(/\D/g, '').trim();
+      if (!code || code.length < 4) {
+        flashHud('ENTER OTP');
+        setHudHint(uiLang === 'bn' ? 'আগে OTP কোড লিখুন' : 'Enter OTP code first');
+        return;
+      }
+      latestOtpCodeDisplay = code;
+      const ok = fillOtpInDocument(code, true, true);
+      flashHud(ok ? 'OTP FILLED' : 'NO OTP BOX');
+      if (ok && hudRefs.otpInput) hudRefs.otpInput.value = '';
+    };
+    shadow.getElementById('hudQuickOtpFill')?.addEventListener('click', triggerHudOtpFill);
+    shadow.getElementById('hudOtpInput')?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        triggerHudOtpFill();
+      }
+    });
+
+    shadow.getElementById('hudSrvBookBtn')?.addEventListener('click', async () => {
+      const prof = (await ensureActiveProfileLoaded()) || activeProfile;
+      autoAdvanceSteps = true;
+      if (prof && isAppointmentDatePage()) {
+        huntAndBookAvailableSlot(prof);
+      } else {
+        runAutoAssistPass(true).catch(() => {});
+      }
+      flashHud('BOOKING...');
+    });
+    shadow.getElementById('hudSrvDismissBtn')?.addEventListener('click', () => {
+      const dates = Array.isArray(hudServerStatus?.availableDates) ? hudServerStatus.availableDates : [];
+      const slotCount = Number(hudServerStatus?.openSlotCount || 0);
+      hudServerBannerDismissedKey = `${dates.join(',')}|s:${slotCount}`;
+      syncHudServerOpenBanner();
+    });
+
+    hudRefs.dbgSteps.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.getAttribute('data-dbg-step');
+        if (key) {
+          hudSelectedDebugStep = key;
+          syncHudStepDebugger();
+        }
+      });
+    });
+    shadow.getElementById('hudDbgRetry')?.addEventListener('click', () => {
+      stepRetryCounts[hudSelectedDebugStep] = 0;
+      delete stepStuckNotified[hudSelectedDebugStep];
+      lastConfirmModalAt = 0;
+      lastConfirmDetailsClickAt = 0;
+      lastAdvanceAt = 0;
+      lastAdvanceSig = '';
+      reportStepDebug(hudSelectedDebugStep, 'running', 'Retrying step from HUD...', 'HUD থেকে ধাপটি আবার চেষ্টা হচ্ছে...', 0);
+      flashHud('RETRYING');
+      runAutoAssistPass(true).catch(() => {});
+    });
+    shadow.getElementById('hudDbgMap')?.addEventListener('click', () => {
+      startSelectorPicker(hudSelectedDebugStep);
+      flashHud('PICK BTN');
+    });
+    shadow.getElementById('hudDbgReset')?.addEventListener('click', () => {
+      if (customSelectorMap && customSelectorMap[hudSelectedDebugStep]) {
+        delete customSelectorMap[hudSelectedDebugStep];
+      }
+      safeSendMessage({ type: 'RESET_CUSTOM_SELECTOR', stepKey: hudSelectedDebugStep });
+      flashHud('RESET OK');
+      syncHudStepDebugger();
+    });
+
     updateHud();
   }
 
@@ -10205,11 +10523,30 @@
           if (appEnabled && currentState === 'running') startLoop();
           updateHud();
         }
+        if (changes.antiBlockStaggerMs) {
+          antiBlockStaggerMs = Math.max(0, Math.min(3000, Number(changes.antiBlockStaggerMs.newValue) || 0));
+          if (appEnabled && currentState === 'running') startLoop();
+        }
         if (changes.slotLockConfig?.newValue && typeof changes.slotLockConfig.newValue === 'object') {
           slotLockConfig = { ...slotLockConfig, ...changes.slotLockConfig.newValue };
         }
         if (changes.slotLockClaims?.newValue && typeof changes.slotLockClaims.newValue === 'object') {
           slotLockClaimsCache = changes.slotLockClaims.newValue;
+        }
+        if (changes.liveDateServerStatus?.newValue && typeof changes.liveDateServerStatus.newValue === 'object') {
+          hudServerStatus = changes.liveDateServerStatus.newValue;
+          syncHudServerOpenBanner();
+        }
+        if (changes.liveStepDebug?.newValue && typeof changes.liveStepDebug.newValue === 'object') {
+          hudLiveStepDebug = changes.liveStepDebug.newValue;
+          if (hudLiveStepDebug.stepKey) {
+            hudSelectedDebugStep = String(hudLiveStepDebug.stepKey);
+          }
+          syncHudStepDebugger();
+        }
+        if (changes.customSelectorMap?.newValue && typeof changes.customSelectorMap.newValue === 'object') {
+          customSelectorMap = changes.customSelectorMap.newValue;
+          syncHudStepDebugger();
         }
         if (changes.pairingCode?.newValue) {
           activePairingCode = String(changes.pairingCode.newValue);
@@ -10633,17 +10970,30 @@
       'autoFillOnLoad',
       'autoAdvanceSteps',
       'turboMode',
+      'antiBlockStaggerMs',
       'slotLockConfig',
       'slotLockClaims',
       'lastReceivedOtp',
       'liveAutomationRules',
       'customSelectorMap',
+      'liveDateServerStatus',
+      'liveStepDebug',
       'soundEnabled',
       'soundVolume',
     ]);
     if (!store) return;
     if (store.customSelectorMap && typeof store.customSelectorMap === 'object') {
       customSelectorMap = store.customSelectorMap;
+    }
+    if (store.liveDateServerStatus && typeof store.liveDateServerStatus === 'object') {
+      hudServerStatus = store.liveDateServerStatus;
+      const dCount = Array.isArray(hudServerStatus.availableDates) ? hudServerStatus.availableDates.length : 0;
+      const sCount = Number(hudServerStatus.openSlotCount || 0);
+      hudLastServerOpenState = Boolean(hudServerStatus.serverOpen && (dCount > 0 || sCount > 0));
+    }
+    if (store.liveStepDebug && typeof store.liveStepDebug === 'object') {
+      hudLiveStepDebug = store.liveStepDebug;
+      if (hudLiveStepDebug.stepKey) hudSelectedDebugStep = String(hudLiveStepDebug.stepKey);
     }
     if (store.uiLang === 'en' || store.uiLang === 'bn') uiLang = store.uiLang;
     appEnabled = store.appEnabled !== false;
@@ -10660,6 +11010,9 @@
     autoFillOnLoad = store.autoFillOnLoad !== false;
     autoAdvanceSteps = store.autoAdvanceSteps !== false;
     turboMode = Boolean(store.turboMode);
+    if (typeof store.antiBlockStaggerMs === 'number') {
+      antiBlockStaggerMs = Math.max(0, Math.min(3000, Number(store.antiBlockStaggerMs) || 0));
+    }
     if (store.slotLockConfig && typeof store.slotLockConfig === 'object') {
       slotLockConfig = { ...slotLockConfig, ...store.slotLockConfig };
     }

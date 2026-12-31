@@ -107,6 +107,9 @@ interface ChromeApi {
   };
   tabs?: {
     create?: (options: {url: string; active?: boolean}, cb?: () => void) => void;
+    query?: (
+      queryInfo: Record<string, unknown>
+    ) => Promise<Array<{id?: number; url?: string; active?: boolean; title?: string}>>;
   };
   windows?: {
     create?: (
@@ -1336,7 +1339,10 @@ export async function openExtUrlNewTab(targetUrl: string): Promise<{
   });
 }
 
-export async function openExtUrlWithCookies(targetUrl: string): Promise<{
+export async function openExtUrlWithCookies(
+  targetUrl: string,
+  fallbackCookieString = ''
+): Promise<{
   ok: boolean;
   tabId?: number;
   restoredCookies?: number;
@@ -1353,7 +1359,11 @@ export async function openExtUrlWithCookies(targetUrl: string): Promise<{
   return new Promise((resolve) => {
     try {
       ch.runtime?.sendMessage?.(
-        {type: 'OPEN_URL_WITH_COOKIES', url: String(targetUrl || '').trim()},
+        {
+          type: 'OPEN_URL_WITH_COOKIES',
+          url: String(targetUrl || '').trim(),
+          cookieString: String(fallbackCookieString || '').trim(),
+        },
         (resp?: unknown) => {
           try {
             void ch.runtime?.lastError;
@@ -1379,6 +1389,46 @@ export async function openExtUrlWithCookies(targetUrl: string): Promise<{
       resolve({ok: false, error: 'send_failed'});
     }
   });
+}
+
+export async function readExtActiveLiveTabUrl(): Promise<string> {
+  if (!isChromeExtension() || !isExtContextValid()) return '';
+  const ch = getChrome();
+  if (ch?.runtime?.sendMessage) {
+    const fromBg = await new Promise<string>((resolve) => {
+      try {
+        ch.runtime?.sendMessage?.({type: 'GET_ACTIVE_LIVE_TAB_URL'}, (resp?: unknown) => {
+          try {
+            void ch.runtime?.lastError;
+          } catch {
+            // Ignore
+          }
+          const data = resp as {ok?: boolean; url?: string} | undefined;
+          resolve(data?.ok && typeof data.url === 'string' ? data.url : '');
+        });
+      } catch {
+        resolve('');
+      }
+    });
+    if (fromBg) return fromBg;
+  }
+  try {
+    const tabs = await ch?.tabs?.query?.({});
+    if (Array.isArray(tabs)) {
+      const ivacTab = tabs.find((t) =>
+        typeof t.url === 'string' &&
+        /ivacbd\.com|sslcommerz|bkash|nagad|shurjopay|upay|rocket/i.test(t.url)
+      );
+      if (ivacTab?.url) return ivacTab.url;
+      const activeHttpTab = tabs.find(
+        (t) => t.active && typeof t.url === 'string' && /^https?:\/\//i.test(t.url)
+      );
+      if (activeHttpTab?.url) return activeHttpTab.url;
+    }
+  } catch {
+    // Ignore tabs query failure
+  }
+  return '';
 }
 
 export interface ExtAutoStuckPageInfo {
@@ -1407,17 +1457,19 @@ function normalizeStuckHistoryList(raw: unknown): ExtAutoStuckPageInfo[] {
 
 export async function readExtAutoStuckPage(): Promise<{
   lastUrl: string;
+  liveTabUrl: string;
   info: ExtAutoStuckPageInfo | null;
   history: ExtAutoStuckPageInfo[];
 }> {
   if (!isChromeExtension() || !isExtContextValid()) {
-    return {lastUrl: '', info: null, history: []};
+    return {lastUrl: '', liveTabUrl: '', info: null, history: []};
   }
   const ch = getChrome();
-  if (!ch?.storage?.local?.get) return {lastUrl: '', info: null, history: []};
+  if (!ch?.storage?.local?.get) return {lastUrl: '', liveTabUrl: '', info: null, history: []};
   try {
     const res = await ch.storage.local.get([
       'lastStuckPageUrl',
+      'lastLiveIvacTabUrl',
       'autoStuckPageInfo',
       'stuckUrlHistory',
     ]);
@@ -1429,14 +1481,16 @@ export async function readExtAutoStuckPage(): Promise<{
       rawInfo.url.length > 0
         ? rawInfo
         : null;
+    const liveTabUrl =
+      typeof res?.lastLiveIvacTabUrl === 'string' ? res.lastLiveIvacTabUrl : '';
     const lastUrl =
-      typeof res?.lastStuckPageUrl === 'string'
+      typeof res?.lastStuckPageUrl === 'string' && res.lastStuckPageUrl
         ? res.lastStuckPageUrl
-        : validInfo?.url || '';
+        : validInfo?.url || liveTabUrl || '';
     const history = normalizeStuckHistoryList(res?.stuckUrlHistory);
-    return {lastUrl, info: validInfo, history};
+    return {lastUrl, liveTabUrl, info: validInfo, history};
   } catch {
-    return {lastUrl: '', info: null, history: []};
+    return {lastUrl: '', liveTabUrl: '', info: null, history: []};
   }
 }
 
@@ -1457,6 +1511,7 @@ export function saveExtStuckPageUrl(url: string, clearAutoInfo = false): void {
 export function subscribeExtAutoStuckPage(handlers: {
   onAutoCaptured?: (info: ExtAutoStuckPageInfo | null) => void;
   onManualUrlChange?: (url: string) => void;
+  onLiveTabUrlChange?: (url: string) => void;
   onHistoryChange?: (history: ExtAutoStuckPageInfo[]) => void;
 }): () => void {
   if (!isChromeExtension() || !isExtContextValid()) return () => {};
@@ -1479,6 +1534,9 @@ export function subscribeExtAutoStuckPage(handlers: {
       handlers.onAutoCaptured(valid);
     } else if (changes.lastStuckPageUrl && handlers.onManualUrlChange) {
       handlers.onManualUrlChange(String(changes.lastStuckPageUrl.newValue || ''));
+    }
+    if (changes.lastLiveIvacTabUrl && handlers.onLiveTabUrlChange) {
+      handlers.onLiveTabUrlChange(String(changes.lastLiveIvacTabUrl.newValue || ''));
     }
     if (changes.stuckUrlHistory && handlers.onHistoryChange) {
       handlers.onHistoryChange(normalizeStuckHistoryList(changes.stuckUrlHistory.newValue));

@@ -837,6 +837,46 @@
   will-change: transform, opacity;
 }
 
+@keyframes slotAlertBadgePulse {
+  0%,
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55);
+  }
+  50% {
+    transform: scale(1.045);
+    box-shadow: 0 0 0 7px rgba(16, 185, 129, 0);
+  }
+}
+
+@keyframes slotAlertBadgeRing {
+  0% {
+    transform: scale(1);
+    opacity: 0.72;
+  }
+  100% {
+    transform: scale(1.18, 1.48);
+    opacity: 0;
+  }
+}
+
+.slot-alert-badge-pulse {
+  position: relative;
+  animation: slotAlertBadgePulse 1.85s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform, box-shadow;
+}
+
+.slot-alert-badge-pulse::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 1.5px solid rgba(16, 185, 129, 0.7);
+  pointer-events: none;
+  animation: slotAlertBadgeRing 1.85s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform, opacity;
+}
+
 .slot-captured-banner-glow {
   animation: slotCapturedGlow 1.65s ease-in-out infinite;
 }
@@ -912,6 +952,8 @@
   .slot-radar-ring,
   .slot-radar-ring-delayed,
   .slot-dot-breathe,
+  .slot-alert-badge-pulse,
+  .slot-alert-badge-pulse::after,
   .slot-captured-banner-glow,
   .slot-siren-banner-glow,
   .slot-glow-sweep,
@@ -923,7 +965,8 @@
 
   .slot-glow-sweep,
   .slot-open-pulse-aura,
-  .slot-radar-ring {
+  .slot-radar-ring,
+  .slot-alert-badge-pulse::after {
     display: none;
   }
 

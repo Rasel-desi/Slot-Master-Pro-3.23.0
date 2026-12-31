@@ -26,7 +26,7 @@ import {COPY} from '../data/i18n';
 import {DEMO_PROFILE_ID} from '../data/ivacCatalog';
 import type {ActiveTab, AudioConfig, Language, ProfileSettings, ThemeMode} from '../types';
 import {usePWAInstall} from '../hooks/usePWAInstall';
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useRef, useState, type ReactNode} from 'react';
 import extensionIconUrl from '../assets/images/ivac_extension_icon_1797159605518.jpg';
 import {APP_BASE_NAME, BUILD_APP_VERSION, formatBrandTitle, sanitizeSemver} from '../utils/appVersion';
 import {playAlertTone, unlockAudioContext} from '../utils/audio';
@@ -61,6 +61,7 @@ interface ExtensionHeaderProps {
   audio?: AudioConfig;
   onAudioChange?: (next: AudioConfig) => void;
   onOpenAudioSettings?: () => void;
+  aboveProfileBar?: ReactNode;
 }
 
 interface NavItemSpec {
@@ -101,6 +102,7 @@ export function ExtensionHeader({
   audio,
   onAudioChange,
   onOpenAudioSettings,
+  aboveProfileBar,
 }: ExtensionHeaderProps) {
   const t = COPY[lang];
   const cleanVersion = sanitizeSemver(appVersion, BUILD_APP_VERSION);
@@ -835,6 +837,9 @@ export function ExtensionHeader({
           aria-hidden="true"
         />
       </header>
+
+      {/* Live IVAC Tab Step-by-Step Tracker directly ABOVE the Profile Dropdown Tab bar */}
+      {aboveProfileBar}
 
       {/* Workspace Utility Toolbar — only shown when Run profile selector or PWA install is visible */}
       {showUtilityBar && (

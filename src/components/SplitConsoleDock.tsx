@@ -6,6 +6,8 @@ import {
   CreditCard,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   KeyRound,
   LogIn,
   Pause,
@@ -89,6 +91,7 @@ export function SplitConsoleDock({
   onStopSiren,
 }: SplitConsoleDockProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [visiblePasswords, setVisiblePasswords] = useState<Record<string, boolean>>({});
   const inExt = isChromeExtension();
 
   const copyQuick = async (key: string, value: string) => {
@@ -525,6 +528,49 @@ export function SplitConsoleDock({
                     compact
                   />
 
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="tel"
+                      value={p.phone || ''}
+                      onChange={(e) =>
+                        onUpdateProfileCredentials(p.id, {phone: e.target.value})
+                      }
+                      placeholder={lang === 'en' ? 'Login Mobile' : 'লগইন মোবাইল'}
+                      className="w-full min-w-0 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] px-2 py-1 text-[11px] font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:border-sky-500 focus:outline-none"
+                    />
+                    <div className="relative flex items-center">
+                      <input
+                        type={visiblePasswords[p.id] ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        value={p.portalPassword || ''}
+                        onChange={(e) =>
+                          onUpdateProfileCredentials(p.id, {
+                            portalPassword: e.target.value,
+                          })
+                        }
+                        placeholder={lang === 'en' ? 'Password' : 'পাসওয়ার্ড'}
+                        className="w-full min-w-0 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1624] pl-2 pr-6 py-1 text-[11px] font-mono text-slate-900 dark:text-slate-100 focus:border-sky-500 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setVisiblePasswords((prev) => ({
+                            ...prev,
+                            [p.id]: !prev[p.id],
+                          }))
+                        }
+                        aria-label="Toggle password visibility"
+                        className="absolute right-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        {visiblePasswords[p.id] ? (
+                          <EyeOff className="h-3 w-3" />
+                        ) : (
+                          <Eye className="h-3 w-3" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
                   <div className="flex items-center gap-1.5">
                     <input
                       type="text"
@@ -548,6 +594,14 @@ export function SplitConsoleDock({
                     >
                       <Send className="h-3 w-3" />
                       <span>{lang === 'en' ? 'Fill' : 'বসান'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onHitProfileSignIn(p.id)}
+                      title={lang === 'en' ? 'Hit Sign-In' : 'সাইন-ইন হিট'}
+                      className="inline-flex h-8 items-center gap-1 rounded-md bg-sky-600 hover:bg-sky-500 px-2 text-xs font-bold text-white cursor-pointer shrink-0"
+                    >
+                      <LogIn className="h-3 w-3" />
                     </button>
                   </div>
                 </div>
